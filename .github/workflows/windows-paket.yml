@@ -55,8 +55,10 @@ jobs:
             Remove-Item -Recurse -Force
           Get-ChildItem -LiteralPath $site -File -Recurse -Force -Include 'test_*.py','*_test.py','*.pyc' |
             Remove-Item -Force
-          $csc = Join-Path $env:WINDIR 'Microsoft.NET/Framework64/v4.0.30319/csc.exe'
-          & $csc /nologo /target:winexe /platform:x64 /reference:System.Windows.Forms.dll "/out:$paket/cwb_starten_windows.exe" windows/cwb_starten_windows.cs
+          $csc = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
+          $quelle = Join-Path $env:GITHUB_WORKSPACE 'windows\cwb_starten_windows.cs'
+          $starter = Join-Path $paket 'cwb_starten_windows.exe'
+          & $csc /nologo /target:winexe /platform:x64 /reference:System.Windows.Forms.dll "/out:$starter" $quelle
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python -m unittest discover -s windows -p test_paket.py
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -75,13 +77,14 @@ jobs:
           $paket = Join-Path $env:RUNNER_TEMP 'CWB'
           $fragment = Join-Path $env:RUNNER_TEMP 'Paketdateien.wxs'
           $dist = Join-Path $env:RUNNER_TEMP 'cwb-artefakte'
-          $basis = "$dist/CWB-Windows-$env:CWB_VERSION"
+          $basis = Join-Path $dist "CWB-Windows-$env:CWB_VERSION"
+          $wixQuelle = Join-Path $env:GITHUB_WORKSPACE 'windows\CWB.wxs'
           New-Item -ItemType Directory -Path $dist | Out-Null
           python windows/laufzeit.py komponenten $paket $fragment
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           dotnet tool install --global wix --version $env:WIX_VERSION
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          wix build -arch x64 -d "Version=$env:CWB_VERSION" -d "Payload=$paket" -pdbtype none -o "$basis.msi" windows/CWB.wxs $fragment
+          wix build -arch x64 -d "Version=$env:CWB_VERSION" -d "Payload=$paket" -pdbtype none -o "$basis.msi" $wixQuelle $fragment
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python -c "import shutil, sys; shutil.make_archive(sys.argv[1], 'zip', sys.argv[2])" $basis $paket
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

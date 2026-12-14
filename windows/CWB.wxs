@@ -29,23 +29,23 @@
     <UI>
       <TextStyle Id="Standard" FaceName="Segoe UI" Size="10" />
       <Property Id="DefaultUIFont" Value="Standard" />
-      <Dialog Id="CwbInstallieren" Width="370" Height="155" Title="CWB-Installation"
-              FirstControl="Installieren" DefaultControl="Installieren" CancelControl="Abbrechen">
-        <Control Id="Text" Type="Text" X="16" Y="18" Width="338" Height="54">
-          <Text>CWB wird unter [INSTALLFOLDER] installiert. Die Windows-Fassung ist ungetestet.</Text>
-        </Control>
+      <Dialog Id="CwbInstallieren" Width="370" Height="155" Title="CWB-Installation">
+        <Control Id="Text" Type="Text" X="16" Y="18" Width="338" Height="54"
+                 TabSkip="yes"
+                 Text="CWB wird im Windows-Programmordner installiert. Die Windows-Fassung ist ungetestet." />
         <Control Id="Installieren" Type="PushButton" X="178" Y="115" Width="80" Height="18"
-                 Text="&amp;Installieren" TabSkip="no">
+                 Text="&amp;Installieren" Default="yes">
           <Publish Event="EndDialog" Value="Return" />
         </Control>
         <Control Id="Abbrechen" Type="PushButton" X="270" Y="115" Width="80" Height="18"
-                 Text="&amp;Abbrechen" TabSkip="no">
+                 Text="&amp;Abbrechen" Cancel="yes">
           <Publish Event="EndDialog" Value="Exit" />
         </Control>
       </Dialog>
-      <InstallUISequence>
-        <Show Dialog="CwbInstallieren" Before="ExecuteAction" Condition="NOT Installed AND UILevel = 5" />
-      </InstallUISequence>
     </UI>
+    <InstallUISequence>
+      <Show Dialog="CwbInstallieren" Before="CostFinalize"
+            Condition="NOT Installed AND NOT RESUME AND UILevel = 5" />
+    </InstallUISequence>
   </Package>
 </Wix>

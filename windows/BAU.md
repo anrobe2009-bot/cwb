@@ -17,7 +17,10 @@ Der UpgradeCode `A20246BE-E4A8-4F39-A782-936484650F35` bleibt für alle CWB-x64-
    PySide6-Essentials. Die optionale Index- und Gedächtnisfunktion ist im
    Minimalpaket ausgelassen. CWB erzeugt Sprach- und Tondaten bei Bedarf im
    Benutzerdatenordner. Die vorhandene Grafik liegt unter `bilder/`.
-3. `cwb_starten_windows.exe` startet `pythonw.exe -B -m core.fenster` im
+3. Der Workflow kompiliert `windows/cwb_starten_windows.cs` mit dem
+   x64-C#-Compiler aus dem .NET Framework als Windows-Anwendung und legt
+   `cwb_starten_windows.exe` direkt im Paketordner für MSI und ZIP ab.
+   Der Starter ruft `pythonw.exe -B -m core.fenster` im
    Programmordner und setzt `PYTHONPATH` auf diesen Ordner. Das eingebettete
    Python verwendet dafür den expliziten Eintrag in `python312._pth` und lädt
    über `import site` auch die Pfadkonfiguration von pywin32.
