@@ -34,16 +34,20 @@ ERWARTET = PROGRAMMDATEIEN | {
 GESPERRT = re.compile(
     r"^(?:\.env(?:\..*)?|config\.json|schluessel\.key|"
     r"einstellungen(?!\.beispiel\.json$).*\.json|"
-    r"\.sicherung|\.cwb(?:_sicherung)?|\.git|__pycache__|"
-    r"tests?|test_.*|.*_test\.py|\.venv|venv|"
+    r"\.sicherung|\.cwb(?:_sicherung)?|\.git|\.venv|venv|"
+    r"(?:tokens|cookies)(?:\.(?:json|txt|dat))?|"
     r"(?:chromadb|sentence[_-]transformers|transformers|torch|torchgen|functorch|pytorch|"
     r"pyside6[_-]addons)(?:[-_.].*)?|"
-    r".*\.(?:db3?|sqlite3?)(?:[-.].*)?|.*\.(?:key|pem|pfx|p12|pyc)|"
+    r".*\.(?:db3?|sqlite3?)(?:[-.].*)?|.*\.(?:key|pem|pfx|p12)|"
     r"credentials\.json)$",
     re.IGNORECASE,
 )
+TESTDATEIEN = re.compile(r"tests?|testing|test_.*|.*_test\.py", re.IGNORECASE)
+BYTECODE = re.compile(r"__pycache__|.*\.pyc", re.IGNORECASE)
+SITE_PACKAGES = "python/lib/site-packages/"
 # Requests benötigt das CA-Bundle von certifi für HTTPS.
-CA_BUNDLE = "python/lib/site-packages/certifi/cacert.pem"
+CA_BUNDLE = SITE_PACKAGES + "certifi/cacert.pem"
+MSI_ZIEL = "C:/Program Files/CWB/"
 
 
 def pruefe(paket: Path) -> list[str]:
@@ -77,8 +81,18 @@ def pruefe(paket: Path) -> list[str]:
         ):
             fehler.append(f"Unsicherer oder doppelter Pfad: {name}")
         gesehen.add(normalisiert)
-        if normalisiert != CA_BUNDLE and any(GESPERRT.fullmatch(teil) for teil in teile):
+        if (
+            (not (ist_datei and normalisiert == CA_BUNDLE)
+             and any(GESPERRT.fullmatch(teil) for teil in teile))
+            or (teile[0].casefold() != "python"
+                and any(TESTDATEIEN.fullmatch(teil) for teil in teile))
+            or (not normalisiert.startswith(SITE_PACKAGES)
+                and any(BYTECODE.fullmatch(teil) for teil in teile))
+        ):
             fehler.append(f"Verbotener Eintrag: {name}")
+        # MAX_PATH zählt unter Windows UTF-16-Codeeinheiten inklusive Nullzeichen.
+        if len((MSI_ZIEL + name).encode("utf-16-le")) // 2 >= 260:
+            fehler.append(f"Installationspfad zu lang: {name}")
         if ist_datei:
             vorhanden.add(name)
             if name not in ERWARTET and teile[0] != "python":

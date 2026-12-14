@@ -11,7 +11,7 @@ jobs:
     runs-on: windows-latest
     env:
       PYTHON_EMBED_VERSION: '3.12.10'
-      WIX_VERSION: '4.0.6'
+      WIX_VERSION: '5.0.2'
       PYTHONDONTWRITEBYTECODE: '1'
     defaults:
       run:
@@ -49,12 +49,6 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           # Claude Code wird separat installiert. Das SDK bringt seine eigene CLI mit.
           Remove-Item -LiteralPath "$site/claude_agent_sdk/_bundled" -Recurse -Force -ErrorAction SilentlyContinue
-          Get-ChildItem -LiteralPath $site -Directory -Recurse -Force |
-            Where-Object { $_.Name -in @('test', 'tests', '__pycache__') } |
-            Sort-Object { $_.FullName.Length } -Descending |
-            Remove-Item -Recurse -Force
-          Get-ChildItem -LiteralPath $site -File -Recurse -Force -Include 'test_*.py','*_test.py','*.pyc' |
-            Remove-Item -Force
           $csc = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
           $quelle = Join-Path $env:GITHUB_WORKSPACE 'windows\cwb_starten_windows.cs'
           $starter = Join-Path $paket 'cwb_starten_windows.exe'
@@ -75,16 +69,13 @@ jobs:
       - name: MSI und ZIP bauen
         run: |
           $paket = Join-Path $env:RUNNER_TEMP 'CWB'
-          $fragment = Join-Path $env:RUNNER_TEMP 'Paketdateien.wxs'
           $dist = Join-Path $env:RUNNER_TEMP 'cwb-artefakte'
           $basis = Join-Path $dist "CWB-Windows-$env:CWB_VERSION"
           $wixQuelle = Join-Path $env:GITHUB_WORKSPACE 'windows\CWB.wxs'
           New-Item -ItemType Directory -Path $dist | Out-Null
-          python windows/laufzeit.py komponenten $paket $fragment
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           dotnet tool install --global wix --version $env:WIX_VERSION
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          wix build -arch x64 -d "Version=$env:CWB_VERSION" -d "Payload=$paket" -pdbtype none -o "$basis.msi" $wixQuelle $fragment
+          wix build -arch x64 -d "Version=$env:CWB_VERSION" -d "Payload=$paket" -pdbtype none -o "$basis.msi" $wixQuelle
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python -c "import shutil, sys; shutil.make_archive(sys.argv[1], 'zip', sys.argv[2])" $basis $paket
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

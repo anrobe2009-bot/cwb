@@ -48,4 +48,11 @@
             Condition="NOT Installed AND NOT RESUME AND UILevel = 5" />
     </InstallUISequence>
   </Package>
+  <Fragment>
+    <ComponentGroup Id="Paketdateien" Directory="INSTALLFOLDER">
+      <Files Include="$(var.Payload)\**">
+        <Exclude Files="$(var.Payload)\cwb_starten_windows.exe" />
+      </Files>
+    </ComponentGroup>
+  </Fragment>
 </Wix>

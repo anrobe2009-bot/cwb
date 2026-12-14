@@ -25,8 +25,8 @@ Der UpgradeCode `A20246BE-E4A8-4F39-A782-936484650F35` bleibt für alle CWB-x64-
    Python verwendet dafür den expliziten Eintrag in `python312._pth` und lädt
    über `import site` auch die Pfadkonfiguration von pywin32.
 4. Der Workflow prüft Paketpfade, Windows-Importe und Qt-Initialisierung.
-   `laufzeit.py` erzeugt das WiX-Fragment für die Paketdateien. WiX 4 baut
-   das x64-MSI für den Programmordner mit Startmenü- und Desktop-Verknüpfung.
+   WiX 5 erfasst die Paketdateien mit `Files` und baut das x64-MSI für den
+   Programmordner mit Startmenü- und Desktop-Verknüpfung.
    Das ZIP enthält denselben Programmordnerinhalt zur direkten Verwendung.
 
 Lokal lassen sich die Paketregeln mit
