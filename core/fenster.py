@@ -66,6 +66,7 @@ from PySide6.QtGui import (
 )
 from shiboken6 import isValid
 from PySide6.QtWidgets import (
+    QAbstractButton,
     QApplication,
     QDialog,
     QFileDialog,
@@ -1233,6 +1234,13 @@ class WarteschlangenFenster(QDialog):
         if ereignis.key() in (Qt.Key_Delete, Qt.Key_Backspace):
             self._entfernen()
             return
+        # Menütaste und Umschalt+F10 öffnen das Kontextmenü am aktuellen
+        # Eintrag - auch dort, wo Qt dafür kein eigenes Ereignis schickt.
+        if ereignis.key() == Qt.Key_Menu or (
+                ereignis.key() == Qt.Key_F10 and ereignis.modifiers() & Qt.ShiftModifier):
+            self._kontextmenue(self.liste.rect().center())
+            ereignis.accept()
+            return
         super().keyPressEvent(ereignis)
 
     def _entfernen(self) -> None:
@@ -1251,13 +1259,24 @@ class WarteschlangenFenster(QDialog):
         """Rechtsklick auf einen Eintrag (Block 60): waehlt ihn aus und
         bietet "Löschen" an, statt nur die Pfeiltasten-/Entf-Bedienung zu
         verlangen."""
+        # Auf manchen Systemen kommt zur Menütaste zusätzlich ein eigenes
+        # Kontextmenü-Ereignis: das zweite Öffnen unmittelbar danach entfällt.
+        if time.monotonic() - getattr(self, "_menue_zuletzt", 0.0) < 0.5:
+            return
         eintrag = self.liste.itemAt(position)
         if eintrag is None:
-            return
+            # Per Tastatur (Menütaste, Umschalt+F10) liegt die Stelle in der
+            # Mitte des Felds, nicht auf einem Eintrag: dann gilt der
+            # aktuelle Eintrag und das Menü erscheint an ihm.
+            eintrag = self.liste.currentItem()
+            if eintrag is None:
+                return
+            position = self.liste.visualItemRect(eintrag).center()
         self.liste.setCurrentItem(eintrag)
         menue = QMenu(self.liste)
         loeschen = menue.addAction("Löschen")
         gewaehlt = menue.exec(self.liste.mapToGlobal(position))
+        self._menue_zuletzt = time.monotonic()
         if gewaehlt == loeschen:
             self._entfernen()
 
@@ -1811,6 +1830,8 @@ class Werkbank(QMainWindow):
         self.kopieren.setObjectName("kopieren")
         self.kopieren.setAccessibleName("Ganze Ausgabe kopieren")
         self.kopieren.setToolTip("Ganze Ausgabe kopieren (Strg+K)")
+        # Eingabetaste löst die Schaltfläche auch außerhalb eines Dialogs aus.
+        self.kopieren.setAutoDefault(True)
         self.kopieren.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
         self.kopieren.setStyleSheet("padding-top: 0; padding-bottom: 0;")
         self.kopieren.clicked.connect(self._verlauf_kopieren)
@@ -1838,6 +1859,9 @@ class Werkbank(QMainWindow):
             "min-height: 1.5em; max-height: 1.5em; padding-top: 0; padding-bottom: 0;"
         )
         self.eingabe.setAccessibleName("Auftrag eingeben")
+        # Tabulator verlaesst das Feld, statt einen Tabulatorschritt in den
+        # Auftrag zu schreiben: sonst waere es eine Tastaturfalle.
+        self.eingabe.setTabChangesFocus(True)
         eingabequer.addWidget(self.eingabe)
 
         self.senden = QPushButton("↑")
@@ -1845,6 +1869,7 @@ class Werkbank(QMainWindow):
         self.senden.setStyleSheet("font-size: 22pt;")
         self.senden.setAccessibleName("Auftrag abschicken")
         self.senden.setAccessibleDescription("Wie Strg und Eingabetaste")
+        self.senden.setAutoDefault(True)
         # Senkrecht mitwachsend: der Knopf ist immer genau so hoch wie das
         # Eingabefeld daneben, auch wenn dessen Hoehe sich aendert.
         self.senden.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Expanding)
@@ -2174,6 +2199,17 @@ class Werkbank(QMainWindow):
     def _enter(self) -> None:
         if self.frage_offen:
             self._frage_beantworten(True)
+            return
+        # Dieses Fensterkuerzel bekommt die Eingabetaste vor dem Element mit
+        # dem Fokus. Ohne offene Rueckfrage reicht es sie weiter, sonst
+        # waeren Kacheln, Schalter und Statusfelder per Eingabetaste tot.
+        fokus = QApplication.focusWidget()
+        if fokus is None or fokus is self.eingabe:
+            return
+        if isinstance(fokus, QAbstractButton) and fokus.isEnabled():
+            fokus.click()
+        elif hasattr(fokus, "geklickt"):
+            fokus.geklickt.emit()
 
     # -- Rückfrage ----------------------------------------------------------
 

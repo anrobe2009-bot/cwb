@@ -8,14 +8,38 @@ Unter Linux ist Orca vorgesehen; auch das ist nicht mit dem echten Screenreader 
 
 Eingabe → Senden → Verlauf → Kopieren → Brücke → Leitstand → Warteschlange → Such-Effizienz → Kacheln (Einstellungen zuletzt). Verborgene Elemente überspringt Qt. Warteschlange und Such-Effizienz sind per Tabulator erreichbar, Eingabe- oder Leertaste öffnet sie.
 
-## Wichtige Tastenkürzel
+## Tastaturbedienung
 
-- Strg+Eingabe: Auftrag abschicken
-- F11: zum Verlauf, F5: zur Eingabe
-- F3: letzte Antwort vorlesen, Strg+L: Markiertes vorlesen, Escape: Ansage abbrechen
-- F1: Hilfe mit allen Kürzeln, F12: Einstellungen, F9: Projekt wechseln
-- F8: Not-Aus, F10: Nur-Lesen umschalten, Umschalt+F4: Warteschlange verwalten
-- In den Einstellungen: Strg+Tab und Pfeiltasten wechseln den Reiter, Escape schließt. Danach kehrt der Fokus zum zuvor fokussierten Element zurück (gilt auch für die übrigen Dialoge).
+Geprüft mit `core/tastatur_pruefung.py` (offscreen, temporäre Testdaten, echte Tastendrücke) und als Regressionsschutz in `core/test_tastatur.py`.
+
+**Kürzel im Hauptfenster**
+
+- Strg+Eingabe: Auftrag abschicken. Eingabe oder Leertaste auf „Senden“ ebenso.
+- F1 Hilfe mit allen Kürzeln, F2 Wo stehen wir, F3 letzte Antwort vorlesen, Strg+L Markiertes vorlesen, Escape Ansage abbrechen (bei Rückfrage: Nein)
+- F4 Warteschlange leeren, Umschalt+F4 Warteschlange einzeln verwalten, Strg+F4 Neustart
+- F5 zur Eingabe (oder Auftrag trotz Warnung ausführen), F6 Bericht-Text kopieren, Strg+F6 Berichtordner öffnen, Strg+F7 Bericht-Datei kopieren
+- F7 aus Zwischenablage abschicken, F8 Not-Aus, F9 Projekt wechseln, F10 Nur-Lesen umschalten, F11 zum Verlauf, F12 Einstellungen
+- Umschalt+F8 Brücke, Umschalt+F9 Leitstand, Strg+Z letzten Auftrag zurücknehmen, Strg+B Bild anhängen, Strg+K Ausgabe kopieren, Strg+0 Schrift zurücksetzen
+- Eingabetaste bei offener Rückfrage: Ja
+
+**Bedienwege ohne Kürzel**
+
+- Tab und Umschalt+Tab: Eingabe, Senden, Verlauf, Kopieren, Brücke, Leitstand, Warteschlange, Such-Effizienz, Kacheln. Tab verlässt das Eingabefeld (kein Tabulatorzeichen im Auftrag).
+- Kacheln, Brücke/Leitstand, Warteschlange und Such-Effizienz: Eingabe- oder Leertaste löst aus.
+- Einstellungen: Tab zur Reiterleiste, Pfeiltasten oder Strg+Tab / Strg+Bild auf/ab wechseln den Reiter, Tab geht in den Inhalt, Leertaste schaltet, Escape schließt. Strg+Pfeil hoch/runter verschiebt eine Patrone im Revolver. Auswahlgruppen (zum Beispiel Sprachstufe) haben einen Tab-Stopp, die Pfeiltasten wechseln darin.
+- Warteschlange verwalten: Pfeiltasten wählen, Entf oder „Entfernen“ löscht, Menütaste oder Umschalt+F10 öffnet das Kontextmenü am gewählten Eintrag.
+- Projektwahl: Pfeiltasten und Eingabe. Ersteinrichtung: Tab, Eingabe übernimmt.
+- Escape schließt jeden Dialog; danach steht der Fokus wieder am auslösenden Element.
+
+**Was geändert wurde** (Lücken, die der Durchlauf fand): Tab blieb im Eingabefeld hängen; Eingabetaste löste Kacheln und „Kopieren“ nicht aus (das Fensterkürzel „Eingabe“ verschluckte sie); Warteschlange und Such-Effizienz waren nur mit der Maus erreichbar; das Kontextmenü der Warteschlange gab es nur per Rechtsklick.
+
+**Noch nicht tastaturbedienbar oder nicht geprüft (ehrlich)**
+
+- Die Meldung beim Zeigen mit der Maus (Ansage bei Mauszeiger) gibt es per Tastatur nur über die Fokusansage; sie ist an Stufe 2 der Sprachausgabe gebunden.
+- Datei- und Ordnerauswahl sind die Standarddialoge des Systems; ihre Tastaturbedienung liegt beim Betriebssystem und wurde nicht geprüft.
+- Der Wächter-Knopf (kleiner Farbpunkt) ist reine Anzeige und nicht fokussierbar; sein Zustand kommt über Töne und Ansage.
+- Die Prüfung läuft offscreen: echte Menü- und Kontextmenütasten der Plattform, Windows und Fokuswechsel zwischen Fenstern sind damit nicht abgedeckt.
+- Das Drücken von Leertaste/Eingabe auf Einstellungs-Schaltflächen wurde nicht ausgeführt (Wirkung nach außen, etwa Ordner öffnen, Verbindungstest); geprüft ist, dass sie Tab-Fokus und einen Namen haben.
 
 ## Was für Screenreader getan wurde
 
