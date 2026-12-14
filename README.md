@@ -1,6 +1,15 @@
-# CWB 1.11.3
+# CWB 1.12.0
 
 CWB ist eine per Tastatur bedienbare grafische Werkbank für Claude Code mit optionaler Sprachausgabe.
+
+## Neu in 1.12.0
+
+- Windows-Fassung für x64 als MSI und ZIP, ungetestet.
+- Eigene Sprachausgabe mit den Modi „Automatisch“, „Immer“ und „Aus“, ohne Doppelansagen. Tab-Reihenfolge und Statusfelder überarbeitet.
+- Beim Tastatur-Durchlauf wurden fünf Lücken geschlossen. Dazu gehören die Tastaturfalle im Eingabefeld, das Öffnen von Kacheln per Enter und der Aufruf des Kontextmenüs per Tastatur.
+- Der Absturz unter Windows bei fehlenden Zeitzonendaten und Probleme bei der Installation wurden behoben.
+
+Für NVDA und reine Tastaturbedienung gebaut, Test mit NVDA steht noch aus, Rückmeldungen willkommen.
 
 ## Voraussetzungen und Installation
 
@@ -25,8 +34,6 @@ Abhängigkeiten für Chat, Einstellungen und Sprache. Der Autostart ist aus.
 Installiere Claude Code für Windows separat und melde dich mit deinem
 Claude-Code-Zugang per Abo oder API an. CWB speichert Einstellungen und
 andere beschreibbare Daten unter `%LOCALAPPDATA%\CWB`.
-
-Für NVDA und reine Tastaturbedienung gebaut, Test mit NVDA steht noch aus, Rückmeldungen willkommen.
 
 Hinweise zur Tastaturbedienung und Barrierefreiheit stehen in [BARRIEREFREIHEIT.md](BARRIEREFREIHEIT.md).
 
