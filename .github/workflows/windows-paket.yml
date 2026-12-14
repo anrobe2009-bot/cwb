@@ -60,7 +60,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Push-Location $paket
           try {
-            & "$paket/python/python.exe" -B -c "import struct; import claude_agent_sdk, edge_tts, requests, win32clipboard, win32com.client; from core.fenster import QApplication; assert struct.calcsize('P') == 8; app = QApplication([])"
+            & "$paket/python/python.exe" -B -c "import struct; import claude_agent_sdk, edge_tts, requests, win32clipboard, win32com.client; from core.fenster import QApplication; from core.zeit import zeitzone_laden; assert zeitzone_laden('Europe/Berlin').key == 'Europe/Berlin'; assert struct.calcsize('P') == 8; app = QApplication([])"
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           } finally {
             Pop-Location

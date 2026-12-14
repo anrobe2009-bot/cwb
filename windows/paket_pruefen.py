@@ -26,7 +26,10 @@ ERWARTET = PROGRAMMDATEIEN | {
         for datei in (
             "PySide6/QtWidgets.pyd", "PySide6/plugins/platforms/qwindows.dll",
             "claude_agent_sdk/__init__.py", "edge_tts/__init__.py",
-            "requests/__init__.py", "win32/win32clipboard.pyd",
+            "requests/__init__.py", "tzdata/__init__.py",
+            "tzdata/zoneinfo/__init__.py", "tzdata/zoneinfo/Europe/__init__.py",
+            "tzdata/zoneinfo/Europe/Berlin",
+            "win32/win32clipboard.pyd",
             "win32com/client/__init__.py", "pywin32.pth",
         )
     ),

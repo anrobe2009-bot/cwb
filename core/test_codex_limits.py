@@ -2,7 +2,7 @@
 
 import json
 import logging
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 
 import pytest
 
@@ -22,7 +22,7 @@ def _ts(zeit):
 def _zeile(messung, fuenf, woche, typ="token_count"):
     """fuenf/woche = (Prozent, Rücksetzzeit)."""
     return json.dumps({
-        "timestamp": messung.astimezone(kl.ZoneInfo("UTC")).strftime("%Y-%m-%dT%H:%M:%S.000Z"),
+        "timestamp": messung.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z"),
         "type": "event_msg",
         "payload": {"type": typ, "info": None, "rate_limits": {
             "limit_id": "codex",

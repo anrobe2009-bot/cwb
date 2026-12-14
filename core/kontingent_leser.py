@@ -13,19 +13,20 @@ import logging
 import threading
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
-from zoneinfo import ZoneInfo
 
 try:
+    from .zeit import zeitzone_laden
     from . import claude_limits, codex_limits
     from .claude_limits import lokal_naiv  # noqa: F401 (von fenster.py genutzt)
 except ImportError:  # Start ohne Paket
+    from zeit import zeitzone_laden
     import claude_limits
     import codex_limits
     from claude_limits import lokal_naiv  # noqa: F401
 
 log = logging.getLogger("cwb.kontingent_leser")
 
-ZEITZONE = ZoneInfo("Europe/Berlin")
+ZEITZONE = zeitzone_laden("Europe/Berlin")
 TAKT_SEKUNDEN = 15 * 60
 VERALTET_NACH = timedelta(minutes=45)
 

@@ -17,16 +17,17 @@ import threading
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from zoneinfo import ZoneInfo
 
 try:
+    from .zeit import zeitzone_laden
     from . import datenordner as _datenordner
 except ImportError:  # Start ohne Paket
+    from zeit import zeitzone_laden
     import datenordner as _datenordner
 
 log = logging.getLogger("cwb.claude_limits")
 
-ZEITZONE = ZoneInfo("Europe/Berlin")
+ZEITZONE = zeitzone_laden("Europe/Berlin")
 QUELLE = "sdk"
 STATI = ("allowed", "allowed_warning", "rejected")
 FUENF_STUNDEN = "five_hour"

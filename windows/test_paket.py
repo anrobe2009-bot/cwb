@@ -40,6 +40,10 @@ class PaketTest(unittest.TestCase):
     def test_fehlende_datei(self):
         self.assertIn("Fehlt: python/pythonw.exe", self.zip_pruefen(ERWARTET - {"python/pythonw.exe"}))
 
+    def test_fehlende_zeitzonendaten(self):
+        zone = "python/Lib/site-packages/tzdata/zoneinfo/Europe/Berlin"
+        self.assertIn(f"Fehlt: {zone}", self.zip_pruefen(ERWARTET - {zone}))
+
     def test_geheimnisse_daten_und_schwere_pakete(self):
         verboten = (
             "schluessel.key", "config.json", ".env", ".env.local",
