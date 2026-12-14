@@ -14,8 +14,8 @@ PROGRAMMDATEIEN = {
 }
 PROGRAMMDATEIEN.update(
     datei.relative_to(PROJEKT).as_posix()
-    for datei in (PROJEKT / "core").glob("*.py")
-    if not datei.name.startswith("test_")
+    for datei in (PROJEKT / "core").glob("*")
+    if datei.name.endswith(".py") and not datei.name.startswith("test_")
 )
 ERWARTET = PROGRAMMDATEIEN | {
     "cwb_starten_windows.exe",
@@ -54,21 +54,26 @@ def pruefe(paket: Path) -> list[str]:
         ]
     else:
         with ZipFile(paket) as archiv:
+            # zipfile kann Backslashes in filename unter Windows bereits ersetzt haben.
             eintraege = [
-                (info.filename, not info.is_dir(), info.external_attr >> 28 == 0xA)
+                (
+                    info.orig_filename,
+                    not info.orig_filename.endswith("/"),
+                    info.external_attr >> 28 == 0xA,
+                )
                 for info in archiv.infolist()
             ]
 
     fehler = []
     vorhanden = set()
     gesehen = set()
-    for name, ist_datei, ist_link in eintraege:
-        name = name.removesuffix("/")
+    for originalname, ist_datei, ist_link in eintraege:
+        name = originalname.replace("\\", "/").removesuffix("/")
         teile = name.split("/")
         normalisiert = name.casefold()
         if (
             ist_link or any(teil in {"", ".", ".."} for teil in teile)
-            or "\\" in name or ":" in name or normalisiert in gesehen
+            or "\\" in originalname or ":" in name or normalisiert in gesehen
         ):
             fehler.append(f"Unsicherer oder doppelter Pfad: {name}")
         gesehen.add(normalisiert)

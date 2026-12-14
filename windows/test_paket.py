@@ -6,7 +6,13 @@ from pathlib import Path
 from unittest.mock import patch
 from zipfile import ZipFile, ZipInfo
 
-from paket_pruefen import ERWARTET, pruefe
+if __package__:
+    from . import paket_pruefen
+else:
+    import paket_pruefen
+
+ERWARTET = paket_pruefen.ERWARTET
+pruefe = paket_pruefen.pruefe
 
 
 class PaketTest(unittest.TestCase):
@@ -17,7 +23,7 @@ class PaketTest(unittest.TestCase):
                 archiv.writestr(name, b"")
             for name in weitere:
                 archiv.writestr(name, b"")
-        with patch("paket_pruefen.ZipFile", return_value=ZipFile(puffer)):
+        with patch.object(paket_pruefen, "ZipFile", return_value=ZipFile(puffer)):
             return pruefe(Path("CWB-Test.zip"))
 
     def test_sollinhalt_und_unbedenkliche_dateien(self):
@@ -50,9 +56,19 @@ class PaketTest(unittest.TestCase):
         link = ZipInfo("python/link")
         link.create_system = 3
         link.external_attr = 0o120777 << 16
-        for eintrag in ("../core/fenster.py", "python\\pythonw.exe", "README.MD", link):
+        for eintrag, name in (
+            ("../core/fenster.py", "../core/fenster.py"),
+            ("python\\pythonw.exe", "python/pythonw.exe"),
+            ("python\\zusatz.txt", "python/zusatz.txt"),
+            ("README.MD", "README.MD"),
+            (link, "python/link"),
+        ):
             with self.subTest(eintrag=eintrag):
-                name = eintrag.filename if isinstance(eintrag, ZipInfo) else eintrag
+                if isinstance(eintrag, str):
+                    originalname = eintrag
+                    eintrag = ZipInfo(originalname)
+                    # Den rohen ZIP-Namen auch unter Windows schreiben.
+                    eintrag.filename = originalname
                 self.assertIn(
                     f"Unsicherer oder doppelter Pfad: {name}",
                     self.zip_pruefen(ERWARTET, (eintrag,)),
