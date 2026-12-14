@@ -12,7 +12,7 @@ das nicht gefunden, weil dort kein Code aus core/fenster.py laeuft.
 
 Baut keine echte Werkbank (QMainWindow) auf - zu schwer fuer einen Unit-Test
 und unnoetig, da nur der reine Text-/Entscheidungsweg von _absenden geprueft
-wird. Stattdessen traegt ein schlankes Objekt die echten, ungebundenen
+wird. Stattdessen traegt ein leichtes Objekt die echten, ungebundenen
 Methoden _absenden/_block_verarbeiten aus Werkbank und die uebrigen, fuer
 diesen Weg noetigen Attribute. _auftrag_starten bleibt ein Mock: er wuerde
 echte Claude-Code-Sitzungen anstossen.
@@ -29,11 +29,10 @@ from types import SimpleNamespace
 from unittest import mock
 
 try:
-    from . import bloecke, kontingentsperre
+    from . import bloecke
     from .fenster import MARKIERUNG_CODE, Werkbank
 except ImportError:
     import bloecke
-    import kontingentsperre
     from fenster import MARKIERUNG_CODE, Werkbank
 
 
@@ -45,7 +44,6 @@ class _AbsendenTraeger:
     '#MODELL#'-Zeile verwendet."""
 
     _absenden = Werkbank._absenden
-    _code_laeuft = Werkbank._code_laeuft
     _block_verarbeiten = Werkbank._block_verarbeiten
     _modell_zeile_verarbeiten = Werkbank._modell_zeile_verarbeiten
 
@@ -68,10 +66,6 @@ class _AbsendenTraeger:
         self._status_zeigen = mock.Mock()
         self._taetigkeit_zeigen = mock.Mock()
         self._auftrag_starten = mock.Mock()
-        # Kontingenttor (Etappe 2) ausgeschaltet: der Test soll nicht vom
-        # echten Kontingentstand abhaengen.
-        self._kontingent_tor = kontingentsperre.Tor(schalter=lambda: False)
-        self._kontingent_urteil_melden = mock.Mock()
 
 
 class AbsendenEndeZuEndeTest(unittest.TestCase):
@@ -154,7 +148,7 @@ class AbsendenEndeZuEndeTest(unittest.TestCase):
         self.assertEqual(len(traeger._sparmodus_wartend), 1)
 
     def test_luecke_und_erhalten_kommen_als_eine_einzige_ansage(self):
-        """Block 103: der Nutzer hoert bei der Auftragsannahme zwei sich
+        """Block 103: Man hoert bei der Auftragsannahme zwei sich
         ueberlagernde Stimmen, insbesondere wenn eine Block-Luecken-Warnung
         ("Bloecke X bis Y fehlen") neben "Block N erhalten" steht. Dieser
         Test stellt genau das nach: Block 5 kommt normal an, danach Block 10

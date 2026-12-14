@@ -111,33 +111,5 @@ class HintergrundGestartetTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("task-1", fake._hintergrundaufgaben)
 
 
-class AgentUmgebungTest(unittest.TestCase):
-    """Die Umgebung des Agenten schaltet das Auslagern von Bash ab und hebt
-    das Bash-Zeitlimit; _einstellungen() reicht sie als env weiter."""
-
-    def test_auslagern_abgeschaltet(self):
-        self.assertEqual(
-            sitzung.AGENT_UMGEBUNG["CLAUDE_CODE_DISABLE_BACKGROUND_TASKS"], "1"
-        )
-
-    def test_bash_zeitlimit_passt_zu_run(self):
-        try:
-            from . import terminal
-        except ImportError:
-            import terminal
-        sekunden = sitzung.BASH_ZEITLIMIT_MS // 1000
-        self.assertEqual(sekunden, terminal.ZEITLIMIT_RUN)
-        for name in ("BASH_DEFAULT_TIMEOUT_MS", "BASH_MAX_TIMEOUT_MS"):
-            self.assertEqual(sitzung.AGENT_UMGEBUNG[name], str(sitzung.BASH_ZEITLIMIT_MS))
-
-    def test_einstellungen_reicht_umgebung_als_env_weiter(self):
-        import inspect
-        quelle = inspect.getsource(sitzung.Sitzung._einstellungen)
-        self.assertIn("env=dict(AGENT_UMGEBUNG)", quelle)
-
-    def test_agent_und_workflow_bleiben_gesperrt(self):
-        self.assertEqual(sitzung.HINTERGRUND_WERKZEUGE_GESPERRT, ["Agent", "Workflow"])
-
-
 if __name__ == "__main__":
     unittest.main()

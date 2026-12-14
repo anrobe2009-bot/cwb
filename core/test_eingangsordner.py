@@ -50,8 +50,6 @@ class EingangsordnerTestBasis(unittest.TestCase):
         self._patch.start()
         self.addCleanup(self._patch.stop)
         eingangsordner.sicherstellen()
-        eingangsordner.annahmen_zuruecksetzen()
-        self.addCleanup(eingangsordner.annahmen_zuruecksetzen)
 
     def _datei_anlegen(self, name: str, inhalt) -> Path:
         pfad = self._ordner / name
@@ -295,17 +293,17 @@ class ProjektzuordnungTest(EingangsordnerTestBasis):
 
     def test_alias_aus_zusatzprojekten(self):
         # Block 70, Teil C: "mein-projekt" ist nur ueber den eingetragenen
-        # Alias mit "Mein und Projekt" gleichwertig - ohne ihn wuerden die
+        # Alias mit "Mein grosses Projekt" gleichwertig - ohne ihn wuerden die
         # unterschiedlichen Woerter/Tippfehler keine Uebereinstimmung ergeben.
         pfad = self._datei_anlegen(
             "a.json", {"quelle": "bruecke", "projekt": "mein-projekt", "text": "x"}
         )
         with mock.patch.object(
             eingangsordner, "zusatzprojekte_lesen",
-            return_value=[{"name": "Mein und Projekt", "pfad": "C:/Projekte/MeinProjekt",
+            return_value=[{"name": "Mein grosses Projekt", "pfad": "C:/Beispielprojekt",
                            "aliase": ["mein-projekt", "Mein & Projekt"]}],
         ):
-            self.assertTrue(eingangsordner.passend_fuer_projekt(pfad, "Mein und Projekt"))
+            self.assertTrue(eingangsordner.passend_fuer_projekt(pfad, "Mein grosses Projekt"))
 
 
 class ProjektGleichwertigTest(unittest.TestCase):
@@ -317,20 +315,20 @@ class ProjektGleichwertigTest(unittest.TestCase):
     def test_ohne_alias_keine_uebereinstimmung(self):
         with mock.patch.object(eingangsordner, "zusatzprojekte_lesen", return_value=[]):
             self.assertFalse(
-                eingangsordner.projekt_gleichwertig("mein-projekt", "Mein und Projekt")
+                eingangsordner.projekt_gleichwertig("mein-projekt", "Mein grosses Projekt")
             )
 
     def test_mit_alias_uebereinstimmung(self):
         with mock.patch.object(
             eingangsordner, "zusatzprojekte_lesen",
-            return_value=[{"name": "Mein und Projekt", "pfad": "C:/Projekte/MeinProjekt",
+            return_value=[{"name": "Mein grosses Projekt", "pfad": "C:/Beispielprojekt",
                            "aliase": ["mein-projekt", "Mein & Projekt"]}],
         ):
             self.assertTrue(
-                eingangsordner.projekt_gleichwertig("mein-projekt", "Mein und Projekt")
+                eingangsordner.projekt_gleichwertig("mein-projekt", "Mein grosses Projekt")
             )
             self.assertTrue(
-                eingangsordner.projekt_gleichwertig("Mein & Projekt", "Mein und Projekt")
+                eingangsordner.projekt_gleichwertig("Mein & Projekt", "Mein grosses Projekt")
             )
 
     def test_leere_namen_sind_nicht_gleichwertig(self):
@@ -595,7 +593,7 @@ class WiederAufnehmenTest(EingangsordnerTestBasis):
         self.assertTrue((eingangsordner.abgelehnt_ordner() / "a.json").exists())
 
     def test_run_wird_nicht_automatisch_wiederholt(self):
-        """Der eigentliche Auslöser des Fehlers (Nutzer, 06.10.2026): ein
+        """Der eigentliche Auslöser des Fehlers (Fehlermeldung vom 06.10.2026): ein
         #RUN#-Befehl, der beim letzten Mal nicht fertig wurde, darf beim
         naechsten CWB-Start nicht blind erneut laufen - er koennte schon
         gewirkt oder ein eigenes Programm gestartet haben."""
@@ -707,90 +705,6 @@ class FremdeProjekteTest(EingangsordnerTestBasis):
         self._datei_anlegen("b.json", {"quelle": "bruecke", "projekt": "cwb", "text": "x"})
         ergebnis = eingangsordner.fremde_projekte("mein-projekt")
         self.assertEqual(ergebnis, {"CWB": 2})
-
-
-class UnbekannteVerwerfenTest(EingangsordnerTestBasis):
-    """core/eingangsordner.py: unbekannte_verwerfen() - Auftraege fuer ein
-    Projekt, das es nicht gibt, bleiben nicht endlos im Eingang."""
-
-    def _alt(self, name: str, inhalt, alter_s: float) -> Path:
-        pfad = self._datei_anlegen(name, inhalt)
-        zeit = time.time() - alter_s
-        os.utime(pfad, (zeit, zeit))
-        return pfad
-
-    def test_alte_unbekannte_wird_verworfen_mit_grund(self):
-        pfad = self._alt("a.json", {"quelle": "bruecke", "projekt": "WordCraft",
-                                    "text": "x", "auftrag_nummer": "882"}, 16 * 60)
-        ergebnis = eingangsordner.unbekannte_verwerfen(lambda n: False)
-        self.assertEqual(ergebnis, [("WordCraft", "a.json")])
-        self.assertFalse(pfad.exists())
-        ziel = eingangsordner.abgelehnt_ordner() / "a.json"
-        self.assertTrue(ziel.exists())
-        self.assertIn("WordCraft", ziel.with_suffix(".txt").read_text(encoding="utf-8"))
-        self.assertEqual(eingangsordner.wartende_dateien(), [])
-
-    def test_junge_unbekannte_bleibt(self):
-        self._alt("a.json", {"quelle": "bruecke", "projekt": "WordCraft", "text": "x"}, 5 * 60)
-        self.assertEqual(eingangsordner.unbekannte_verwerfen(lambda n: False), [])
-        self.assertEqual(len(eingangsordner.wartende_dateien()), 1)
-
-    def test_alte_bekannte_bleibt(self):
-        self._alt("a.json", {"quelle": "bruecke", "projekt": "maxfriends", "text": "x"}, 3600)
-        self.assertEqual(eingangsordner.unbekannte_verwerfen(lambda n: True), [])
-        self.assertEqual(len(eingangsordner.wartende_dateien()), 1)
-
-    def test_alte_ohne_projektfeld_bleibt(self):
-        self._alt("a.json", {"quelle": "lokal", "text": "x"}, 3600)
-        self.assertEqual(eingangsordner.unbekannte_verwerfen(lambda n: False), [])
-        self.assertEqual(len(eingangsordner.wartende_dateien()), 1)
-
-    def test_nur_die_unbekannte_geht(self):
-        self._alt("a.json", {"quelle": "bruecke", "projekt": "WordCraft", "text": "x"}, 3600)
-        self._alt("b.json", {"quelle": "bruecke", "projekt": "maxfriends", "text": "x"}, 3600)
-        ergebnis = eingangsordner.unbekannte_verwerfen(lambda n: n == "maxfriends")
-        self.assertEqual(ergebnis, [("WordCraft", "a.json")])
-        self.assertEqual([p.name for p in eingangsordner.wartende_dateien()], ["b.json"])
-
-    def test_bekanntes_projekt_gross_klein_und_bindestrich_wird_nie_verworfen(self):
-        self._alt("a.json", {"quelle": "bruecke", "projekt": "cwb", "text": "x"}, 3600)
-        self._alt("b.json", {"quelle": "bruecke", "projekt": "max-friends", "text": "x"}, 3600)
-        ist_bekannt = eingangsordner.bekannt_unter(["CWB", "maxfriends"])
-        self.assertEqual(eingangsordner.unbekannte_verwerfen(ist_bekannt), [])
-        self.assertEqual(len(eingangsordner.wartende_dateien()), 2)
-
-    def test_leere_projektliste_verwirft_nichts(self):
-        self._alt("a.json", {"quelle": "bruecke", "projekt": "WordCraft", "text": "x"}, 3600)
-        ist_bekannt = eingangsordner.bekannt_unter([])
-        self.assertEqual(eingangsordner.unbekannte_verwerfen(ist_bekannt), [])
-        self.assertEqual(len(eingangsordner.wartende_dateien()), 1)
-
-    def test_eingereihter_auftrag_in_laeuft_wird_nie_wegen_alters_verworfen(self):
-        eingangsordner.sicherstellen()
-        pfad = eingangsordner.laeuft_ordner() / "q.json"
-        pfad.write_text('{"quelle": "bruecke", "projekt": "Unbekannt", "text": "x"}',
-                        encoding="utf-8")
-        zeit = time.time() - 5 * 3600
-        os.utime(pfad, (zeit, zeit))
-        self.assertEqual(eingangsordner.unbekannte_verwerfen(lambda n: False), [])
-        self.assertTrue(pfad.exists())
-
-    def test_verwerfen_schreibt_den_grund_ins_journal(self):
-        eingangsordner.sicherstellen()
-        pfad = eingangsordner.laeuft_ordner() / "q.json"
-        pfad.write_text('{"quelle": "bruecke", "text": "x", "auftrag_nummer": 894}',
-                        encoding="utf-8")
-        with mock.patch.object(eingangsordner.auftragsjournal, "schreibe") as journal:
-            eingangsordner.verwerfen(pfad, "Warteschlange geleert")
-        self.assertEqual(journal.call_args[0][0], "verworfen")
-        self.assertIn("Warteschlange geleert", journal.call_args[0][1])
-        self.assertEqual(journal.call_args[1]["nummer"], 894)
-
-    def test_verworfene_unbekannte_nennt_den_grund_im_journal(self):
-        self._alt("a.json", {"quelle": "bruecke", "projekt": "WordCraft", "text": "x"}, 3600)
-        with mock.patch.object(eingangsordner.auftragsjournal, "schreibe") as journal:
-            eingangsordner.unbekannte_verwerfen(lambda n: False)
-        self.assertIn("ist unbekannt", journal.call_args[0][1])
 
 
 class GemischteWarteschlangeTest(EingangsordnerTestBasis):
@@ -958,118 +872,6 @@ class NachsehenWiederholungTest(EingangsordnerTestBasis):
         # Trotz des verschachtelten Aufrufs wurde die Datei nur einmal
         # zurueckgestellt, nicht zusaetzlich beansprucht oder verloren.
         self.assertEqual(len(eingangsordner.wartende_dateien()), 1)
-
-
-class DoppelaufnahmeTest(EingangsordnerTestBasis):
-    """Ein Bruecken-Auftrag darf je Nummer nur EINMAL angenommen werden. Der
-    Waechter nimmt beim Start schon an (starten -> _nachsehen); danach geht
-    core/fenster.py durch wieder_aufnehmen() - und fand dieselbe Datei in
-    laeuft/ noch einmal (Log 20.10.2026 15:37, "Platz 2" und "Beim Start
-    wieder aufgenommen: 1")."""
-
-    def _bruecke_auftrag(self, nummer=746, projekt="cwb", text="#CODE#\nBlock 742"):
-        return eingangsordner.ablegen("bruecke", text, projekt=projekt,
-                                       auftrag_nummer=nummer)
-
-    def _waechter(self, ausfuehren):
-        return eingangsordner.Eingangswaechter(
-            markierung_erkennen, lambda: True, lambda: "CWB", ausfuehren)
-
-    def test_waechter_und_wieder_aufnehmen_nehmen_nur_einmal_an(self):
-        self._bruecke_auftrag()
-        angenommen = []
-        waechter = self._waechter(angenommen.append)
-        waechter._nachsehen()
-        self.assertEqual(len(angenommen), 1)
-        anzahl, verworfen, uebersprungen = eingangsordner.wieder_aufnehmen(
-            markierung_erkennen, "CWB", angenommen.append)
-        self.assertEqual((anzahl, verworfen, uebersprungen), (0, 0, 0))
-        self.assertEqual(len(angenommen), 1, "Auftrag zweimal angenommen")
-        self.assertEqual(len(list(eingangsordner.laeuft_ordner().glob("*.json"))), 1,
-                         "laeuft-Datei muss bis zum Abschluss bleiben")
-
-    def test_projektwechsel_durch_bruecken_auftrag(self):
-        """Der Auftrag fuer ein anderes Projekt wartet im Eingang; das neue
-        Fenster (Projekt CWB) holt ihn beim Start und geht dann durch
-        wieder_aufnehmen."""
-        self._bruecke_auftrag(projekt="CWB")
-        angenommen = []
-        neues_fenster = self._waechter(angenommen.append)
-        neues_fenster.starten()
-        eingangsordner.wieder_aufnehmen(markierung_erkennen, "CWB", angenommen.append)
-        neues_fenster.anhalten()
-        self.assertEqual(len(angenommen), 1)
-
-    def test_nach_zweiter_annahme_auch_mit_geaendertem_dateinamen(self):
-        self._bruecke_auftrag(nummer=5)
-        angenommen = []
-        self._waechter(angenommen.append)._nachsehen()
-        # Dieselbe Nummer unter anderem Dateinamen in laeuft/ (Namenskonflikt
-        # beim Verschieben haengt einen Zeitstempel an).
-        alt = next(eingangsordner.laeuft_ordner().glob("*.json"))
-        alt.rename(alt.with_name("anders_20261020_153745.json"))
-        eingangsordner.wieder_aufnehmen(markierung_erkennen, "CWB", angenommen.append)
-        self.assertEqual(len(angenommen), 1)
-
-    def test_neues_fenster_nimmt_verlorenen_auftrag_wieder_auf(self):
-        """Absturzschutz bleibt: was ein frueheres Fenster/ein frueherer
-        Prozess hielt und nie abschloss, wird aufgenommen."""
-        self._bruecke_auftrag(nummer=9)
-        altes_fenster = []
-        self._waechter(altes_fenster.append)._nachsehen()
-        self.assertEqual(len(altes_fenster), 1)
-        neues_fenster = []
-        self._waechter(neues_fenster.append)   # leert die Liste der Annahmen
-        anzahl, _v, _u = eingangsordner.wieder_aufnehmen(
-            markierung_erkennen, "CWB", neues_fenster.append)
-        self.assertEqual(anzahl, 1)
-        self.assertEqual(len(neues_fenster), 1)
-
-    def test_neustart_mitten_im_auftrag_startet_code_auftrag_erneut(self):
-        """Neuer Prozess = leere Annahmeliste: ein unfertiger #CODE#-Auftrag
-        wird gewollt wieder aufgenommen (Absturzschutz, Block 70)."""
-        self._bruecke_auftrag(nummer=11)
-        erster = []
-        eingangsordner.verarbeiten(next(self._ordner.glob("*.json")),
-                                    markierung_erkennen, erster.append)
-        self.assertEqual(len(erster), 1)
-        eingangsordner.annahmen_zuruecksetzen()    # frischer Prozess
-        zweiter = []
-        anzahl, _v, _u = eingangsordner.wieder_aufnehmen(
-            markierung_erkennen, "CWB", zweiter.append)
-        self.assertEqual((anzahl, len(zweiter)), (1, 1))
-
-    def test_hochgeladener_bericht_verhindert_wiederaufnahme(self):
-        self._bruecke_auftrag(nummer=13)
-        erster = []
-        eingangsordner.verarbeiten(next(self._ordner.glob("*.json")),
-                                    markierung_erkennen, erster.append)
-        eingangsordner.bericht_vermerken(13)
-        self.assertTrue(eingangsordner.bericht_hochgeladen(13))
-        self.assertFalse(eingangsordner.bericht_hochgeladen(14))
-        eingangsordner.annahmen_zuruecksetzen()    # Neustart
-        zweiter = []
-        anzahl, _v, uebersprungen = eingangsordner.wieder_aufnehmen(
-            markierung_erkennen, "CWB", zweiter.append)
-        self.assertEqual((anzahl, uebersprungen, zweiter), (0, 1, []))
-        self.assertFalse(list(eingangsordner.laeuft_ordner().glob("*.json")))
-        self.assertTrue(list(eingangsordner.erledigt_ordner().glob("*.json")))
-
-    def test_vermerk_behaelt_dateinamen_der_nummer(self):
-        self._bruecke_auftrag(nummer=15)
-        name = next(self._ordner.glob("*.json")).name
-        eingangsordner.verarbeiten(self._ordner / name, markierung_erkennen, lambda a: None)
-        eingangsordner.bericht_vermerken(15)
-        self.assertEqual(eingangsordner._nummer_beanspruchen(15, name), None)
-        self.assertNotEqual(eingangsordner._nummer_beanspruchen(15, "fremd.json"), None)
-
-    def test_auftrag_spaeter_gilt_nicht_als_angenommen(self):
-        self._bruecke_auftrag(nummer=17, text="#RUN#\nls")
-        def spaeter(_a):
-            raise eingangsordner.AuftragSpaeter("Terminal belegt")
-        eingangsordner.verarbeiten(next(self._ordner.glob("*.json")),
-                                    markierung_erkennen, spaeter)
-        self.assertEqual(eingangsordner._angenommene_nummern, set())
 
 
 if __name__ == "__main__":

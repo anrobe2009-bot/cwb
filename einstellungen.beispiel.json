@@ -1,0 +1,33 @@
+{
+  "pfade": {
+    "projektwurzel": "~/CWB-Projekte",
+    "skills": "~/.claude/skills"
+  },
+  "freigaben": [],
+  "zusatzprojekte": [],
+  "internet_ohne_rueckfrage": false,
+  "loeschen_ohne_rueckfrage": false,
+  "installieren_ohne_rueckfrage": false,
+  "rueckfrage_bei_befehl": true,
+  "auto_push_bei_sicherung": false,
+  "ordnergrenze_streng": true,
+  "sperrliste_auch_bei_befehlen": true,
+  "modell": "sonnet",
+  "toene": {"arbeit": false, "warnung": false},
+  "sprache": {"weg": "edge", "stimme": "de-DE-KatjaNeural", "tempo": 0, "stufe": 1},
+  "bruecke_aktiv": false,
+  "chat_zustellung_aktiv": false,
+  "leitstand_aktiv": false,
+  "waechter_aktiv": false,
+  "bruecke_warteschlange_zaehlen": false,
+  "kontingent_leser_an": false,
+  "pause_screenshot": false,
+  "pause_screenshot_taste": "Pause",
+  "pause_screenshot_ersatztaste": "Ctrl+Shift+B",
+  "kontingent_zeitplan_aktiv": false,
+  "chat_fenster_titel": "Claude",
+  "android_adb": "adb",
+  "android_downloads": "~/Downloads",
+  "codex_programm": "codex",
+  "openrouter_schluesseldatei": ""
+}

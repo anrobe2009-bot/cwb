@@ -1,4 +1,4 @@
-"""
+﻿"""
 CWB - Code Workbench
 Baustein 3: Hauptfenster (Werkbank) und Programmstart.
 
@@ -28,33 +28,43 @@ import json
 import logging
 import os
 import re
+import shutil
 import struct
 import subprocess
 import sys
 import threading
 import time
+import weakref
 import zipfile
+from contextlib import contextmanager
 from collections import deque
+from typing import NamedTuple
 from datetime import datetime, timedelta
 from pathlib import Path
 
 from PySide6.QtCore import (
     QEasingCurve,
     QEvent,
+    QLockFile,
+    QObject,
     QPoint,
     QPropertyAnimation,
     Qt,
     QThread,
     QTimer,
+    QUrl,
     Signal,
     qInstallMessageHandler,
 )
 from PySide6.QtGui import (
+    QDesktopServices,
     QFont,
     QGuiApplication,
     QKeySequence,
     QShortcut,
+    QTextCursor,
 )
+from shiboken6 import isValid
 from PySide6.QtWidgets import (
     QApplication,
     QDialog,
@@ -64,39 +74,32 @@ from PySide6.QtWidgets import (
     QLabel,
     QLayout,
     QListWidget,
-    QListWidgetItem,
     QMainWindow,
     QMenu,
-    QMessageBox,
     QPlainTextEdit,
     QPushButton,
     QSizePolicy,
-    QScrollArea,
-    QStackedWidget,
     QTextEdit,
     QVBoxLayout,
     QWidget,
 )
 
 try:
-    from . import absturzschutz
     from .ablagewaechter import Zwischenablagewaechter
     from .android_screenshot import ZEITLIMIT_S as BILD_ZEITLIMIT_S, screenshot_ablegen
     from .bloecke import block_erkennen, block_zaehler_aktualisieren, kopf_metadaten_entfernen, \
         naechste_block_nummer
-    from .bruecke import QUELLE_BRUECKE, BerichtFaden, BrueckenFaden, \
-        NachtberichtFaden, ProtokollFaden, zugangsdaten_lesen
-    from .datenordner import erstuebernahme
+    from .bruecke import QUELLE_BRUECKE, ZAEHL_ABSTAND_SEKUNDEN, BerichtFaden, \
+        BrueckenFaden, BrueckenWarnung, NachtberichtFaden, WarteZaehler, ZaehlFaden
+    from .datenordner import erstuebernahme, laufzeitordner
     from .eingangsordner import AuftragSpaeter, Eingangswaechter, EingangsFehler, ablegen, \
-        abschliessen, auftrag_lesen, bericht_vermerken, naechste_fremde_projekt_datei, \
-        unterbrochene_markieren, \
-        projekt_gleichwertig, unbekannte_verwerfen, verwerfen, wartende_dateien, bekannt_unter, \
-        wieder_aufnehmen
+        abschliessen, auftrag_lesen, naechste_fremde_projekt_datei, projekt_gleichwertig, \
+        verwerfen, wartende_dateien, wieder_aufnehmen
     from .einstellungen import EinstellungenFenster
     from .ersteinrichtung import Ersteinrichtung
     from .faden import SitzungsFaden
-    from . import darstellung, kontingentsperre, leitstand, notaus_pause, orchestrator
-    from .orchestrator_ansicht import OrchestratorAnsicht
+    from . import leitstand
+    from . import modellwechsel
     from .grundlagen import (
         CWB_WURZEL,
         OFFENE_FENSTER,
@@ -110,6 +113,7 @@ try:
         stil_laden,
         stil_verzoegert,
         stil_wird_angewandt,
+        such_effizienz_details,
         such_effizienz_prozent,
         tagesverbrauch_erhoehen,
         tagesverbrauch_heute,
@@ -120,9 +124,6 @@ try:
     )
     from .kopfzeile import (
         Ausgabekopf,
-        Ausgabetext,
-        Umbruchfeld,
-        ZeilenFluss,
         ZUGRIFF_NUR_LESEN,
         ZUGRIFF_SCHREIBEN,
         ZUSTAND_TAETIGKEIT,
@@ -136,15 +137,26 @@ try:
         modellname_aufloesen,
     )
     from .pausetaste import PausenTaste
-    from .pfade import EINSTELLUNGEN_DATEI, STATUS_DATEI, VERSION, \
-        freigaben_lesen, pfade_vollstaendig
+    from .pfade import ABSTURZ_DATEI, EINSTELLUNGEN_DATEI, STATUS_DATEI, VERSION, \
+        bruecke_aktiv_lesen, freigaben_lesen, pfade_vollstaendig
     from .projektwahl import Start
-    from .sicherheit import Projekt, Stufe, Wache, projekte_finden
+    from .revolver import (CLAUDE_ERSATZ_MINUTEN, NEUVERSUCH_SEKUNDEN, Revolver, bauer_aus_grund,
+                           claude_darf_arbeiten, qualitaet_gesperrt, chat_reserve,
+                           claude_darf_nach_plan, rueckkehr_text, rueckkehrzeit,
+                          PUFFER_STANDARD)
+    from .chat_reserve import ChatMesser, reserve_info, reserve_text
+    from .revolver_anzeige import RevolverProtokoll, patronen_zustaende, statuszeile as revolver_statuszeile
+    from .kontingent_leser import LESER, jetzt_berlin, lokal_naiv
+    from .sitzung import _kontingent_prozent
+    from .sicherheit import GitNetz, Projekt, Stufe, Wache, projekte_finden, schutzwert
+    from . import bauer_extern
+    from . import fremdbauer_anzeige
+    from .barrierefrei import ansage_senden, beschreibung_setzen, tab_reihenfolge_setzen
     from .sprache import FESTE_SAETZE, Sprecher
-    from .tastenleiste import KACHELN_SCHALTBAR, KACHELN_STAND, KACHELN_VOREINSTELLUNG, Kachelreihe
+    from .tastenleiste import KACHELN_SCHALTBAR, KACHELN_VOREINSTELLUNG, Kachelreihe
     from .terminal import ADMIN_WORKER, TerminalFaden, admin_worker_schleife
     from .zeigeransage import zeigeransage_einrichten
-    from . import ansagegedaechtnis, auftragsjournal, einfueger, warteliste, zielfenster, zustellwache
+    from . import zielfenster
     from .zuordnung import (
         auftrag_vormerken,
         fremdes_projekt_erkennen,
@@ -156,28 +168,21 @@ try:
         vormerkung_verwerfen,
     )
 except ImportError:
-    import absturzschutz
     from ablagewaechter import Zwischenablagewaechter
     from android_screenshot import ZEITLIMIT_S as BILD_ZEITLIMIT_S, screenshot_ablegen
     from bloecke import block_erkennen, block_zaehler_aktualisieren, kopf_metadaten_entfernen, \
         naechste_block_nummer
-    from bruecke import QUELLE_BRUECKE, BerichtFaden, BrueckenFaden, \
-        NachtberichtFaden, ProtokollFaden, zugangsdaten_lesen
-    from datenordner import erstuebernahme
+    from bruecke import QUELLE_BRUECKE, ZAEHL_ABSTAND_SEKUNDEN, BerichtFaden, \
+        BrueckenFaden, BrueckenWarnung, NachtberichtFaden, WarteZaehler, ZaehlFaden
+    from datenordner import erstuebernahme, laufzeitordner
     from eingangsordner import AuftragSpaeter, Eingangswaechter, EingangsFehler, ablegen, \
-        abschliessen, auftrag_lesen, bericht_vermerken, naechste_fremde_projekt_datei, \
-        unterbrochene_markieren, \
-        projekt_gleichwertig, unbekannte_verwerfen, verwerfen, wartende_dateien, bekannt_unter, \
-        wieder_aufnehmen
+        abschliessen, auftrag_lesen, naechste_fremde_projekt_datei, projekt_gleichwertig, \
+        verwerfen, wartende_dateien, wieder_aufnehmen
     from einstellungen import EinstellungenFenster
     from ersteinrichtung import Ersteinrichtung
     from faden import SitzungsFaden
-    import darstellung
-    import kontingentsperre
     import leitstand
-    import notaus_pause
-    import orchestrator
-    from orchestrator_ansicht import OrchestratorAnsicht
+    import modellwechsel
     from grundlagen import (
         CWB_WURZEL,
         OFFENE_FENSTER,
@@ -191,6 +196,7 @@ except ImportError:
         stil_laden,
         stil_verzoegert,
         stil_wird_angewandt,
+        such_effizienz_details,
         such_effizienz_prozent,
         tagesverbrauch_erhoehen,
         tagesverbrauch_heute,
@@ -201,9 +207,6 @@ except ImportError:
     )
     from kopfzeile import (
         Ausgabekopf,
-        Ausgabetext,
-        Umbruchfeld,
-        ZeilenFluss,
         ZUGRIFF_NUR_LESEN,
         ZUGRIFF_SCHREIBEN,
         ZUSTAND_TAETIGKEIT,
@@ -217,20 +220,26 @@ except ImportError:
         modellname_aufloesen,
     )
     from pausetaste import PausenTaste
-    from pfade import EINSTELLUNGEN_DATEI, STATUS_DATEI, VERSION, \
-        freigaben_lesen, pfade_vollstaendig
+    from pfade import ABSTURZ_DATEI, EINSTELLUNGEN_DATEI, STATUS_DATEI, VERSION, \
+        bruecke_aktiv_lesen, freigaben_lesen, pfade_vollstaendig
     from projektwahl import Start
-    from sicherheit import Projekt, Stufe, Wache, projekte_finden
+    from revolver import (CLAUDE_ERSATZ_MINUTEN, NEUVERSUCH_SEKUNDEN, Revolver, bauer_aus_grund,
+                          claude_darf_arbeiten, qualitaet_gesperrt, chat_reserve,
+                          claude_darf_nach_plan, rueckkehr_text, rueckkehrzeit,
+                          PUFFER_STANDARD)
+    from chat_reserve import ChatMesser, reserve_info, reserve_text
+    from revolver_anzeige import RevolverProtokoll, patronen_zustaende, statuszeile as revolver_statuszeile
+    from kontingent_leser import LESER, jetzt_berlin, lokal_naiv
+    from sitzung import _kontingent_prozent
+    from sicherheit import GitNetz, Projekt, Stufe, Wache, projekte_finden, schutzwert
+    import bauer_extern
+    import fremdbauer_anzeige
+    from barrierefrei import ansage_senden, beschreibung_setzen, tab_reihenfolge_setzen
     from sprache import FESTE_SAETZE, Sprecher
-    from tastenleiste import KACHELN_SCHALTBAR, KACHELN_STAND, KACHELN_VOREINSTELLUNG, Kachelreihe
+    from tastenleiste import KACHELN_SCHALTBAR, KACHELN_VOREINSTELLUNG, Kachelreihe
     from terminal import ADMIN_WORKER, TerminalFaden, admin_worker_schleife
     from zeigeransage import zeigeransage_einrichten
-    import ansagegedaechtnis
-    import auftragsjournal
-    import einfueger
-    import warteliste
     import zielfenster
-    import zustellwache
     from zuordnung import (
         auftrag_vormerken,
         fremdes_projekt_erkennen,
@@ -265,39 +274,9 @@ ZUGRIFF_SATZ_SCHREIBEN = "Lesen und Schreiben erlaubt."
 # Die Kachel hinter der Projektwarnung. Sie steht nur da, solange ein Auftrag
 # vorgemerkt ist, und fuehrt ihn im geoeffneten Projekt aus. Die Aufschrift
 # beim Aufbau dient zugleich als Kennung zum Wiederfinden.
-ZUSTELL_KENNUNG = "Ergebnisse zustellen"
-ZUSTELL_SYMBOL = "📤"
-ZUSTELL_FARBE = "4"
-WARTE_KENNUNG = "Warteschlange"
-WARTE_SYMBOL = "☰"
-WARTE_FARBE = "5"
 TROTZDEM_KENNUNG = "Trotzdem hier ausführen"
 TROTZDEM_SYMBOL = "⤓"
 TROTZDEM_FARBE = "1"
-
-# Kachel fuer den Schalter "Bruecke" (Vorhaben "Bruecke" Stufe B3, siehe
-# wissen/plan_bruecke.md). Die Aufschrift beim Aufbau dient zugleich als
-# Kennung zum Wiederfinden, genau wie bei TROTZDEM_KENNUNG/ZUGRIFF_KENNUNG.
-BRUECKE_KENNUNG = "Brücke"
-BRUECKE_SYMBOL_AUS = "🌉"
-BRUECKE_SYMBOL_AN = "🛰"
-BRUECKE_FARBE_AUS = "1"
-BRUECKE_FARBE_AN = "4"
-
-# Kachel fuer den Schalter "Leitstand" (Block 72, siehe
-# wissen/plan_leitstand.md). Die Aufschrift beim Aufbau dient zugleich als
-# Kennung zum Wiederfinden, genau wie bei BRUECKE_KENNUNG.
-# Kachel zum Umschalten in die Orchestrator-Ansicht (wie Strg+O). Eigene Farbe
-# "orchestrator" in stil.qss, die zu keiner Zustandsfarbe gehoert. Sichtbar
-# nur, solange der Schalter "orchestrator" an ist (_kacheln_sichtbarkeit_anwenden).
-ORCH_KENNUNG = "Orchestrator"
-ORCH_SYMBOL = "⇆"
-ORCH_FARBE = "orchestrator"
-LEITSTAND_KENNUNG = "Leitstand"
-LEITSTAND_SYMBOL_AUS = "🌙"
-LEITSTAND_SYMBOL_AN = "🛸"
-LEITSTAND_FARBE_AUS = "1"
-LEITSTAND_FARBE_AN = "4"
 
 # Kontingent-Pause (Max-Abo): bricht ein Auftrag mit einer RateLimitEvent-
 # Meldung status="rejected" ab (core/sitzung.py, auftrag()), haelt CWB die
@@ -349,26 +328,6 @@ MARKIERUNG_BILD = "#BILD#"
 # Ausnahme nicht mehr, weil es nie ueber das Terminal laeuft.
 BEFEHLE_OHNE_TEXT_RUECKSPIELUNG = ("android_screenshot.py",)
 
-# Ergebnisse, die binnen dieser Zeit nacheinander fertig werden, bekommen
-# nur eine gemeinsame Ansage (Linux, siehe _ansage_sammeln).
-ANSAGE_SAMMELZEIT_MS = 1500
-# Nach einem Abbruch ohne Not-Aus-Pause faellt der graue Balken nach dieser
-# Zeit auf den Ruhezustand "bereit" zurueck.
-ABBRUCH_RUECKFALL_MS = 5000
-
-
-class _QtZwischenablage:
-    """Zwischenablage fuer den Einfueger (core/einfueger.py)."""
-
-    def setzen(self, text: str) -> bool:
-        return zielfenster._in_zwischenablage_legen(text)
-
-    def lesen(self) -> str:
-        return QGuiApplication.clipboard().text()
-
-    def leeren(self) -> None:
-        QGuiApplication.clipboard().clear()
-
 _MARKIERUNGEN = {
     MARKIERUNG_CODE: "code",
     MARKIERUNG_RUN: "run",
@@ -419,6 +378,302 @@ def modell_zeile_erkennen(inhalt: str) -> tuple[str, str | None]:
     if not trenner:
         return "", treffer.group(1).strip()
     return rest.strip(RANDZEICHEN), treffer.group(1).strip()
+
+
+AUSFUEHRER_MUSTER = re.compile(
+    r"^[ \t]*#?[ \t]*Ausf(?:ü|ue)hrer[ \t]*:[ \t]*([^\s#]+)[ \t]*$", re.IGNORECASE | re.MULTILINE)
+BAUER_NAMEN = {"codex": "Codex", "kimi": "Kimi", "minimax": "MiniMax", "deepseek": "DeepSeek"}
+_revolver = Revolver()
+_leser = LESER
+_leser.werte_quelle = einstellungen_lesen  # Von-Hand-Wochenwert aus F12
+_chat_messer = ChatMesser(Path(EINSTELLUNGEN_DATEI).parent / "chat_reserve_messung.csv")
+_revolver_protokoll = RevolverProtokoll(Path(EINSTELLUNGEN_DATEI).parent)
+_ALLE_ANBIETER_LEER = "Alle Anbieter leer, Auftrag nicht ausgeführt"
+
+
+def _claude_gemerkt_leer(bilder) -> bool:
+    """True, wenn Claude noch als leer gemerkt ist und ein Auftrag ohne
+    Bilder gleich auf die naechste Patrone gehen kann."""
+    try:
+        if bilder:
+            return False
+        werte = einstellungen_lesen()
+        if not werte.get("kontingent_ausweichen_extern", True):
+            return False
+        _revolver.konfigurieren(werte)
+        jetzt = datetime.now()
+        if not _revolver.ist_gesperrt("Claude", jetzt):
+            return False
+        return True
+    except Exception as fehler:  # noqa: BLE001
+        log.exception("Claude-Leerstand nicht geprueft: %s", fehler)
+        return False
+
+
+def ausfuehrer_erkennen(text: str) -> str | None:
+    """Liefere die feste Wahl, "auto" oder None für den normalen Claude-Weg."""
+    treffer = AUSFUEHRER_MUSTER.search(text or "")
+    if not treffer:
+        return None
+    name = treffer.group(1).lower()
+    return name if name in BAUER_NAMEN or name in ("claude", "auto") else None
+
+
+def _auto_bericht(name: str, wechsel: list[str], inhalt: str) -> str:
+    zeilen = [f"Ausführer: {name} (Auto)" if name else "Ausführer: Auto", *wechsel]
+    if name in ("Kimi", "MiniMax", "DeepSeek"):
+        zeilen.append("OpenRouter kostet pro Nutzung.")
+    return "\n".join([*zeilen, "", inhalt]).rstrip()
+
+
+def bauer_lauf(bauer: str, projekt_pfad: Path, text: str, abbruch: threading.Event,
+               nur_lesen: bool = False, ausfuehren=None, verfuegbar=None,
+               netz_klasse=None, bei_start=None, *, auto: bool = False,
+               ausfallwechsel: bool = False, bei_anzeige=None) -> dict:
+    """Ein kompletter externer Lauf (im Arbeitsfaden, nie im Fenster):
+    Verfuegbarkeit pruefen, Git-Sicherungspunkt wie vor einem Claude-Auftrag,
+    Bauer ausfuehren, geaenderte Dateien ermitteln, Bericht bauen. Rueckgabe:
+    {"ok", "bericht", "antwort", "geaendert", "punkt", "grund"}.
+    Bei Limit zusaetzlich "limit" und "rueckbau_ok".
+    `bei_start` meldet den Beginn der externen Ausfuehrung."""
+    name = BAUER_NAMEN[bauer]
+    verfuegbar = verfuegbar or bauer_extern.verfuegbare_bauer
+    netz_klasse = netz_klasse or GitNetz
+    grund = bauer_aus_grund(name, einstellungen_lesen())
+    if grund:
+        return {"ok": False, "bericht": f"Ausführer: {name}\n\n{grund}", "antwort": "",
+                "geaendert": [], "punkt": None, "grund": grund, "uebersprungen": True}
+    if nur_lesen:
+        grund = f"Nur-Lesen-Modus aktiv, Auftrag nicht an {name} gegeben"
+        return {"ok": False, "bericht": f"Ausführer: {name}\n\n{grund}.", "antwort": "",
+                "geaendert": [], "punkt": None, "grund": grund}
+    if bauer not in verfuegbar():
+        grund = f"Bauer {name} nicht verfügbar, Auftrag nicht ausgeführt"
+        return {"ok": False, "bericht": f"Ausführer: {name}\n\n{grund}.", "antwort": "",
+                "geaendert": [], "punkt": None, "grund": grund, "uebersprungen": True}
+    netz = netz_klasse(projekt_pfad)
+    try:
+        punkt = netz.sicherungspunkt(text)
+    except Exception as fehler:  # noqa: BLE001
+        log.error("Sicherungspunkt vor %s nicht angelegt: %s", name, type(fehler).__name__)
+        punkt = None
+    try:
+        if ausfuehren is None:
+            anzeige = {"bei_anzeige": bei_anzeige} if bei_anzeige is not None else {}
+            ergebnis = bauer_extern.bauer_ausfuehren(
+                bauer, projekt_pfad, text, abbruch, bei_start=bei_start, **anzeige)
+        else:
+            if bei_start is not None:
+                bei_start()
+            ergebnis = ausfuehren(bauer, projekt_pfad, text, abbruch)
+    except Exception as fehler:  # noqa: BLE001
+        log.error("Bauer %s nicht ausgefuehrt: %s", name, type(fehler).__name__)
+        ergebnis = bauer_extern.Ergebnis(grund=f"{name} konnte nicht ausgeführt werden")
+    grund = fremdbauer_anzeige.schwaerzen(ergebnis.grund)
+    if grund.startswith("Bauer ausgeschaltet:"):
+        return {"ok": False, "bericht": f"Ausführer: {name}\n\n{grund}",
+                "antwort": "", "geaendert": [], "punkt": punkt, "grund": grund,
+                "uebersprungen": True}
+    ausfall = ""
+    if not ergebnis.limit and not abbruch.is_set():
+        if ergebnis.grund == "Zeitgrenze überschritten.":
+            ausfall = "Ausfall Zeitgrenze"
+        elif type(ergebnis.exitcode) is int and ergebnis.exitcode != 0:
+            ausfall = f"Ausfall Code {ergebnis.exitcode}"
+        elif ergebnis.exitcode == 0 and not ergebnis.text.strip():
+            ausfall = "Ausfall ohne Antwort"
+        elif grund:
+            ausfall = f"Ausfall ({grund.rstrip('.')})"
+        elif not ergebnis.text.strip():
+            ausfall = "Ausfall ohne Antwort"
+    if ergebnis.limit or ((auto or ausfallwechsel) and ausfall):
+        grund = (f"{name} Limit erreicht, Auftrag nicht ausgeführt" if ergebnis.limit
+                 else f"{name}: {ausfall}")
+        rueckbau_ok = False
+        if (auto or (ausfallwechsel and ausfall)) and not abbruch.is_set() and punkt is not None:
+            try:
+                rueckbau_ok = netz.auftrag_zurueckbauen(punkt)
+            except Exception as fehler:
+                log.error("Rückbau fehlgeschlagen (%s): %s", name, type(fehler).__name__)
+        return {"ok": False, "bericht": f"Ausführer: {name}\n\n{grund}", "antwort": "",
+                "geaendert": [], "punkt": punkt, "grund": grund, "limit": ergebnis.limit,
+                "ausfall": ausfall, "rueckbau_ok": rueckbau_ok, "freigabe": ergebnis.freigabe}
+    geaendert: list[str] = []
+    if punkt is not None:
+        try:
+            geaendert = [fremdbauer_anzeige.schwaerzen(datei)
+                         for datei in netz.geaenderte_dateien(punkt)]
+        except Exception as fehler:  # noqa: BLE001
+            log.error("Geaenderte Dateien nach %s nicht ermittelt: %s", name, type(fehler).__name__)
+    antwort = fremdbauer_anzeige.schwaerzen(ergebnis.text)
+    zeilen = [f"Ausführer: {name}", f"Laufzeit: {ergebnis.laufzeit_s:.0f} s"]
+    if grund:
+        zeilen.append(f"Hinweis: {grund}")
+    zeilen += ["", antwort or "(keine Antwort)", "", "Geänderte Dateien:"]
+    zeilen += [f"- {datei}" for datei in geaendert] or ["- keine"]
+    return {"ok": not (ergebnis.grund or ausfall), "bericht": "\n".join(zeilen),
+            "antwort": antwort, "geaendert": geaendert, "punkt": punkt,
+            "grund": grund or ausfall}
+
+
+_zustellung_sperre = threading.Lock()
+
+# Bereits gemeldete (Projekt, Nummer, Zustand) je Werkbank: dieselbe
+# Fertig-Meldung geht nur einmal in den Chat, auch wenn mehrere Abschlusspfade
+# sie ausloesen. Die Liste haengt schwach an der Werkbank und verschwindet mit ihr.
+_GEMELDET_MAX = 200
+_gemeldet: "weakref.WeakKeyDictionary" = weakref.WeakKeyDictionary()
+_gemeldet_sperre = threading.Lock()
+
+
+def _meldung_vormerken(bank, schluessel) -> bool:
+    """True, wenn der Schluessel neu ist und jetzt vorgemerkt wurde."""
+    with _gemeldet_sperre:
+        liste = _gemeldet.setdefault(bank, deque())
+        if schluessel in liste:
+            return False
+        liste.append(schluessel)
+        while len(liste) > _GEMELDET_MAX:
+            liste.popleft()
+        return True
+
+
+def _meldung_freigeben(bank, schluessel) -> None:
+    with _gemeldet_sperre:
+        try:
+            _gemeldet.get(bank, deque()).remove(schluessel)
+        except ValueError:
+            pass
+
+
+class _ChatFehlergrund(logging.Filter):
+    """Liest den Debug-Grund des fehlgeschlagenen Aufrufs im Zustellfaden."""
+
+    def __init__(self):
+        super().__init__()
+        self.faden = threading.get_ident()
+        self.grund = "Chat-Einfügen meldete einen Fehlschlag"
+
+    def filter(self, eintrag):
+        if eintrag.thread == self.faden and eintrag.levelno == logging.DEBUG:
+            self.grund = eintrag.getMessage()
+            return False
+        return True
+
+
+def _chat_zustellung_aktiv() -> bool:
+    return bool(einstellungen_lesen().get("chat_zustellung_aktiv", False))
+
+
+def _fertigmeldung_starten(bank, block_nummer, bruecke_nummer, zustand, text,
+                           *, bericht_pfad=None, protokoll_nummer=None):
+    if not _chat_zustellung_aktiv():
+        return
+    app = QGuiApplication.instance()
+    projekt = getattr(bank.projekt, "name", None)
+    if app is None or not isinstance(projekt, str) or not projekt:
+        return
+    nummer = block_nummer if block_nummer is not None else bruecke_nummer
+    zeile = f"CWB: Auftrag {nummer if nummer is not None else '?'} {zustand} ({projekt})"
+    if protokoll_nummer is not None:
+        zeile += f", Protokoll {protokoll_nummer}"
+    zeile = " ".join(zeile.split())
+    schluessel = (projekt, nummer, zustand) if nummer is not None else None
+    if schluessel is not None and not _meldung_vormerken(bank, schluessel):
+        log.info("%s bereits gemeldet, uebersprungen", zeile)
+        return
+    sprecher = bank.sprecher
+
+    def rueckfall():
+        try:
+            if text is not None and not (
+                bericht_pfad and datei_in_zwischenablage(bericht_pfad)
+            ):
+                app.clipboard().setText(text)
+        except Exception:  # noqa: BLE001
+            log.exception("Ergebnis konnte nicht in die Zwischenablage gelegt werden")
+        sprecher.sprich("Meldung nicht zugestellt", unterbrechen=False, art="fehler")
+
+    def zustellen():
+        with _zustellung_sperre:
+            chat_log = logging.getLogger("cwb.zielfenster")
+            grund = _ChatFehlergrund()
+            bisherige_stufe = chat_log.level
+            chat_log.addFilter(grund)
+            chat_log.setLevel(logging.DEBUG)
+            try:
+                zugestellt = zielfenster.chat_einfuegen(zeile)
+            except Exception as fehler:  # noqa: BLE001
+                zugestellt = False
+                grund.grund = str(fehler) or type(fehler).__name__
+            finally:
+                chat_log.setLevel(bisherige_stufe)
+                chat_log.removeFilter(grund)
+            if zugestellt:
+                log.info("%s zugestellt", zeile)
+            else:
+                if schluessel is not None:
+                    _meldung_freigeben(bank, schluessel)
+                log.info("%s nicht zugestellt: %s", zeile, grund.grund)
+                QTimer.singleShot(0, app, rueckfall)
+
+    threading.Thread(target=zustellen, name="CWB-Chat-Zustellung", daemon=True).start()
+
+
+class BauerFaden(QThread):
+    """Fuehrt einen externen Bauer in eigenem Thread aus, damit die Oberflaeche
+    frei bleibt. Meldet den Ausfuehrungsbeginn und das Ergebnis."""
+
+    gestartet_da = Signal(str)
+    lebenszeichen_da = Signal(str)
+    anzeige_da = Signal(str, str, str)
+    fertig_da = Signal(object)
+
+    def __init__(self, bauer: str, projekt_pfad: Path, text: str, nur_lesen: bool,
+                 eltern=None, *, auto: bool = False, ausfallwechsel: bool = False):
+        super().__init__(eltern)
+        self.auto = auto
+        self.ausfallwechsel = ausfallwechsel
+        self.bauer = bauer
+        self._projekt_pfad = projekt_pfad
+        self._text = text
+        self._nur_lesen = nur_lesen
+        self._abbruch = threading.Event()
+
+    def not_aus(self) -> None:
+        self._abbruch.set()
+
+    def ist_abgebrochen(self) -> bool:
+        return self._abbruch.is_set()
+
+    def _gestartet_melden(self) -> None:
+        self.gestartet_da.emit(BAUER_NAMEN[self.bauer])
+
+    def _anzeige_melden(self, zeile: str) -> None:
+        name = BAUER_NAMEN[self.bauer]
+        self.lebenszeichen_da.emit(name)
+        # Der Reader liefert physische Zeilen. Klartext kann das unmarkierte
+        # Reststück eines Zugangswerts aus einer früheren Zeile sein.
+        art, text = bauer_anzeigezeile(zeile, name, nur_ereignisse=True)
+        if text:
+            self.anzeige_da.emit(name, art, text)
+
+    def run(self) -> None:
+        try:
+            ergebnis = bauer_lauf(self.bauer, self._projekt_pfad, self._text,
+                                  self._abbruch, self._nur_lesen,
+                                  bei_start=self._gestartet_melden, auto=self.auto,
+                                  ausfallwechsel=self.ausfallwechsel,
+                                  bei_anzeige=self._anzeige_melden)
+        except Exception as fehler:  # noqa: BLE001
+            log.error("Bauerlauf gescheitert: %s", type(fehler).__name__)
+            name = BAUER_NAMEN[self.bauer]
+            ergebnis = {"ok": False, "bericht": f"Ausführer: {name}\n\n{name} fehlgeschlagen.",
+                        "antwort": "", "geaendert": [], "punkt": None,
+                        "grund": f"{name} fehlgeschlagen"}
+        if self._abbruch.is_set():
+            ergebnis["abgebrochen"] = True
+        self.fertig_da.emit(ergebnis)
 
 
 class BildFaden(QThread):
@@ -473,7 +728,10 @@ def kurzfassen(text: str, saetze: int = ANSAGE_SAETZE) -> str:
 # verlauf.css, der Wert das Vorsatzzeichen samt Klartextwort - damit die
 # Bedeutung nicht nur in der Farbe steckt, sondern auch vorgelesen wird.
 VERLAUF_ARTEN = {
-    "auftrag": "▶  Auftrag: ",
+    # Klare Sprecher-Vorsaetze: ein Screenreader liest "Du:" und "Claude:"
+    # als Wort mit, ohne Sonderzeichen. "Claude: " steht nur vor dem ersten
+    # Absatz einer Antwort (siehe _absatz_schreiben), nicht vor jedem.
+    "auftrag": "Du: ",
     "antwort": "",
     "frage": "❓  FRAGE: ",
     "fehler": "✖  FEHLER: ",
@@ -489,6 +747,56 @@ VERLAUF_ARTEN = {
     "netz": "",
     "denkt": "",
 }
+
+def _bauer_klartext(zeile: str) -> tuple[str, str]:
+    """Verwendet für Klartext dieselben Zeilenarten wie für Ereignisse."""
+    inhalt = zeile.strip()
+    text = inhalt.lstrip("—▶✖❓ ").strip()
+    anfang = text.casefold()
+    if anfang.startswith("auftrag aus dem eingangsordner"):
+        return "auftrag", text
+    for vorsatz, art in (
+        (("auftrag:",), "auftrag"),
+        (("fehler:", "error:", "fatal:"), "fehler"),
+        (("frage:",), "frage"),
+    ):
+        if anfang.startswith(vorsatz):
+            return art, text.partition(":")[2].strip()
+    for vorsatz, art in (
+        (("führt aus:", "fuehrt aus:"), "fuehrt_aus"),
+        (("liest ", "liest:"), "liest"),
+        (("sucht im netz",), "netz"),
+        (("sucht ", "sucht:"), "sucht"),
+        (("schreibt ", "schreibt:"), "schreibt"),
+        (("denkt:", "überlegt:"), "denkt"),
+        (("hinweis:", "warn:", "warning:", "patrone gewechselt"), "hinweis"),
+        (("kommentar:", "bericht:", "ergebnis:"), "antwort"),
+    ):
+        if anfang.startswith(vorsatz):
+            return art, text
+    if inhalt.startswith("—"):
+        return "hinweis", text
+    return "antwort", inhalt
+
+
+def bauer_anzeigezeile(zeile: str, ausfuehrer: str = "", *,
+                       nur_ereignisse: bool = False) -> tuple[str, str]:
+    """Übersetzt ein CLI-Ereignis oder eine Klartextzeile in den CWB-Verlauf.
+
+    Schlüssel werden geschwärzt, lange Texte gekürzt (Volltext im Protokoll).
+    Mit `ausfuehrer` tragen neue Zeilenarten (Datei geändert, Plan, Fehler)
+    zusätzlich Uhrzeit und Ausführer."""
+    uebersetzt = fremdbauer_anzeige.ereignis_uebersetzen(zeile)
+    if uebersetzt is None:
+        if nur_ereignisse:
+            return "", ""
+        art, text = _bauer_klartext(zeile)
+        return art, fremdbauer_anzeige.kuerzen(fremdbauer_anzeige.schwaerzen(text))
+    art, kennung, text = uebersetzt
+    if text and ausfuehrer and kennung in ("datei", "plan", "fehler"):
+        text = fremdbauer_anzeige.kennzeichnen(ausfuehrer, kennung, text)
+    return art, text
+
 
 # Zustaende, die einen echten Werkzeugaufruf markieren (siehe
 # sitzung.WERKZEUG_ZUSTAND) - fuer diese, und nur wenn eine Taetigkeit
@@ -527,13 +835,11 @@ def datei_in_zwischenablage(pfad: Path) -> bool:
     """Legt eine Datei als Dateiverweis in die Windows-Zwischenablage
     (CF_HDROP) - so, wie beim Kopieren einer Datei im Explorer. Andere
     Programme (etwa ein Chat-Fenster) fuegen sie damit ueber Strg+V als
-    echten Anhang ein, nicht als Text.
-
-    Unter Linux gibt es kein pywin32: dort geht derselbe Dateiverweis ueber
-    QMimeData.setUrls (zielfenster.datei_in_zwischenablage_legen). Schlaegt
-    das fehl, legt der Aufrufer den Text hinein."""
+    echten Anhang ein, nicht als Text."""
+    if not pfad:
+        return False
     if sys.platform != "win32":
-        return bool(zielfenster.datei_in_zwischenablage_legen(str(pfad)))
+        return zielfenster.datei_in_zwischenablage_legen(str(pfad))
     try:
         import win32clipboard
         import win32con
@@ -557,45 +863,38 @@ def datei_in_zwischenablage(pfad: Path) -> bool:
     return True
 
 
-def zwischenablage_enthaelt_datei(pfad: Path) -> tuple[bool, str]:
-    """Liest die Zwischenablage zurueck: liegt dort wirklich ein Dateiverweis
-    auf `pfad`? Rueckgabe (ok, Grund); der Grund ist nur bei ok=False belegt.
-    Muss auf dem GUI-Thread laufen. Eine Ansage darf die Datei nur nennen,
-    wenn diese Pruefung ok ist."""
-    try:
-        mime = QGuiApplication.clipboard().mimeData()
-        if mime is None:
-            return False, "Zwischenablage ist leer"
-        if not mime.hasUrls():
-            return False, "kein Dateiverweis in der Zwischenablage"
-        gesucht = Path(pfad).resolve()
-        for url in mime.urls():
-            if url.isLocalFile() and Path(url.toLocalFile()).resolve() == gesucht:
-                return True, ""
-        return False, "Dateiverweis zeigt auf eine andere Datei"
-    except Exception as fehler:  # noqa: BLE001
-        log.exception("Zwischenablage nicht pruefbar: %s", fehler)
-        return False, f"Pruefung fehlgeschlagen ({fehler})"
-
-
-def zwischenablage_enthaelt_text(text: str) -> tuple[bool, str]:
-    """Wie `zwischenablage_enthaelt_datei`, fuer einen Text."""
-    try:
-        gelesen = QGuiApplication.clipboard().text()
-    except Exception as fehler:  # noqa: BLE001
-        log.exception("Zwischenablage nicht pruefbar: %s", fehler)
-        return False, f"Pruefung fehlgeschlagen ({fehler})"
-    if not gelesen:
-        return False, "Zwischenablage ist leer"
-    if gelesen != text:
-        return False, "Zwischenablage enthaelt anderen Text"
-    return True, ""
-
-
 # ---------------------------------------------------------------------------
 # Aktivitätsbalken: Farbe zeigt den Zustand, ein wandernder Streifen zeigt,
 # dass gerade gearbeitet wird
 # ---------------------------------------------------------------------------
+
+class FremdUrteil(NamedTuple):
+    """Ergebnis von `fremdprojekt_entscheiden`."""
+    aktion: str          # "nichts" | "wechseln" | "warten" | "fehlt"
+    meldung: str         # Bandtext, leer wenn keine Anzeige noetig
+    ansage: str          # zu sprechender Satz, leer wenn nichts anzusagen ist
+    angesagt: str | None  # neuer Merker fuer den zuletzt angesagten fehlenden Namen
+
+
+def fremdprojekt_entscheiden(ziel: str | None, bekannt: bool, leerlauf: bool,
+                              angesagt: str | None, still: bool = False) -> FremdUrteil:
+    """Reine Entscheidung ohne Fenster: was tun mit dem aeltesten wartenden
+    Auftrag fuer ein fremdes Projekt `ziel` (None = keiner wartet)?
+    `bekannt`: steht es in der Projektliste; `leerlauf`: Wechsel waere jetzt
+    erlaubt (nichts laeuft, keine Warteschlange, keine Rueckfrage);
+    `angesagt`: zuletzt angesagter fehlender Name; `still`: gerade nicht
+    sprechen (Ansage wird dann nachgeholt, der Merker bleibt)."""
+    if not ziel:
+        return FremdUrteil("nichts", "", "", None)
+    if bekannt:
+        return FremdUrteil("wechseln" if leerlauf else "warten", "", "", None)
+    meldung = f"Projekt {ziel} fehlt"
+    if angesagt == ziel or still:
+        return FremdUrteil("fehlt", meldung, "", angesagt)
+    return FremdUrteil("fehlt", meldung,
+                       f"Ein Auftrag für ein unbekanntes Projekt namens {ziel} "
+                       "wartet im Eingang. Projekt fehlt.", ziel)
+
 
 class Aktivitaetsbalken(QFrame):
     """Der Balken oben. Ein heller Streifen wandert waehrend eines Auftrags
@@ -627,6 +926,12 @@ class Aktivitaetsbalken(QFrame):
         self._animation.setEasingCurve(QEasingCurve.Linear)
         self._animation.setLoopCount(-1)
         self._laeuft = False
+        self._taetigkeit = ""
+        self._dateipfad = ""
+        self._laufende_nummern: dict[str, int | None] = {}
+        self._letzte_nummer: int | None = None
+        self._letzte_abschlussanzeige = ""
+        self._projekt_fehlt = ""
 
     def _streifen_geometrie_setzen(self) -> None:
         breite = max(30, int(self.width() * self.STREIFEN_ANTEIL))
@@ -661,20 +966,138 @@ class Aktivitaetsbalken(QFrame):
         self.text.setProperty("zustand", zustand)
         self.text.style().polish(self.text)
 
+    def auftrag_begonnen(self, art: str, block: int | None, bruecke: int | None) -> None:
+        self._laufende_nummern[art] = block if block is not None else bruecke
+        self._text_aktualisieren()
+
+    def auftrag_beendet(self, art: str, taetigkeit: str = "") -> None:
+        self._letzte_nummer = self._laufende_nummern.pop(art, None)
+        self._letzte_abschlussanzeige = taetigkeit
+        self._text_aktualisieren()
+
     def taetigkeit_zeigen(self, taetigkeit: str, pfad: str = "") -> None:
-        """Traegt die Taetigkeit ('liest') und dahinter den Dateinamen ohne
-        Pfad ('ablagewaechter.py') im Balken ein. Ohne betroffene Datei steht
-        nur die Taetigkeit da. Der volle Pfad bleibt als Kurzhinweis."""
+        """Zeigt die Tätigkeit und hält den vollen Pfad als Kurzhinweis."""
+        self._taetigkeit = taetigkeit
+        self._dateipfad = pfad
+        if not self._laufende_nummern:
+            self._letzte_abschlussanzeige = ""
+        self._text_aktualisieren()
+
+    def _text_aktualisieren(self) -> None:
         try:
+            taetigkeit, pfad = self._taetigkeit, self._dateipfad
             name = Path(pfad).name if pfad else ""
-            text = f"{taetigkeit}  —  {name}" if (taetigkeit and name) else taetigkeit
-            self.text.setText(text or "")
+            if self._laufende_nummern:
+                # Der CODE-Auftrag gibt bei parallelen Aufträgen die Bandfarbe vor.
+                art = next(reversed(self._laufende_nummern))
+                if "code" in self._laufende_nummern:
+                    art = "code"
+                nummer = self._laufende_nummern[art]
+                if nummer is not None and art != "code":
+                    taetigkeit = {"terminal": "führt aus", "bild": "holt Screenshot"}[art]
+                    pfad, name = "", ""
+            else:
+                nummer = self._letzte_nummer
+                if nummer is not None and self._letzte_abschlussanzeige:
+                    taetigkeit = self._letzte_abschlussanzeige
+                    pfad = ""
+            if nummer is not None:
+                taetigkeit = taetigkeit or "wartet"
+                text = f"{taetigkeit} · Auftrag {nummer}"
+                ansage = f"{taetigkeit}. Auftrag {nummer}."
+            else:
+                text = f"{taetigkeit}  —  {name}" if taetigkeit and name else taetigkeit
+                ansage = f"{taetigkeit or 'keine Tätigkeit'}. {name or 'keine Datei'}."
+            if self._projekt_fehlt and not self._laufende_nummern:
+                text = f"Projekt {self._projekt_fehlt} fehlt"
+                ansage = f"{text}."
+            self.text.setText(text)
             self.text.setToolTip(pfad)
-            self.text.setAccessibleDescription(
-                f"{taetigkeit or 'keine Tätigkeit'}. {name or 'keine Datei'}."
-            )
+            beschreibung_setzen(self.text, ansage)
         except Exception as fehler:  # noqa: BLE001
             log.exception("Tätigkeit im Balken nicht gesetzt: %s", fehler)
+
+    def fehlt_zeigen(self, name: str) -> None:
+        """Zeigt "Projekt X fehlt", solange ein Auftrag fuer ein unbekanntes
+        Projekt wartet; leerer Name nimmt die Anzeige zurueck."""
+        name = name or ""
+        if name == self._projekt_fehlt:
+            return
+        self._projekt_fehlt = name
+        self._text_aktualisieren()
+
+
+@contextmanager
+def fokus_zurueck():
+    """Merkt sich, was vor einem Dialog den Fokus hatte, und gibt ihn nach dem
+    Schliessen dorthin zurueck - sonst landet er irgendwo und der Nutzer
+    verliert seine Stelle."""
+    vorher = QApplication.focusWidget()
+    try:
+        yield
+    finally:
+        try:
+            if vorher is not None and isValid(vorher):
+                vorher.setFocus(Qt.OtherFocusReason)
+        except Exception as fehler:  # noqa: BLE001
+            log.warning("Fokus nicht zurückgegeben: %s", fehler)
+
+
+class AnsageBruecke(QObject):
+    """Bringt Ansagen aus jedem Faden in den Oberflaechenfaden, wo
+    Barrierefreiheits-Ereignisse gesendet werden duerfen (fuer Orca)."""
+
+    ansage_da = Signal(str)
+
+    def __init__(self, ziel_widget):
+        super().__init__(ziel_widget)
+        self._ziel = ziel_widget
+        self.ansage_da.connect(self._senden)
+
+    def senden(self, text: str) -> None:
+        self.ansage_da.emit(text)
+
+    def _senden(self, text: str) -> None:
+        if not ansage_senden(self._ziel, text):
+            log.warning("Ansage an den Screenreader nicht möglich: %s", text[:80])
+
+
+class SuchEffizienzFenster(QDialog):
+    def __init__(self, details: dict, eltern=None):
+        super().__init__(eltern)
+        self.setWindowTitle("Such-Effizienz")
+        self.setAccessibleName("Such-Effizienz")
+        aufbau = QVBoxLayout(self)
+        aufbau.setContentsMargins(20, 20, 20, 20)
+        aufbau.setSpacing(12)
+
+        grundwert, schnitt = (f"{details[key]:.4g}".replace(".", ",")
+                              if details[key] is not None else "–"
+                              for key in ("grundwert", "schnitt"))
+        for text in (
+            details["text_kurz"],
+            f"Gezählte Aufträge: {details['auftraege']}",
+            f"Grundwert pro Auftrag: {grundwert}. Aktueller Schnitt: {schnitt}.",
+            f"Gespart (geschätzt): {details['gespart_zugriffe']} Zugriffe und "
+            f"{details['gespart_tokens']} Tokens.",
+            "Chroma-Code-Index und Memory Hub arbeiten zusammen; die Schätzung "
+            "vergleicht mit dem Grundwert vom 21.09.2026, vor dem Index.",
+            details["hinweis"],
+        ):
+            zeile = QLabel(text, self)
+            zeile.setTextFormat(Qt.PlainText)
+            zeile.setAccessibleName(text)
+            zeile.setWordWrap(True)
+            aufbau.addWidget(zeile)
+
+        schliessen = QPushButton("Schließen", self)
+        schliessen.setAccessibleName("Schließen")
+        schliessen.setMinimumHeight(48)
+        schliessen.clicked.connect(self.accept)
+        aufbau.addWidget(schliessen)
+        schliessen.setFocus()
+        # Groesse folgt dem Inhalt und der Schrift, keine festen Pixel.
+        self.adjustSize()
 
 
 # ---------------------------------------------------------------------------
@@ -691,32 +1114,80 @@ WARTESCHLANGEN_EINTRAG = tuple[
 ]
 
 
-class WarteschlangenFenster(QDialog):
-    """Die Warteschlange als Liste (Umschalt+F4, Kachel "Warteschlange"): der
-    laufende Auftrag steht als erster Eintrag (nicht loeschbar, dafuer gibt es
-    F8), danach jeder wartende mit Platz, Auftragsnummer, Projekt, Art und
-    Blocknummer. Entf loescht den gewaehlten nach Rueckfrage, Esc schliesst.
-    Das Fenster haelt keinen eigenen Zustand: `sammeln` liefert die aktuellen
-    Posten (core/warteliste.py), `loeschen` setzt das Loeschen im Hauptfenster
-    um und liefert die Ansage danach, `fragen` stellt die Rueckfrage und
-    `ansagen` spricht. Rechtsklick bietet zusaetzlich "Löschen"."""
+# Wie lange das Schliessen auf eine laufende Zaehl-Abfrage wartet (Zeitlimit
+# der Abfrage ist 8 s, lokal und oeffentlich nacheinander).
+ZEITLIMIT_ZAEHLEN_MS = 17000
 
-    def __init__(self, sammeln, loeschen, fragen, ansagen, eltern=None):
+
+class BrueckeAusFrage(QDialog):
+    """Rückfrage "Brücke wirklich ausschalten?". "Nein" ist vorbelegt und hat
+    den Fokus; J = Ja, N oder Esc = Nein. Große Schrift, Farbe und Text
+    (Grün „Nein“, Rot „Ja“) kommen aus stil.qss."""
+
+    def __init__(self, eltern=None):
         super().__init__(eltern)
-        self._sammeln = sammeln
-        self._loeschen = loeschen
-        self._fragen = fragen
-        self._ansagen = ansagen
-        self._posten: list = []
+        self.setWindowTitle("Brücke ausschalten?")
+        self.setAccessibleName("Brücke wirklich ausschalten?")
+        self.setModal(True)
+        aufbau = QVBoxLayout(self)
+        text = QLabel("Brücke wirklich ausschalten?")
+        text.setObjectName("bruecke_frage_text")
+        text.setWordWrap(True)
+        text.setAccessibleName("Brücke wirklich ausschalten?")
+        aufbau.addWidget(text)
+        reihe = QHBoxLayout()
+        self.nein = QPushButton("✓ Nein, Brücke bleibt an")
+        self.nein.setObjectName("bruecke_frage_nein")
+        self.nein.setAccessibleName("Nein, Brücke bleibt an")
+        self.nein.setDefault(True)
+        self.nein.setAutoDefault(True)
+        self.nein.clicked.connect(self.reject)
+        self.ja = QPushButton("✗ Ja, ausschalten")
+        self.ja.setObjectName("bruecke_frage_ja")
+        self.ja.setAccessibleName("Ja, Brücke ausschalten")
+        self.ja.setAutoDefault(False)
+        self.ja.clicked.connect(self.accept)
+        for knopf in (self.nein, self.ja):
+            knopf.setMinimumHeight(knopf.fontMetrics().height() * 3)
+            knopf.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
+            reihe.addWidget(knopf)
+        aufbau.addLayout(reihe)
+        self.nein.setFocus()
+
+    def keyPressEvent(self, ereignis) -> None:
+        if ereignis.key() == Qt.Key_J:
+            self.accept()
+            return
+        if ereignis.key() == Qt.Key_N:
+            self.reject()
+            return
+        super().keyPressEvent(ereignis)
+
+
+class WarteschlangenFenster(QDialog):
+    """Zeigt jeden wartenden Auftrag als eigene Zeile und entfernt einen
+    einzelnen daraus - anders als F4/Umschalt+F4 zusammen: F4 leert die
+    ganze Warteschlange, dieses Fenster (Umschalt+F4 oder Antippen der
+    Warteanzeige in der Kopfzeile) nimmt nur den ausgewaehlten Eintrag
+    heraus. Die Liste ist eine per QListWidget normal mit Pfeiltasten
+    navigierbare, vom Bildschirmleser vorgelesene Auswahl - kein eigener
+    Zustand hier, `warteschlange` wird direkt veraendert und wirkt sofort
+    im aufrufenden Fenster. Rechtsklick auf einen Eintrag oeffnet zusaetzlich
+    ein Kontextmenue mit "Löschen" (Block 60) - Entf/Rueckschritt bleiben
+    daneben bestehen."""
+
+    def __init__(self, warteschlange: list[WARTESCHLANGEN_EINTRAG], eltern=None):
+        super().__init__(eltern)
+        self._warteschlange = warteschlange
         self.setWindowTitle("Warteschlange verwalten")
         self.setAccessibleName("Warteschlange verwalten")
 
         aufbau = QVBoxLayout(self)
 
         hinweis = QLabel(
-            "Pfeiltasten wählen einen Auftrag, Entf löscht ihn nach Rückfrage, "
-            "Esc schließt. Der laufende Auftrag lässt sich nicht löschen, "
-            "dafür gibt es F8."
+            "Zahl in der Kopfzeile antippen öffnet dieses Fenster. "
+            "Rechtsklick auf einen Eintrag löscht ihn, ebenso Entf oder "
+            "die Schaltfläche „Entfernen“."
         )
         hinweis.setObjectName("warteschlange_hinweis")
         hinweis.setWordWrap(True)
@@ -724,13 +1195,16 @@ class WarteschlangenFenster(QDialog):
 
         self.liste = QListWidget(self)
         self.liste.setAccessibleName("Wartende Aufträge")
+        # Lange Eintraege brechen um, statt waagerecht abgeschnitten zu werden.
+        self.liste.setWordWrap(True)
+        self.liste.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self.liste.setContextMenuPolicy(Qt.CustomContextMenu)
         self.liste.customContextMenuRequested.connect(self._kontextmenue)
         aufbau.addWidget(self.liste)
 
         knopfreihe = QHBoxLayout()
         self.entfernen = QPushButton("Entfernen")
-        self.entfernen.setAccessibleName("Ausgewählten Auftrag löschen")
+        self.entfernen.setAccessibleName("Ausgewählten Auftrag entfernen")
         self.entfernen.clicked.connect(self._entfernen)
         self.schliessen = QPushButton("Schließen")
         self.schliessen.setAccessibleName("Schließen")
@@ -739,22 +1213,21 @@ class WarteschlangenFenster(QDialog):
         knopfreihe.addWidget(self.schliessen)
         aufbau.addLayout(knopfreihe)
 
-        self._liste_fuellen(0)
+        self._liste_fuellen()
         self.liste.setFocus()
 
-    def _liste_fuellen(self, zeile: int = 0) -> None:
-        self._posten = list(self._sammeln())
+    def _liste_fuellen(self) -> None:
         self.liste.clear()
-        for posten in self._posten:
-            text = warteliste.vorlesetext(posten)
-            eintrag = QListWidgetItem(text)
-            eintrag.setData(Qt.AccessibleTextRole, text)
-            self.liste.addItem(eintrag)
-        if not self._posten:
-            self._ansagen("Keine wartenden Aufträge.")
+        for nummer, (text, _bilder, _bruecke_nummer, _block_nummer, _eingang_datei,
+                     _modell_wunsch, _modell_grund, _quelle, _zeit, _modell_sticky,
+                     _modell_hinweis) in enumerate(
+                self._warteschlange, start=1):
+            kurz = " ".join(text.split())[:80]
+            self.liste.addItem(f"Platz {nummer}: {kurz}")
+        if self._warteschlange:
+            self.liste.setCurrentRow(0)
+        else:
             self.accept()
-            return
-        self.liste.setCurrentRow(max(0, min(zeile, len(self._posten) - 1)))
 
     def keyPressEvent(self, ereignis) -> None:
         if ereignis.key() in (Qt.Key_Delete, Qt.Key_Backspace):
@@ -764,23 +1237,20 @@ class WarteschlangenFenster(QDialog):
 
     def _entfernen(self) -> None:
         zeile = self.liste.currentRow()
-        if zeile < 0 or zeile >= len(self._posten):
+        if zeile < 0 or zeile >= len(self._warteschlange):
             return
-        posten = self._posten[zeile]
-        if not posten.loeschbar:
-            self._ansagen("Der laufende Auftrag lässt sich nicht löschen. "
-                          "Zum Abbrechen F8 drücken.")
-            return
-        frage = f"{warteliste.kurzname(posten)} löschen?"
-        if not self._fragen(frage):
-            self._ansagen("Nicht gelöscht.")
-            return
-        satz = self._loeschen(posten)
-        if satz:
-            self._ansagen(satz)
-        self._liste_fuellen(zeile)
+        log.info("Auftrag einzeln aus der Warteschlange entfernt, Platz %d: %s",
+                  zeile + 1, self._warteschlange[zeile][0][:120])
+        eingang_datei = self._warteschlange[zeile][4]
+        if eingang_datei is not None:
+            verwerfen(eingang_datei, "Einzeln aus der Warteschlange entfernt")
+        del self._warteschlange[zeile]
+        self._liste_fuellen()
 
     def _kontextmenue(self, position) -> None:
+        """Rechtsklick auf einen Eintrag (Block 60): waehlt ihn aus und
+        bietet "Löschen" an, statt nur die Pfeiltasten-/Entf-Bedienung zu
+        verlangen."""
         eintrag = self.liste.itemAt(position)
         if eintrag is None:
             return
@@ -796,179 +1266,13 @@ class WarteschlangenFenster(QDialog):
 # Hauptfenster
 # ---------------------------------------------------------------------------
 
-def _journal_beginnt(fenster, art: str, nummer=None, block=None, detail: str = "") -> None:
-    """Auftragsjournal: ein Auftrag beginnt (code, run, admin, bild)."""
-    try:
-        fenster._journal_beginn = datetime.now()
-        fenster._journal_werkzeuge = 0
-        auftragsjournal.gestartet(nummer=nummer, block=block, art=art, detail=detail)
-    except Exception as fehler:  # noqa: BLE001
-        log.exception("Auftragsjournal (beginnt): %s", fehler)
-    _zeitwache_melden(fenster, nummer, True)
-
-
-def _journal_endet(fenster, bruecke_nummer, block, art: str | None,
-                   erfolg_text: str = "") -> None:
-    """Auftragsjournal: Werkzeugzahl und Abschluss mit Dauer."""
-    try:
-        dauer = None
-        beginn = getattr(fenster, "_journal_beginn", None)
-        if beginn is not None:
-            dauer = (datetime.now() - beginn).total_seconds()
-        werkzeuge = getattr(fenster, "_journal_werkzeuge", 0)
-        if werkzeuge:
-            auftragsjournal.schreibe("werkzeug", f"anzahl={werkzeuge}",
-                                     nummer=bruecke_nummer, block=block, art=art)
-        auftragsjournal.abgeschlossen(
-            dauer, erwartet_upload=bruecke_nummer is not None,
-            nummer=bruecke_nummer, block=block, art=art, detail=erfolg_text)
-    except Exception as fehler:  # noqa: BLE001
-        log.exception("Auftragsjournal (endet): %s", fehler)
-    _zeitwache_melden(fenster, bruecke_nummer, False)
-
-
-def _zeitwache_melden(fenster, nummer, beginnt: bool) -> None:
-    """Zeitwache (core/zustellwache.py): nur Brueckenauftraege. Ein Fehler
-    hier stoert den Auftrag nie."""
-    try:
-        if nummer is None:
-            return
-        holer = getattr(fenster, "_zustellwache_holen", None)
-        if holer is None:
-            return
-        wache = holer()
-        if beginnt:
-            wache.auftrag_beginnt(nummer)
-        else:
-            wache.auftrag_endet(nummer)
-    except Exception as fehler:  # noqa: BLE001
-        log.exception("Zeitwache: %s", fehler)
-
-
-def _einfuegen_mit_kennung(einfueger_objekt, ziel, text: str, kennung: dict) -> None:
-    """hinzufuegen() mit Merkzettel fuers Auftragsjournal; der Aufruf selbst
-    bleibt unveraendert."""
-    try:
-        einfueger_objekt.naechste_kennung = kennung
-    except Exception as fehler:  # noqa: BLE001
-        log.exception("Auftragsjournal (Kennung): %s", fehler)
-    einfueger_objekt.hinzufuegen(ziel, text)
-
-
-# -- Orchestrator-Haken (core/orchestrator.py, Etappe 1A) ------------------
-# Als Modulfunktionen mit getattr statt als Methoden: sie stehen in Wegen, die
-# jedes Fenster durchlaeuft (Auftragsende, Not-Aus, Schliessen), und muessen
-# ohne eingeschalteten Orchestrator (keine Ansicht, keine Nummernliste)
-# wirkungslos bleiben.
-
-def _orch_nummern_von(fenster) -> dict:
-    nummern = getattr(fenster, "_orch_nummern", None)
-    return nummern if isinstance(nummern, dict) else {}
-
-
-def _orch_ansicht_von(fenster):
-    ansicht = getattr(fenster, "_orch_ansicht", None)
-    return ansicht if isinstance(ansicht, OrchestratorAnsicht) else None
-
-
-def _orch_frage_offen(fenster) -> bool:
-    ansicht = _orch_ansicht_von(fenster)
-    return ansicht is not None and ansicht.frage_offen
-
-
-def _orch_stopp(fenster) -> None:
-    ansicht = _orch_ansicht_von(fenster)
-    if ansicht is not None:
-        try:
-            ansicht.not_aus()
-        except Exception as fehler:  # noqa: BLE001
-            log.exception("Orchestrator nicht gestoppt: %s", fehler)
-
-
-def _orch_beenden(fenster) -> None:
-    ansicht = _orch_ansicht_von(fenster)
-    if ansicht is not None:
-        try:
-            ansicht.beenden()
-        except Exception as fehler:  # noqa: BLE001
-            log.exception("Orchestrator-Faden nicht beendet: %s", fehler)
-
-
-def _orch_im_vordergrund(fenster) -> bool:
-    """Wahr, wenn gerade die Orchestrator-Ansicht sichtbar ist (Auswahl fuer F8)."""
-    ansicht = _orch_ansicht_von(fenster)
-    stapel = getattr(fenster, "_orch_stapel", None)
-    return (ansicht is not None and stapel is not None
-            and stapel.currentWidget() is ansicht)
-
-
-def _orch_beschaeftigt(fenster) -> bool:
-    """Wahr, wenn der Orchestrator arbeitet oder ein von ihm vergebener Auftrag
-    noch nicht zu Ende ist (fuer die Rueckfrage vor Strg+F4)."""
-    ansicht = _orch_ansicht_von(fenster)
-    return ansicht is not None and (ansicht.beschaeftigt() or bool(_orch_nummern_von(fenster)))
-
-
-def _orch_kontingent_von(fenster):
-    """Kontingent-Zustand: erst die Code-Sitzung, dann die des Orchestrators."""
-    zustaende = []
-    for faden in (getattr(fenster, "faden", None),
-                  getattr(_orch_ansicht_von(fenster), "faden", None)):
-        sitzung = getattr(faden, "sitzung", None)
-        if sitzung is not None:
-            try:
-                zustaende.append(sitzung.kontingent_zustand())
-            except Exception as fehler:  # noqa: BLE001
-                log.exception("Kontingent nicht lesbar: %s", fehler)
-    return orchestrator.kontingent_waehlen(*zustaende)
-
-
-def _orch_ist(fenster, eingang_datei) -> bool:
-    """Wahr, wenn diese Auftragsdatei ein Orchestrator-Auftrag ist."""
-    name = getattr(eingang_datei, "name", None)
-    return isinstance(name, str) and name in _orch_nummern_von(fenster)
-
-
-def _orch_bericht(fenster, eingang_datei, text: str, block=None,
-                  status: str = "fertig", art: str | None = None) -> None:
-    """Legt den Bericht eines beendeten Orchestrator-Auftrags ab und gibt ihn
-    als Meldung direkt an die Orchestrator-Sitzung (Etappe 1B). Nur Auftraege
-    mit Quelle "orchestrator" kommen hier an - Bruecken-Auftraege laufen
-    weiter ueber den alten Weg. Ein Fehler hier darf den Abschluss des
-    Auftrags nie verhindern."""
-    if not _orch_ist(fenster, eingang_datei):
-        return
-    nummer = _orch_nummern_von(fenster).pop(eingang_datei.name)
-    abgelegt = None
-    try:
-        abgelegt = orchestrator.bericht_ablegen(nummer, text, block)
-    except Exception as fehler:  # noqa: BLE001
-        log.exception("Orchestrator-Bericht %s nicht abgelegt: %s", nummer, fehler)
-    ansicht = _orch_ansicht_von(fenster)
-    if ansicht is None:
-        return
-    try:
-        zustand = _orch_kontingent_von(fenster)
-        ansicht.kontingent_setzen(zustand)
-        bericht = orchestrator.bericht_holen(nummer) if abgelegt else None
-        ansicht.meldung_annehmen(nummer, orchestrator.meldung_bauen(
-            nummer, block, status, bericht, orchestrator.kontingent_zeile(zustand), art))
-    except Exception as fehler:  # noqa: BLE001
-        log.exception("Orchestrator-Meldung %s nicht zugestellt: %s", nummer, fehler)
-
-
 class Werkbank(QMainWindow):
 
     def __init__(self, projekt: Projekt, sprecher: Sprecher):
         super().__init__()
         self.projekt = projekt
         self.sprecher = sprecher
-        self._erste_anzeige_erledigt = False
-        # Nur fuers Auftragsjournal (core/auftragsjournal.py): Beginn des
-        # laufenden Auftrags und Zahl der Werkzeugaufrufe.
-        self._journal_beginn: datetime | None = None
-        self._journal_werkzeuge = 0
-        auftragsjournal.projekt_setzen(projekt.name)
+        self._leser_starten()
         self.bilder: list[Path] = []
         self.letzte_antwort = ""
         self.letzter_auftrag = ""
@@ -980,18 +1284,6 @@ class Werkbank(QMainWindow):
         # damit sich die Datei erneut als Dateiverweis in die Zwischenablage
         # legen laesst (Strg+F7), ohne den Bericht neu zu bauen.
         self._letzter_bericht_pfad: Path | None = None
-        # Wahr, solange ein fertiger Bericht darauf wartet, kopiert zu werden:
-        # war das Fenster beim Ende des Auftrags nicht im Vordergrund, wuerde
-        # das Kopieren fremdes Kopiergut ueberschreiben.
-        self._bericht_wartet = False
-        # Bruecken-Nummern, deren Bericht schon in ein fremdes Fenster
-        # eingefuegt wurde (nur #CODE#, siehe _bruecke_bericht_einfuegen):
-        # jeder Bericht geht hoechstens einmal in den Chat. Dazu die Nummer
-        # des Berichts in `_letzter_bericht` (None bei Fenster-Auftraegen) und
-        # das beim Auftragsstart gemerkte Zielfenster.
-        self._bruecke_eingefuegt: set = set()
-        self._letzter_bericht_bruecke: int | None = None
-        self._code_ziel: tuple | None = None
         self.frage_offen = False
         # Steht ein #run#- oder #admin#-Befehl auf eine Rueckfrage-Antwort,
         # liegt er hier - unabhaengig von den Rueckfragen aus Claude Code
@@ -1015,6 +1307,11 @@ class Werkbank(QMainWindow):
         self._terminal_faden: TerminalFaden | None = None
         # Haelt den laufenden #BILD#-Auftrag, aus demselben Grund.
         self._bild_faden: BildFaden | None = None
+        # Laufender externer Bauer (Bauerwahl) samt Auftragskontext.
+        self._bauer_faden: BauerFaden | None = None
+        self._bauer_kontext: dict = {}
+        self._auto_claude_wechsel: list[str] | None = None
+        self._schliesst = False
         # Bruecke zu claude.ai im Browser (core/bruecke.py, Vorhaben
         # "Bruecke" Stufe B3): laeuft nur, solange der Schalter an ist
         # (siehe _bruecke_zustand_anwenden). Die drei Nummer-Felder tragen
@@ -1027,29 +1324,20 @@ class Werkbank(QMainWindow):
         self._leitstand_plan_mtime: float | None = None
         self._nachtberichte: list[NachtberichtFaden] = []
         self._bruecke_berichte: list[BerichtFaden] = []
-        self._bruecke_protokolle: list[ProtokollFaden] = []
         self._bruecke_code_nummer: int | None = None
         self._terminal_bruecke_nummer: int | None = None
         self._bild_bruecke_nummer: int | None = None
-        self._bild_ziel = None
-        # Orchestrator (core/orchestrator.py, Etappe 1A): Dateiname der
-        # Auftragsdatei -> lokale Auftragsnummer, solange der Auftrag laeuft.
-        # Leer und unbenutzt, solange der Schalter "orchestrator" aus ist.
-        self._orch_nummern: dict[str, int] = {}
-        self._orch_ansicht = None
-        self._orch_stapel = None
         # Die Blocknummer (core/bloecke.py, "Block N") eines laufenden oder
         # wartenden #CODE#-Auftrags, bis _fertig() sie in den Bericht
         # uebernimmt - None, wenn der Auftrag keine Nummer trug.
         self._aktueller_block_nummer: int | None = None
         # Block 82: Kennung des GERADE LAUFENDEN Auftrags (CODE, RUN, ADMIN
-        # oder BILD - nie zwei davon gleichzeitig) fuer die neue Leiste
-        # "Läuft: ..." ueber dem Ausgabefeld und fuer F2 - gesetzt in
+        # oder BILD - nie zwei davon gleichzeitig) fuer die F2-Ansage, gesetzt in
         # _auftrag_starten/_terminal_starten/_bild_markierung, gelesen in
         # _laeuft_kennung(). Bleibt nach Abschluss unveraendert stehen (wie
         # _laufender_modell_wunsch) statt eigens zurueckgesetzt zu werden:
         # _laeuft_kennung() prueft ohnehin zuerst, ob ueberhaupt noch etwas
-        # laeuft, ein veralteter Wert wird also nie angezeigt.
+        # laeuft, ein veralteter Wert wird also nie angesagt.
         self._laufender_block_nummer: int | None = None
         self._laufender_quelle: str = ""
         self._laufender_zeit: datetime | None = None
@@ -1084,32 +1372,22 @@ class Werkbank(QMainWindow):
         # zuletzt gemeldete Freigabezeit, bis _kontingent_fortsetzen() ihn
         # erneut startet (core/fenster.py, _fertig).
         self._kontingent_info: dict | None = None
+        # Modellwechsel bei Kontingent: erschoepfte Modelle samt Rueckkehrzeit,
+        # die in diesem Auftrag schon versuchten Modelle und die Hinweise
+        # fuer den Bericht (modellwechsel.py).
+        self._modell_erschoepft = modellwechsel.ErschoepftMerker()
+        self._kontingent_versucht: set[str] = set()
+        self._kontingent_wechsel_hinweise: list[str] = []
         self._kontingent_uhr = QTimer(self)
         self._kontingent_uhr.setSingleShot(True)
         self._kontingent_uhr.timeout.connect(self._kontingent_fortsetzen)
-        # Kontingentsperre (Etappe 2, core/kontingentsperre.py): Torwaechter vor
-        # jedem Code-Start. Gehaltene Auftraege bleiben in self._warteschlange;
-        # der Zeitgeber prueft jede Minute, ob die Sperre gefallen ist.
-        self._kontingent_tor = kontingentsperre.Tor()
-        # Not-Aus-Pause (core/notaus_pause.py): Zeitgeber fuer das Ende.
-        self._notaus_uhr = QTimer(self)
-        self._notaus_uhr.setSingleShot(True)
-        self._notaus_uhr.timeout.connect(self._notaus_pause_ende)
-        self._abbruch_uhr = QTimer(self)
-        self._abbruch_uhr.setSingleShot(True)
-        self._abbruch_uhr.timeout.connect(self._abbruch_ruhe)
-        self._kontingent_sperre_uhr = QTimer(self)
-        self._kontingent_sperre_uhr.setInterval(60_000)
-        self._kontingent_sperre_uhr.timeout.connect(self._kontingent_sperre_pruefen)
-        # Das fremde Fenster, das beim Erkennen der Markierung zuletzt vorn
-        # war - dorthin geht das Ergebnis automatisch zurueck (zielfenster.py).
-        self._terminal_ziel: tuple | None = None
-        # Claude-Lauf und Terminalbefehle haben je einen eigenen Ausgabebereich
-        # (self.verlauf bzw. self.terminal_verlauf) und je eine eigene
-        # Zustandsanzeige; keiner leert oder ueberschreibt den anderen.
-        self._terminal_beginn: datetime | None = None
-        self._bild_beginn: datetime | None = None
-        self._letzte_terminal_ausgabe = ""
+        self._terminal_block_nummer: int | None = None
+        # Wahr, solange das Ausgabefeld einem laufenden #run#/#admin#-Befehl
+        # gehoert. Ein gleichzeitig laufender Claude-Auftrag schreibt so lange
+        # nicht mit hinein, sondern wartet in `_verlauf_puffer` - sonst waere
+        # das eben geleerte Feld sofort wieder voll fremdem Text.
+        self._terminal_anzeige_belegt = False
+        self._verlauf_puffer: list[tuple[str, str]] = []
         # Waehrend `_verlauf_anhaengen` schreibt, wandert der Schreibzeiger und
         # loest `_absatz_ansagen` aus. Ohne diese Sperre laese die Stimme jeden
         # einlaufenden Absatz der Antwort mit vor.
@@ -1211,13 +1489,13 @@ class Werkbank(QMainWindow):
         self.faden.verbrauch_da.connect(self._verbrauch)
         self.faden.modelle_da.connect(self._modelle_anbieten)
         self.faden.modell_verbunden_da.connect(self._modell_verbunden)
-        self.faden.abgestuerzt_da.connect(self._faden_abgestuerzt)
-        self._schliessen_erzwingen = False
-        self._letzte_taetigkeit = ""
-        self._letzte_taetigkeit_zeit = None
 
         self._aufbauen()
         self._tasten()
+        # Orca bekommt Ansagen als Barrierefreiheits-Ereignis statt als zweite
+        # Stimme (core/sprache.py, ausgabe_entscheiden).
+        self._ansage_bruecke = AnsageBruecke(self)
+        self.sprecher.ansage_hook = self._ansage_bruecke.senden
 
         # Ansage bei Mauszeiger fuer das ganze Fenster. Sie haengt an der
         # Anwendung und gilt darum auch fuer die Einstellungsseite. Ob
@@ -1232,20 +1510,13 @@ class Werkbank(QMainWindow):
         # Rueckfrage-Ausnahmen (Internet, Loeschen im Projekt) von Anfang an
         # sichtbar - beide Schalter stehen ab Werk aus.
         self._sicherheitshinweis_aktualisieren()
-        # Modellanzeige von Anfang an sichtbar, auch vor der ersten Verbindung
-        # (Block 70, Teil B): zunaechst mit der gemerkten Wahl, _modell_verbunden
-        # ersetzt sie durch den tatsaechlich aufgeloesten Namen, sobald die
-        # Sitzung steht.
-        voll = eintrag_suchen(self.modelle, self.modell).get("voll") or self.modell
-        self.ausgabekopf.modell_zeigen(*anzeige_name(voll))
+        self.ausgabekopf.modell_zeigen("Kein Bauer aktiv")
         # Die Warteanzeige steht von Anfang an richtig da: leer, mit
         # verständlicher Beschreibung für den Screenreader.
         self._warteschlange_zeigen()
         # "Trotzdem hier ausführen" gibt es erst, wenn eine Projektwarnung
         # einen Auftrag zurueckgehalten hat.
         self._vormerkung_zeigen(False)
-        self._zustell_kachel_zeigen(0)
-        self._warte_kachel_zeigen(0)
 
         self.faden.start()
         self._wartende_absenden()
@@ -1295,7 +1566,6 @@ class Werkbank(QMainWindow):
         # echter Abschluss (abschliessen(), siehe _fertig/_terminal_fertig/
         # _bild_fertig) sie je nach erledigt/ verschiebt - verarbeiten()
         # selbst tut das nicht mehr.
-        self._nach_unsauberem_ende_behandeln()
         wieder_aufgenommen, befehle_verworfen, wegen_alter_uebersprungen = wieder_aufnehmen(
             markierung_erkennen, self.projekt.name, self._eingang_auftrag,
             bereits_erledigt=self._bericht_fuer_block_vorhanden)
@@ -1309,7 +1579,7 @@ class Werkbank(QMainWindow):
             # #RUN#/#ADMIN# werden beim Wiederaufnehmen nie automatisch
             # erneut angestossen (core/eingangsordner.py, wieder_aufnehmen) -
             # sie koennten schon gewirkt oder ein eigenes Programm gestartet
-            # haben. Die Datei liegt jetzt in abgelehnt/, der Nutzer entscheidet,
+            # haben. Die Datei liegt jetzt in abgelehnt/, dort entscheidet man,
             # ob er sie erneut schickt.
             satz = (f"{befehle_verworfen} Befehle aus dem letzten Mal wurden NICHT "
                      "automatisch wiederholt, bitte bei Bedarf erneut senden."
@@ -1336,8 +1606,8 @@ class Werkbank(QMainWindow):
 
         # Bruecke zu claude.ai im Browser (core/bruecke.py, Vorhaben
         # "Bruecke" Stufe B3): laeuft nur, solange der Schalter "bruecke_aktiv"
-        # an ist (F12 -> Verhalten, Kachel/Umschalt+F8). Ab Werk aus - dieser
-        # Aufruf bringt Thread, Kachel und Kopfzeile von Anfang an auf den
+        # an ist (F12 -> Verhalten, Chip/Umschalt+F8). Ab Werk aus - dieser
+        # Aufruf bringt Thread und Kopfzeile von Anfang an auf den
         # gemerkten Stand, auch wenn er aus einer frueheren Sitzung noch an war.
         self._bruecke_zustand_anwenden()
 
@@ -1361,10 +1631,7 @@ class Werkbank(QMainWindow):
         self._pausetaste = PausenTaste(QApplication.instance(), self._pause_ausgeloest)
         self._pausetaste_zustand_anwenden()
 
-        # Der Fensterbeobachter laeuft ab jetzt mit, nicht erst ab dem ersten
-        # #run#/#admin#-Auftrag: sonst haette genau der erste Auftrag einer
-        # Sitzung noch kein Zielfenster und das Ergebnis laege nur in der
-        # Zwischenablage (siehe zielfenster.py).
+        # Der Fensterbeobachter merkt Ziele für manuelles Einfügen.
         zielfenster.beobachter_starten()
 
         # Wartet ein Auftrag auf genau dieses Projekt, laeuft er jetzt los.
@@ -1396,20 +1663,12 @@ class Werkbank(QMainWindow):
             ("F10", "Nur lesen ein- oder ausschalten", self._nur_lesen_umschalten),
             ("Strg+Z", "Letzten Auftrag zurücknehmen", self._zuruecknehmen),
             ("Strg+B", "Bild anhängen", self._bild_waehlen),
-            ("Strg+D", "Diktat im Orchestrator aufnehmen oder beenden",
-             lambda: self._orch_ansicht is not None
-             and self._orch_ansicht.diktat_umschalten()),
             ("F5", "Zum Eingabefeld, nach Projektwarnung oder unvollständigem "
              "Block: trotzdem ausführen", self._f5),
             ("F6", "Bericht-Text kopieren", self._bericht_erneut_kopieren),
             ("Strg+F6", "Berichtordner öffnen", self._berichtordner_oeffnen),
             ("Strg+F7", "Bericht-Datei kopieren", self._berichtdatei_kopieren),
-            ("Strg+F8", "Wartende Ergebnisse zustellen", self._ergebnisse_zustellen),
-            ("F11", "Zum Claude-Verlauf",
-             lambda: self._springe(self.verlauf, "Claude-Verlauf")),
-            ("Strg+F11", "Zur Terminal-Ausgabe",
-             lambda: self._springe(self.terminal_verlauf, "Terminal-Ausgabe")),
-            ("Umschalt+F3", "Terminal-Ausgabe vorlesen", self._terminal_ausgabe_vorlesen),
+            ("F11", "Zum Verlauf", lambda: self._springe(self.verlauf, "Verlauf")),
             ("F1", "Hilfe vorlesen", self._hilfe),
             ("F9", "Projekt wechseln", self._projekt_wechseln),
             ("F4", "Warteschlange leeren", self._warteschlange_leeren),
@@ -1429,65 +1688,31 @@ class Werkbank(QMainWindow):
             # neben dem Eingabefeld und Strg+Eingabe.
             # "Aus Zwischenablage" hat keine Kachel mehr: der Waechter holt
             # markierte Auftraege von selbst. F7 bleibt als Notweg.
-            (ORCH_SYMBOL, ORCH_KENNUNG, "Strg+O", ORCH_FARBE, self._orch_umschalten),
             ("⏹", "Not-Aus", "F8", "notaus", self._not_aus),
-            ("✖", "Ansage abbrechen", "Escape", "ruhig", self.sprecher.schweig),
-            ("▶", "Letzte Antwort", "F3", "ruhig", self._antwort_vorlesen),
+            ("✖", "Ansage abbrechen", "Escape", "2", self.sprecher.schweig),
+            ("▶", "Letzte Antwort", "F3", "3", self._antwort_vorlesen),
             # Diese Kachel zeigt den Zustand an, nicht den Befehl: sie heisst
             # so, wie das Schreibrecht gerade steht.
             (ZUGRIFF_SYMBOL_SCHREIBEN, ZUGRIFF_KENNUNG, "F10",
              ZUGRIFF_FARBE_SCHREIBEN, self._nur_lesen_umschalten),
-            # Zeigt den Zustand des Schalters "Bruecke" (F12 -> Verhalten),
-            # ab Werk aus.
-            (BRUECKE_SYMBOL_AUS, BRUECKE_KENNUNG, "Umschalt+F8",
-             BRUECKE_FARBE_AUS, self._bruecke_umschalten),
-            # Zeigt den Zustand des Schalters "Leitstand" (F12 -> Leitstand),
-            # ab Werk aus.
-            (LEITSTAND_SYMBOL_AUS, LEITSTAND_KENNUNG, "Umschalt+F9",
-             LEITSTAND_FARBE_AUS, self._leitstand_umschalten),
             # Steht nur da, solange ein Auftrag vorgemerkt ist; sonst
             # ausgeblendet (_vormerkung_zeigen).
             (TROTZDEM_SYMBOL, TROTZDEM_KENNUNG, "F5", TROTZDEM_FARBE,
              self._trotzdem_hier),
-            ("⧉", "Bericht-Text kopieren", "F6", "ruhig", self._bericht_erneut_kopieren),
-            ("📎", "Bericht-Datei kopieren", "Strg+F7", "ruhig", self._berichtdatei_kopieren),
-            ("📁", "Berichtordner öffnen", "Strg+F6", "ruhig", self._berichtordner_oeffnen),
-            # Steht nur da, solange Ergebnisse auf Zustellung warten
-            # (_zustell_kachel_zeigen); sonst ausgeblendet.
-            (ZUSTELL_SYMBOL, ZUSTELL_KENNUNG, "Strg+F8", ZUSTELL_FARBE,
-             self._ergebnisse_zustellen),
-            # Steht nur da, solange etwas wartet (_warte_kachel_zeigen).
-            (WARTE_SYMBOL, WARTE_KENNUNG, "Umschalt+F4", WARTE_FARBE,
-             self._warteschlange_verwalten),
-            ("⏏", "Warteschlange leeren", "F4", "ruhig", self._warteschlange_leeren),
-            ("⟳", "Neu starten", "Strg+F4", "neustart", self._neustart),
-            ("⇄", "Projekt wechseln", "F9", "ruhig", self._projekt_wechseln),
-            ("⚙", "Einstellungen", "F12", "ruhig", self._einstellungen_zeigen),
+            ("⧉", "Bericht-Text kopieren", "F6", "2", self._bericht_erneut_kopieren),
+            ("📎", "Bericht-Datei kopieren", "Strg+F7", "3", self._berichtdatei_kopieren),
+            ("📁", "Berichtordner öffnen", "Strg+F6", "1", self._berichtordner_oeffnen),
+            ("⏏", "Warteschlange leeren", "F4", "8", self._warteschlange_leeren),
+            ("⟳", "Neu starten", "Strg+F4", "5", self._neustart),
+            ("⇄", "Projekt wechseln", "F9", "6", self._projekt_wechseln),
+            ("⚙", "Einstellungen", "F12", "7", self._einstellungen_zeigen),
         ]
-
-    def _kachelvorgabe_migrieren(self) -> None:
-        """Einmalig (Stand KACHELN_STAND): stellt die Kachelauswahl auf die
-        schlanke Vorgabe um und schaltet Brücke und Leitstand ein. Danach
-        gilt nur noch die Wahl des Nutzers."""
-        try:
-            werte = einstellungen_lesen()
-            if int(werte.get("kacheln_stand", 0) or 0) >= KACHELN_STAND:
-                return
-            werte["sichtbare_kacheln"] = list(KACHELN_VOREINSTELLUNG)
-            werte["bruecke_aktiv"] = True
-            werte["leitstand_aktiv"] = True
-            werte["kacheln_stand"] = KACHELN_STAND
-            einstellungen_schreiben(werte)
-            log.info("Kachelvorgabe auf Stand %d umgestellt", KACHELN_STAND)
-        except Exception as fehler:  # noqa: BLE001
-            log.exception("Kachelvorgabe nicht umgestellt: %s", fehler)
 
     def _kacheln_sichtbarkeit_anwenden(self) -> None:
         """Blendet die abschaltbaren Kacheln nach der gemerkten Auswahl ein
         oder aus (Einstellungen, Reiter Kacheln, Schlüssel "sichtbare_kacheln"
         in einstellungen.json). Not-Aus, Zugriffsplakette und "Trotzdem hier
         ausführen" bleiben davon unberührt, ebenso jedes Tastenkürzel."""
-        self._kachelvorgabe_migrieren()
         sichtbare = einstellungen_lesen().get("sichtbare_kacheln")
         if not isinstance(sichtbare, list):
             sichtbare = KACHELN_VOREINSTELLUNG
@@ -1501,14 +1726,6 @@ class Werkbank(QMainWindow):
                 self.kacheln.kachel_zeigen(name, name in sichtbare)
             except Exception as fehler:  # noqa: BLE001
                 log.exception("Kachel-Sichtbarkeit nicht angewendet (%s): %s", name, fehler)
-        # Die Orchestrator-Kachel haengt allein am Schalter "orchestrator".
-        try:
-            self.kacheln.kachel_zeigen(ORCH_KENNUNG, bool(orchestrator.aktiv()))
-            self.kacheln.kachel_beschriften(
-                ORCH_KENNUNG, ORCH_KENNUNG,
-                "Orchestrator. Wechselt zur Orchestrator-Ansicht, Strg O.")
-        except Exception as fehler:  # noqa: BLE001
-            log.exception("Orchestrator-Kachel nicht eingestellt: %s", fehler)
 
     def _aufbauen(self) -> None:
         mitte = QWidget()
@@ -1531,22 +1748,13 @@ class Werkbank(QMainWindow):
         balken_quer = QHBoxLayout(balken_zeile)
         balken_quer.setContentsMargins(0, 0, 0, 0)
 
-        # Reine Platzflaeche fuer den Waechter-Farbknopf (eigener Prozess,
-        # core/waechter_anzeige.py): fest links neben dem Statusbalken, gleich
-        # hoch. Mit Ansicht Orchestrator zieht sie neben dessen Titel um
-        # (_waechter_platzieren).
-        self.waechter_platzhalter = QWidget()
-        self.waechter_platzhalter.setObjectName("waechter_platzhalter")
-        self.waechter_platzhalter.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
-        self._balken_quer = balken_quer
-        balken_quer.addWidget(self.waechter_platzhalter, 0, Qt.AlignVCenter)
-
         self.balken = Aktivitaetsbalken()
         self.balken.setObjectName("balken")
+        self.balken.setStyleSheet("min-height: 64px; max-height: 64px;")
         self.balken.setProperty("zustand", "bereit")
         self.balken.setAccessibleName("Aktivitätsanzeige")
         self._letzter_zustand = "bereit"
-        balken_quer.addWidget(self.balken, 1, Qt.AlignVCenter)
+        balken_quer.addWidget(self.balken, 1)
 
         self.zeit_anzeige = QLabel("")
         self.zeit_anzeige.setObjectName("zeitanzeige")
@@ -1558,6 +1766,13 @@ class Werkbank(QMainWindow):
         # Kachelreihe direkt unter dem Balken. Sie teilt die Fensterbreite
         # gleichmaessig unter den Kacheln auf und waechst mit dem Fenster.
         self.kacheln = Kachelreihe(self._kachel_eintraege())
+        # Die Kacheln bleiben flach, damit bei grossen Schriften Platz fuer
+        # beide Chipreihen und mindestens eine Ausgabezeile bleibt.
+        self.kacheln.setStyleSheet(
+            "#kachel { min-height: 0; padding-top: 0; padding-bottom: 0; }"
+            "#kachelsymbol { font-size: 16pt; }"
+            "#kacheltext { font-size: 11pt; }"
+        )
         aufbau.addWidget(self.kacheln)
         self._kacheln_sichtbarkeit_anwenden()
 
@@ -1565,25 +1780,21 @@ class Werkbank(QMainWindow):
         self._auftrags_uhr = QTimer(self)
         self._auftrags_uhr.setInterval(1000)
         self._auftrags_uhr.timeout.connect(self._zeit_aktualisieren)
-        # Zustandsanzeigen der beiden Ausgabebereiche, sekundenweise.
-        self._bereiche_uhr = QTimer(self)
-        self._bereiche_uhr.setInterval(1000)
-        self._bereiche_uhr.timeout.connect(self._bereiche_aktualisieren)
-        self._bereiche_uhr.start()
-        # Herzschlag fuer den blinden Nutzer: jede Minute, solange etwas arbeitet.
-        self._herzschlag_uhr = QTimer(self)
-        self._herzschlag_uhr.setInterval(60000)
-        self._herzschlag_uhr.timeout.connect(self._herzschlag_ansagen)
-        self._herzschlag_uhr.start()
 
         # Eine einzige Kopfzeile ueber dem Ausgabefeld traegt alles, was zum
         # Stand der Arbeit gehoert (core/kopfzeile.py).
         self.ausgabekopf = Ausgabekopf()
+        self.ausgabekopf.lebenszeichen_rot.connect(lambda: self.sprecher.ton("wartet"))
+        self.ausgabekopf.lebenszeichen_rot.connect(self._stille_zeigen)
+        self.ausgabekopf.bruecke_umschalten_angefordert.connect(self._bruecke_chip_geklickt)
+        self.ausgabekopf.leitstand_umschalten_angefordert.connect(self._leitstand_umschalten)
         aufbau.addWidget(self.ausgabekopf)
+        self.ausgabekopf.installEventFilter(self)
         # Antippen/Anklicken der Warteanzeige oeffnet direkt "Warteschlange
         # verwalten" (Block 60) - derselbe Weg wie Umschalt+F4, nur ohne
         # Tastatur erreichbar.
         self.ausgabekopf.warteanzeige.geklickt.connect(self._warteschlange_verwalten)
+        self.ausgabekopf.such_effizienz_angetippt.connect(self._such_effizienz_oeffnen)
         # Merkt sich Schriftart und -groesse, mit der die Kopfzeile zuletzt
         # ausgemessen wurde (siehe changeEvent): so wird bei Stil-Ereignissen
         # ohne echte Schriftaenderung nicht unnoetig neu gemessen.
@@ -1596,105 +1807,25 @@ class Werkbank(QMainWindow):
         # frueheren Auftraegen in einstellungen.json.
         self.ausgabekopf.such_effizienz_zeigen(such_effizienz_prozent())
 
-        # Formatierter Text statt einfachem: nur so lassen sich Auftrag,
-        # Antwort und Rueckfrage farblich auseinanderhalten. Die Farben kommen
-        # aus verlauf.css, nicht aus dem Python.
-        # Block 82: durchgehende Leiste ueber dem Ausgabefeld. LINKS der
-        # Platzhalter fuer den Waechter-Farbknopf (core/waechter_anzeige.py,
-        # eigener Prozess, siehe _waechter_platzhalter_geometrie/
-        # _herzschlag_schreiben), dann "Läuft: ..."/"Wartet: ...". RECHTS die
-        # Kontingent-Anzeige (hierher verlegt aus der Kopfzeile, vorher dort
-        # core/kopfzeile.py Ausgabekopf.kontingent_zeigen) und ganz aussen der
-        # (von hier verschobene, vorher auf self.verlauf schwebende)
-        # Kopieren-Knopf. Eine eigene Zeile statt eines Overlays, weil sie
-        # mehrere variabel lange Texte tragen muss, die sonst mit dem Knopf
-        # kollidieren wuerden.
-        statusleiste = QWidget()
-        statusleiste.setObjectName("statusleiste")
-        statusquer = QHBoxLayout(statusleiste)
-        statusquer.setContentsMargins(0, 0, 0, 0)
-        # Alle Felder rechts vom Waechter stehen in einer umbrechenden Reihe:
-        # reicht die Breite nicht, rueckt ein Feld in die naechste Zeile, statt
-        # abgeschnitten zu werden (Sicherheit bei grosser Schrift und schmalem
-        # Fenster).
-        statusfluss_flaeche = QWidget()
-        statusfluss_flaeche.setObjectName("statusfluss")
-        statusfluss_flaeche.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
-        statusfluss = ZeilenFluss(statusfluss_flaeche, abstand=6)
-        statusfluss.setContentsMargins(0, 0, 0, 0)
-        statusfluss.setSizeConstraint(QLayout.SizeConstraint.SetNoConstraint)
-
-        # Reine Platzflaeche: der eigenstaendige Waechter-Prozess legt sich
-        # per Fenstergeometrie passgenau darauf (kein Qt-Kind, ein zweiter
-        # Prozess ueberlebt auch einen haengenden/abgestuerzten CWB). Ohne
-        # eigenen Text/Tooltip - die Farbe und ihr Name stehen am Waechter-
-        # Fenster selbst (Barrierefreiheitsname dort). Quadratisch aus
-        # stil.qss, oben buendig, wenn die Reihe mehrzeilig wird.
-        statusquer.addWidget(statusfluss_flaeche, 1)
-
-        self.laeuft_anzeige = Umbruchfeld("Läuft: –")
-        self.laeuft_anzeige.setObjectName("laeuft_anzeige")
-        self.laeuft_anzeige.setAccessibleName("Läuft")
-        statusfluss.addWidget(self.laeuft_anzeige)
-
-        self.wartet_anzeige = Umbruchfeld("Wartet: –")
-        self.wartet_anzeige.setObjectName("wartet_anzeige")
-        self.wartet_anzeige.setAccessibleName("Wartet")
-        statusfluss.addWidget(self.wartet_anzeige)
-
-        # Kontingent-Zustand (Block 36/37, Felder und Faerbung von hierher
-        # aus core/kopfzeile.py verlegt - dort stand nur noch die doppelte
-        # Anzeige): Sitzung (Fuenf-Stunden-Fenster) zuerst, dann Woche. Ohne
-        # bekannte Prozentzahl steht ein ruhiger Platzhalter statt einer
-        # erfundenen Zahl - siehe _kontingent_zeigen.
-        self.kontingent_sitzung_anzeige = Umbruchfeld("Sitzung: –")
-        self.kontingent_sitzung_anzeige.setObjectName("kontingentsitzunganzeige")
-        self.kontingent_sitzung_anzeige.setAccessibleName("Sitzungskontingent")
-        statusfluss.addWidget(self.kontingent_sitzung_anzeige)
-
-        self.kontingent_anzeige = Umbruchfeld("Woche: unter Warnschwelle")
-        self.kontingent_anzeige.setObjectName("kontingentanzeige")
-        self.kontingent_anzeige.setAccessibleName("Wochenkontingent")
-        statusfluss.addWidget(self.kontingent_anzeige)
-
         self.kopieren = QPushButton("⧉ Kopieren")
         self.kopieren.setObjectName("kopieren")
         self.kopieren.setAccessibleName("Ganze Ausgabe kopieren")
         self.kopieren.setToolTip("Ganze Ausgabe kopieren (Strg+K)")
         self.kopieren.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
+        self.kopieren.setStyleSheet("padding-top: 0; padding-bottom: 0;")
         self.kopieren.clicked.connect(self._verlauf_kopieren)
-        statusfluss.addWidget(self.kopieren)
+        self.ausgabekopf.kopieren_knopf_setzen(self.kopieren)
 
-        aufbau.addWidget(statusleiste)
-
-        # Zwei Bereiche untereinander, je mit eigener Ueberschrift, die
-        # zugleich die Zustandsanzeige ist ("Claude: bereit" / "Terminal:
-        # laeuft seit 12 Sekunden"). Claude bekommt den groesseren Teil.
-        self.claude_zustand = QLabel("Claude: bereit")
-        self.claude_zustand.setObjectName("bereichstitel")
-        self.claude_zustand.setAccessibleName("Claude Zustand")
-        aufbau.addWidget(self.claude_zustand)
-
-        self.verlauf = Ausgabetext()
+        self.verlauf = QTextEdit()
         self.verlauf.setObjectName("verlauf")
         self.verlauf.setReadOnly(True)
-        self.verlauf.setAccessibleName("Claude-Verlauf")
+        # Bei grosser Schrift gibt die Ausgabe Hoehe an die Chipreihen ab.
+        self.verlauf.setMinimumHeight(76)
+        self.verlauf.setStyleSheet("padding-top: 0; padding-bottom: 0;")
+        self.verlauf.setAccessibleName("Verlauf")
         self.verlauf.document().setDefaultStyleSheet(verlauf_stil_lesen())
         self.verlauf.cursorPositionChanged.connect(self._absatz_ansagen)
-        aufbau.addWidget(self.verlauf, 8)
-
-        self.terminal_zustand = QLabel("Terminal: bereit")
-        self.terminal_zustand.setObjectName("bereichstitel")
-        self.terminal_zustand.setAccessibleName("Terminal Zustand")
-        aufbau.addWidget(self.terminal_zustand)
-
-        self.terminal_verlauf = Ausgabetext()
-        self.terminal_verlauf.setObjectName("terminal_verlauf")
-        self.terminal_verlauf.setReadOnly(True)
-        self.terminal_verlauf.setAccessibleName("Terminal-Ausgabe")
-        self.terminal_verlauf.document().setDefaultStyleSheet(verlauf_stil_lesen())
-        self.terminal_verlauf.cursorPositionChanged.connect(self._absatz_ansagen)
-        aufbau.addWidget(self.terminal_verlauf, 4)
+        aufbau.addWidget(self.verlauf, 12)
 
         eingabezeile = QWidget()
         eingabezeile.setObjectName("eingabezeile")
@@ -1703,11 +1834,15 @@ class Werkbank(QMainWindow):
 
         self.eingabe = QPlainTextEdit()
         self.eingabe.setObjectName("eingabe")
+        self.eingabe.setStyleSheet(
+            "min-height: 1.5em; max-height: 1.5em; padding-top: 0; padding-bottom: 0;"
+        )
         self.eingabe.setAccessibleName("Auftrag eingeben")
         eingabequer.addWidget(self.eingabe)
 
         self.senden = QPushButton("↑")
         self.senden.setObjectName("senden")
+        self.senden.setStyleSheet("font-size: 22pt;")
         self.senden.setAccessibleName("Auftrag abschicken")
         self.senden.setAccessibleDescription("Wie Strg und Eingabetaste")
         # Senkrecht mitwachsend: der Knopf ist immer genau so hoch wie das
@@ -1723,34 +1858,12 @@ class Werkbank(QMainWindow):
         # Strg+Mausrad wuerde in Verlauf und Eingabefeld die Schrift zoomen und
         # die Groesse aus stil.qss dauerhaft ueberschreiben. Der Filter schluckt
         # das Ereignis, damit es gar nicht erst dazu kommt.
-        for feld in (self.verlauf, self.terminal_verlauf, self.eingabe):
+        for feld in (self.verlauf, self.eingabe):
             self._schrift_ausgang.append((feld, QFont(feld.font())))
             feld.installEventFilter(self)
             feld.viewport().installEventFilter(self)
 
-        # Rollbereich als Sicherung: Weil das Fenster kleiner werden darf als
-        # die Mindesthoehe der Arbeitsflaeche (SetNoConstraint oben), quetschte
-        # Qt die Reihen sonst unter ihre Mindesthoehe, und Kachelreihe,
-        # Kopfzeile und Statuszeile lagen uebereinander. Jetzt rollt die
-        # Flaeche, sobald der Platz nicht reicht; reicht er, ist nichts zu sehen.
-        rolle = QScrollArea()
-        rolle.setObjectName("arbeitsrolle")
-        rolle.setAccessibleName("Arbeitsfläche")
-        rolle.setWidgetResizable(True)
-        rolle.setFrameShape(QFrame.NoFrame)
-        rolle.setFocusPolicy(Qt.NoFocus)
-        rolle.setWidget(mitte)
-        self._arbeitsflaeche = rolle
-        huelle = QWidget()
-        huelle.setObjectName("huelle")
-        huellenaufbau = QVBoxLayout(huelle)
-        huellenaufbau.setContentsMargins(0, 0, 0, 0)
-        self._huelle_layout = huellenaufbau
-        if orchestrator.aktiv():
-            self._orch_einrichten(rolle)
-        else:
-            huellenaufbau.addWidget(rolle, 1)
-        self.setCentralWidget(huelle)
+        self.setCentralWidget(mitte)
         # Dieselbe Sperre wie bei `aufbau` oben, jetzt fuer das Fenster
         # selbst: ohne sie uebernaehme QMainWindow die (ungeskalierte)
         # Mindestgroesse von `mitte` unveraendert als eigene, vom
@@ -1761,7 +1874,25 @@ class Werkbank(QMainWindow):
         # Grenze wird.
         if self.layout() is not None:
             self.layout().setSizeConstraint(QLayout.SetNoConstraint)
-        self.setMinimumSize(*darstellung.FENSTER_MINDEST)
+        self.setMinimumSize(480, 360)
+        self._tab_reihenfolge_festlegen()
+
+    def _tab_reihenfolge_festlegen(self) -> list:
+        """Eingabe → Senden → Verlauf → Kopfzeile → Kacheln (zuletzt
+        Einstellungen). Verborgene Widgets überspringt Qt von selbst; die
+        Kette ist lückenlos, damit Tabulator nie in ein Loch fällt."""
+        kopf = self.ausgabekopf
+        kette = [
+            self.eingabe, self.senden, self.verlauf, self.kopieren,
+            kopf.bruecke_anzeige, kopf.leitstand_anzeige,
+            kopf.warteanzeige, kopf.such_effizienz,
+        ]
+        kacheln = list(self.kacheln.kacheln)
+        # Die Kachel "Einstellungen" steht zuletzt, damit sie am Ende der
+        # Reihe liegt, wie sie auch in der Kachelreihe zuletzt steht.
+        kette.extend(kacheln)
+        self._tab_kette = tab_reihenfolge_setzen(kette)
+        return self._tab_kette
 
     def _kuerzel_merken(self, folge: str, ziel) -> None:
         """Schreibt nur die Logzeile, dass die Taste im Fenster angekommen ist.
@@ -1770,13 +1901,9 @@ class Werkbank(QMainWindow):
         log.info("Kürzel ausgelöst: %s → %s", folge, getattr(ziel, "__name__", ziel))
 
     def _tasten(self) -> None:
-        # Mit eingeschaltetem Orchestrator sendet Strg+Eingabe je nach Ansicht
-        # an Claude Code oder an den Orchestrator (zwei Kuerzel mit derselben
-        # Taste wuerden sich gegenseitig sperren). Aus: unveraendert.
-        senden_ziel = self._senden_taste if self._orch_ansicht is not None else self._absenden
         kurz = [
-            ("Ctrl+Return", senden_ziel),
-            ("Ctrl+Enter", senden_ziel),
+            ("Ctrl+Return", self._absenden),
+            ("Ctrl+Enter", self._absenden),
             ("Esc", self._escape),
             ("F1", self._hilfe),
             ("F2", self._wo_stehen_wir),
@@ -1785,10 +1912,7 @@ class Werkbank(QMainWindow):
             ("F6", self._bericht_erneut_kopieren),
             ("Ctrl+F6", self._berichtordner_oeffnen),
             ("Ctrl+F7", self._berichtdatei_kopieren),
-            ("Ctrl+F8", self._ergebnisse_zustellen),
-            ("F11", lambda: self._springe(self.verlauf, "Claude-Verlauf")),
-            ("Ctrl+F11", lambda: self._springe(self.terminal_verlauf, "Terminal-Ausgabe")),
-            ("Shift+F3", self._terminal_ausgabe_vorlesen),
+            ("F11", lambda: self._springe(self.verlauf, "Verlauf")),
             ("F8", self._not_aus),
             ("F4", self._warteschlange_leeren),
             ("Shift+F4", self._warteschlange_verwalten),
@@ -1804,11 +1928,8 @@ class Werkbank(QMainWindow):
             ("F12", self._einstellungen_zeigen),
             ("Shift+F8", self._bruecke_umschalten),
             ("Shift+F9", self._leitstand_umschalten),
-            ("Ctrl+Shift+K", self._kontingent_freigeben),
             ("Return", self._enter),
         ]
-        if self._orch_ansicht is not None:
-            kurz.append(("Ctrl+O", self._orch_umschalten))
         # Alle Kuerzel gelten nur im eigenen Fenster, nicht in anderen.
         # Die Kuerzel werden in einer Liste behalten. Ohne eigene Verweise
         # haengen sie nur am Qt-Elternteil; die Liste macht sie zaehlbar und
@@ -1849,11 +1970,6 @@ class Werkbank(QMainWindow):
     def _taetigkeit_zeigen(self, taetigkeit: str, pfad: str = "") -> None:
         """Setzt Taetigkeit und Dateiname im Aktivitaetsbalken."""
         self.balken.taetigkeit_zeigen(taetigkeit, pfad)
-        if taetigkeit:
-            name = Path(pfad).name if pfad else ""
-            self._letzte_taetigkeit = f"{taetigkeit} {name}".strip()
-            self._letzte_taetigkeit_zeit = datetime.now()
-            self._band_beschreibung_aktualisieren()
 
     def _auftrag_aktiv(self) -> bool:
         """Wahr, solange dieses Fenster irgendeinen Auftrag abarbeitet - einen
@@ -1861,225 +1977,11 @@ class Werkbank(QMainWindow):
         Admin-Befehl bzw. Screenshot (#RUN#/#ADMIN#/#BILD#, eigene Faeden).
         Einzige Stelle, die der Herzschlag fuer core/waechter_anzeige.py
         (Modulende dieser Datei, _herzschlag_schreiben) befragt."""
-        return self._laeuft()
-
-    def _code_laeuft(self) -> bool:
-        """Wahr, solange ein Claude-Auftrag (#CODE#) belegt ist: der Arbeitsfaden
-        meldet sich beschaeftigt, das Fenster hat einen Auftrag uebergeben
-        (`_auftrag_laeuft`, schon vor der ersten Rueckmeldung des Fadens) oder
-        die Sitzung wartet auf ein erschoepftes Kontingent."""
-        faden = getattr(self, "faden", None)
         return bool(
-            getattr(faden, "faden_beschaeftigt", False)
-            or getattr(self, "_auftrag_laeuft", False)
-            or getattr(self, "_kontingent_info", None) is not None
+            self._auftrag_laeuft
+            or (self._terminal_faden is not None and self._terminal_faden.isRunning())
+            or (self._bild_faden is not None and self._bild_faden.isRunning())
         )
-
-    def _bericht_laedt_hoch(self) -> bool:
-        """Wahr, solange ein Bruecken- oder Nachtbericht noch hochgeladen wird."""
-        for liste in (getattr(self, "_bruecke_berichte", ()),
-                      getattr(self, "_nachtberichte", ())):
-            for faden in list(liste):
-                try:
-                    if faden.isRunning():
-                        return True
-                except Exception as fehler:  # noqa: BLE001
-                    log.exception("Hochladefaden nicht befragt: %s", fehler)
-        return False
-
-    def _arbeit_laeuft(self) -> bool:
-        """Wie `_laeuft`, aber ohne Berichtupload: das, was ein Abbruch
-        (Projektwechsel, Schliessen) tatsaechlich beenden muss."""
-        try:
-            return bool(
-                self._code_laeuft()
-                or (self._terminal_faden is not None and self._terminal_faden.isRunning())
-                or (self._bild_faden is not None and self._bild_faden.isRunning())
-            )
-        except Exception as fehler:  # noqa: BLE001
-            log.exception("Laufzustand nicht bestimmbar: %s", fehler)
-            return True  # im Zweifel gilt: es laeuft - lieber warten als doppelt starten
-
-    def _laeuft(self) -> bool:
-        """EINZIGE Wahrheit darueber, ob dieses Fenster arbeitet: Claude-Auftrag,
-        Terminal- oder Bildlauf oder ein offener Berichtupload. Band, Kopfzeile,
-        F2, `_absenden` und der Projektwechsel lesen nur diesen Wert."""
-        return self._arbeit_laeuft() or self._bericht_laedt_hoch()
-
-    def _laeuft_art(self) -> str:
-        """Art dessen, was gerade laeuft - fuer F2 und den Herzschlag."""
-        if self._code_laeuft():
-            return "Code"
-        if self._terminal_faden is not None and self._terminal_faden.isRunning():
-            return "Admin" if getattr(self._terminal_faden, "art", "") == "admin" else "Run"
-        if self._bild_faden is not None and self._bild_faden.isRunning():
-            return "Bild"
-        if self._bericht_laedt_hoch():
-            return "Berichtupload"
-        return ""
-
-    @staticmethod
-    def _dauer_wort(sekunden: int) -> str:
-        if sekunden < 60:
-            return f"{sekunden} Sekunden"
-        minuten = sekunden // 60
-        return "einer Minute" if minuten == 1 else f"{minuten} Minuten"
-
-    def _laeuft_satz(self) -> str:
-        """Der Satz fuer F2, solange etwas laeuft: Nummer, Art, Projekt, seit wann."""
-        sekunden = self._sekunden_seit_beginn(self._laeuft_art())
-        satz = (f"Es läuft {self._laeuft_kennung()}, Art {self._laeuft_art()}, "
-                f"Projekt {self.projekt.name}, seit {self._dauer_wort(sekunden)}.")
-        zuletzt = getattr(self, "_letzte_taetigkeit", "")
-        if zuletzt:
-            satz += f" Zuletzt: {zuletzt}."
-        return satz
-
-    # -- Projektwechsel/Schliessen bei laufendem Auftrag ---------------------
-
-    FADEN_ENDE_WARTEZEIT_MS = 30000
-
-    def _abbruch_bestaetigen(self, frage: str) -> bool:
-        """Fragt (gesprochen und als Dialog), ob der laufende Auftrag abgebrochen
-        werden darf. Vorgabe ist Nein."""
-        try:
-            self.sprecher.sprich(frage, art="frage")
-            antwort = QMessageBox.question(
-                self, "CWB", frage, QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
-            return antwort == QMessageBox.Yes
-        except Exception as fehler:  # noqa: BLE001
-            log.exception("Abbruchfrage fehlgeschlagen: %s", fehler)
-            return False
-
-    def _laeuft_beenden(self, anlass: str) -> bool:
-        """Wahr, wenn nichts mehr laeuft und der Wechsel/das Schliessen
-        weitergehen darf. Laeuft etwas, wird NICHT still weitergemacht: erst
-        fragen, dann Not-Aus, wartende Auftraege im Faden verwerfen und auf das
-        echte Ende des Fadens warten. Endet er nicht, bleibt es bei Falsch -
-        es startet nie ein zweiter Lauf neben dem alten."""
-        try:
-            if not self._arbeit_laeuft():
-                return True
-            nummer = getattr(self, "_laufender_block_nummer", None)
-            name = f"Auftrag {nummer}" if nummer is not None else "Ein Auftrag"
-            if not self._abbruch_bestaetigen(f"{name} läuft noch. Abbrechen und {anlass}?"):
-                log.info("%s abgelehnt: Auftrag laeuft noch", anlass)
-                return False
-            auftragsjournal.schreibe("abgebrochen", f"grund={anlass}", ohne_kontext=True)
-            faden = self.faden
-            if self._terminal_faden is not None and self._terminal_faden.isRunning():
-                self._terminal_faden.not_aus()
-            faden.not_aus()
-            faden.frage_beantworten(False)   # gibt eine offene Rueckfrage frei
-            faden.wartende_verwerfen()
-            faden.beenden()
-            ende = faden.wait(self.FADEN_ENDE_WARTEZEIT_MS)
-            for nebenfaden in (self._terminal_faden, self._bild_faden):
-                if nebenfaden is not None and nebenfaden.isRunning():
-                    ende = nebenfaden.wait(self.FADEN_ENDE_WARTEZEIT_MS) and ende
-            if not ende:
-                log.error("Lauf endete nicht innerhalb von %d ms (%s)",
-                          self.FADEN_ENDE_WARTEZEIT_MS, anlass)
-                self._schliessen_erzwingen = True
-                self.sprecher.sprich(
-                    "Der Auftrag lässt sich nicht beenden, es wird nicht gewechselt.",
-                    art="fehler")
-                return False
-            return True
-        except Exception as fehler:  # noqa: BLE001
-            log.exception("Laufenden Auftrag nicht beendet (%s): %s", anlass, fehler)
-            self._schliessen_erzwingen = True
-            return False
-
-    def _faden_abgestuerzt(self, fehler: str) -> None:
-        """Der Arbeitsfaden ist tot: Zustand zuruecksetzen, Warteschlange
-        freigeben (Dateien im Eingang bleiben in laeuft/ und laufen nach dem
-        Neustart weiter), ansagen."""
-        try:
-            nummer, self._bruecke_code_nummer = self._bruecke_code_nummer, None
-            self._auftrag_laeuft = False
-            self._aktueller_block_nummer = None
-            self._eingang_code_datei = None
-            self._auftrags_uhr.stop()
-            self.balken.animation_stoppen()
-            self._zustand_zeigen("fehler")
-            verworfen = len(self._warteschlange) + len(self._sparmodus_wartend)
-            self._warteschlange.clear()
-            self._sparmodus_wartend = []
-            self._warteschlange_zeigen()
-            if nummer is not None:
-                self._bruecke_bericht_hochladen(
-                    nummer, f"Arbeitsfaden abgestürzt: {fehler}. Bitte CWB neu starten.")
-            self._bruecke_protokoll_ablegen(
-                f"Arbeitsfaden abgestürzt: {fehler}", "fehler", nummer, "Arbeitsfaden abgestürzt")
-            satz = "Arbeitsfaden abgestürzt."
-            if verworfen:
-                satz += f" {verworfen} wartende Aufträge freigegeben."
-            satz += " Bitte CWB neu starten."
-            auftragsjournal.schreibe("fehler", f"faden abgestuerzt: {fehler}"[:120],
-                                     ohne_kontext=True)
-            self._status_zeigen(satz)
-            self._verlauf_anhaengen(satz, "fehler")
-            self.sprecher.sprich(satz, art="fehler")
-            self._statusleiste_aktualisieren()
-        except Exception as fehler2:  # noqa: BLE001
-            log.exception("Fadenabsturz nicht aufgefangen: %s", fehler2)
-
-    def _herzschlag_ansagen(self) -> None:
-        """Alle 60 Sekunden, solange ein Auftrag arbeitet: kurze Ansage fuer
-        den blinden Nutzer. Abschaltbar (Einstellungen, Verhalten)."""
-        try:
-            if not self._arbeit_laeuft():
-                return
-            self._band_beschreibung_aktualisieren()
-            if not einstellungen_lesen().get("herzschlag_ansage", True):
-                return
-            teile = []
-            if self._code_laeuft():
-                sekunden = self._sekunden_seit_beginn("Code")
-                if sekunden >= 55:
-                    satz = f"Claude läuft seit {self._dauer_wort(sekunden)}"
-                    zuletzt = getattr(self, "_letzte_taetigkeit", "")
-                    teile.append(satz + (f", zuletzt {zuletzt}." if zuletzt else "."))
-            if self._terminal_aktiv():
-                sekunden = self._sekunden_seit_beginn("Run")
-                if sekunden >= 55:
-                    teile.append(f"Terminal läuft seit {self._dauer_wort(sekunden)}.")
-            if teile:
-                self.sprecher.sprich(" ".join(teile), unterbrechen=False, art="immer")
-        except Exception as fehler:  # noqa: BLE001
-            log.exception("Herzschlag-Ansage fehlgeschlagen: %s", fehler)
-
-    def _band_beschreibung_aktualisieren(self) -> None:
-        """Zugaenglichkeitstext des Bandes: was zuletzt war und seit wann."""
-        try:
-            zuletzt = getattr(self, "_letzte_taetigkeit", "")
-            zeit = getattr(self, "_letzte_taetigkeit_zeit", None)
-            teile = []
-            if self._code_laeuft():
-                teile.append(f"Claude läuft seit {self._dauer_wort(self._sekunden_seit_beginn())}.")
-            if self._terminal_aktiv():
-                teile.append("Terminal läuft seit "
-                             f"{self._dauer_wort(self._sekunden_seit_beginn('Run'))}.")
-            if zuletzt:
-                um = zeit.strftime("%H:%M:%S") if zeit else "unbekannt"
-                teile.append(f"Zuletzt: {zuletzt} um {um}.")
-            self.balken.setAccessibleDescription(" ".join(teile))
-        except Exception as fehler:  # noqa: BLE001
-            log.exception("Band-Beschreibung nicht gesetzt: %s", fehler)
-
-    def _sekunden_seit_beginn(self, art: str = "Code") -> int:
-        """Sekunden seit Start der Quelle `art` (Code, Run/Admin, Bild)."""
-        merker = {"Code": "_auftrags_beginn", "Run": "_terminal_beginn",
-                  "Admin": "_terminal_beginn", "Bild": "_bild_beginn"}.get(art, "")
-        beginn = getattr(self, merker, None) if merker else None
-        return max(0, int((datetime.now() - beginn).total_seconds())) if beginn else 0
-
-    def _laeuft_seit_minuten(self) -> int:
-        beginn = getattr(self, "_auftrags_beginn", None)
-        if beginn is None:
-            return 0
-        return max(0, int((datetime.now() - beginn).total_seconds() // 60))
 
     def _auftrag_kurz(self) -> str:
         """Kurze Bezeichnung des laufenden Auftrags fuer den Herzschlag -
@@ -2146,6 +2048,9 @@ class Werkbank(QMainWindow):
             return
         sekunden = int((datetime.now() - self._auftrags_beginn).total_seconds())
         self.zeit_anzeige.setText(f"{sekunden} s")
+        # Der Name bleibt fest; der Wert steht in der Beschreibung. Ohne
+        # Ereignis, sonst meldete der Screenreader jede Sekunde neu.
+        self.zeit_anzeige.setAccessibleDescription(f"{sekunden} Sekunden")
 
     def _springe(self, feld, name: str) -> None:
         feld.setFocus()
@@ -2180,27 +2085,27 @@ class Werkbank(QMainWindow):
                                  art="fehler")
             return
         self.sprecher.sprich("Einstellungen.")
-        fenster.exec()
+        bruecke_vorher = bruecke_aktiv_lesen(einstellungen_lesen())
+        with fokus_zurueck():
+            fenster.exec()
         self._sicherheitshinweis_aktualisieren()
         self._kacheln_sichtbarkeit_anwenden()
-        if notaus_pause.von_hand_geaendert(einstellungen_lesen()):
-            self._notaus_pause_abbrechen()
-        self._bruecke_zustand_anwenden()
-        self._leitstand_zustand_anwenden()
+        self._bruecke_nach_einstellungen(bruecke_vorher)
         self._pausetaste_zustand_anwenden()
+
+    @slot_geschuetzt
+    def _such_effizienz_oeffnen(self) -> None:
+        dialog = SuchEffizienzFenster(such_effizienz_details(), self)
+        with fokus_zurueck():
+            dialog.exec()
+        dialog.deleteLater()
 
     def _wo_stehen_wir(self) -> None:
         # Block 82: "Läuft: ..."/"Wartet: ..." gehoert zu fenster.py (mehrere
         # Warteschlangen, Eingangsordner), nicht zu Sitzung.stand() - darum
         # hier angehaengt statt dort eingebaut.
-        sitzung = self.faden.sitzung
-        if self._laeuft():
-            # Nie "Nichts laeuft", solange die Leiste "Läuft: N" zeigt.
-            satz = self._laeuft_satz()
-            if sitzung is not None and getattr(sitzung, "laeuft", False):
-                satz += f" {sitzung.stand()}"
-        elif sitzung:
-            satz = sitzung.stand()
+        if self.faden.sitzung:
+            satz = self.faden.sitzung.stand()
         else:
             satz = "Noch nicht verbunden."
         self.sprecher.sprich(f"{satz} {self._statusleiste_satz()}", art="immer")
@@ -2209,14 +2114,8 @@ class Werkbank(QMainWindow):
         self.sprecher.sprich(self.letzte_antwort or "Keine Antwort vorhanden.",
                              art="immer")
 
-    def _terminal_ausgabe_vorlesen(self) -> None:
-        """Umschalt+F3: liest die letzte Terminalausgabe vor (F3 liest Claude)."""
-        self.sprecher.sprich(
-            self._letzte_terminal_ausgabe or "Keine Terminal-Ausgabe vorhanden.",
-            art="immer")
-
     def _markiertes_vorlesen(self) -> None:
-        for feld in (self.verlauf, self.terminal_verlauf, self.eingabe):
+        for feld in (self.verlauf, self.eingabe):
             markiert = feld.textCursor().selectedText().replace("\u2029", " ")
             if markiert.strip():
                 self.sprecher.sprich(markiert, art="immer")
@@ -2241,16 +2140,12 @@ class Werkbank(QMainWindow):
         self.sprecher.sprich("Schriftgröße zurückgesetzt.")
 
     def _verlauf_kopieren(self) -> None:
-        # Kopiert den Bereich, in dem der Fokus steht; sonst den Claude-Verlauf.
-        feld, name = self.verlauf, "Claude-Ausgabe"
-        if self.terminal_verlauf.hasFocus():
-            feld, name = self.terminal_verlauf, "Terminal-Ausgabe"
-        text = feld.toPlainText()
+        text = self.verlauf.toPlainText()
         if not text.strip():
-            self.sprecher.sprich(f"{name} ist leer.")
+            self.sprecher.sprich("Ausgabefenster ist leer.")
             return
         QGuiApplication.clipboard().setText(text)
-        self.sprecher.sprich(f"{name} kopiert.")
+        self.sprecher.sprich("Ausgabe kopiert.")
 
     def _absatz_ansagen(self) -> None:
         """Liest den Absatz vor, auf den der Nutzer im Ausgabefeld springt.
@@ -2258,10 +2153,9 @@ class Werkbank(QMainWindow):
         Nur bei eigener Bewegung: waehrend einlaufender Text angehaengt wird,
         wandert der Zeiger von allein - dann bleibt es still, sonst wuerde die
         Antwort doch wieder automatisch vorgelesen."""
-        feld = next((f for f in (self.verlauf, self.terminal_verlauf) if f.hasFocus()), None)
-        if self._verlauf_waechst or feld is None:
+        if self._verlauf_waechst or not self.verlauf.hasFocus():
             return
-        zeile = feld.textCursor().block().text().strip()
+        zeile = self.verlauf.textCursor().block().text().strip()
         if zeile:
             self.sprecher.sprich(zeile)
 
@@ -2272,9 +2166,6 @@ class Werkbank(QMainWindow):
         if self.frage_offen and not self.sprecher.spricht():
             self._frage_beantworten(False)
             return
-        if _orch_frage_offen(self) and not self.sprecher.spricht():
-            self._orch_ansicht.frage_beantworten(False)
-            return
         if self._pending_block is not None and not self.sprecher.spricht():
             self._block_verwerfen()
             return
@@ -2283,13 +2174,12 @@ class Werkbank(QMainWindow):
     def _enter(self) -> None:
         if self.frage_offen:
             self._frage_beantworten(True)
-        elif _orch_frage_offen(self):
-            self._orch_ansicht.frage_beantworten(True)
 
     # -- Rückfrage ----------------------------------------------------------
 
     @slot_geschuetzt
     def _frage(self, satz: str, kurz_satz: str) -> None:
+        self.ausgabekopf.lebenszeichen_melden("Claude")
         self.frage_offen = True
         self._zustand_zeigen("wartet")
         self._status_zeigen(f"Rückfrage: {satz}   Eingabe = ja, Escape = nein")
@@ -2338,12 +2228,6 @@ class Werkbank(QMainWindow):
         `block_nummer`/`quelle` (Block 82) dienen nur der Anzeige ("Läuft: ...",
         core/fenster.py _laeuft_kennung) und werden ebenso durch eine
         Rueckfrage hindurch mitgefuehrt."""
-        # Das fremde Fenster, aus dem der Auftrag kam (Zwischenablage,
-        # Waechter oder das Fenster, aus dem gerade zu CWB gewechselt wurde),
-        # steht jetzt fest - CWB selbst ist zu diesem Zeitpunkt im
-        # Vordergrund und darf hier nicht mit gemerkt werden.
-        self._terminal_ziel = (zielfenster.fenster_merken() if zielfenster.UNTER_WINDOWS
-                               else einfueger.ziel_merken())
         befehl = befehl.strip()
         if not befehl:
             self.sprecher.sprich("Nach der Markierung steht kein Befehl.", art="fehler")
@@ -2363,7 +2247,7 @@ class Werkbank(QMainWindow):
             if eingang_datei is not None:
                 verwerfen(eingang_datei, satz)
             return
-        rueckfrage_an = einstellungen_lesen().get("rueckfrage_bei_befehl", False)
+        rueckfrage_an = schutzwert("rueckfrage_bei_befehl")
         if (admin or urteil.stufe is Stufe.RUECKFRAGE) and rueckfrage_an:
             grund = "Admin-Befehl mit erhöhten Rechten" if admin else urteil.begruendung
             satz = f"{grund}: {befehl}. Fortfahren?"
@@ -2389,13 +2273,13 @@ class Werkbank(QMainWindow):
                 verwerfen(eingang_datei, "Terminal war beim Start belegt")
             return
         self._terminal_bruecke_nummer = bruecke_nummer
+        self._terminal_block_nummer = block_nummer
         self._terminal_eingang_datei = eingang_datei
         # Block 82: Kennung fuer "Läuft: ..." - siehe Docstring von
         # self._laufender_block_nummer in __init__.
         self._laufender_block_nummer = block_nummer
         self._laufender_quelle = quelle
         self._laufender_zeit = datetime.now()
-        self._terminal_beginn = self._laufender_zeit
         self._statusleiste_aktualisieren()
         art = "admin" if admin else "run"
         satz = "Admin-Befehl läuft…" if admin else "Terminalbefehl läuft…"
@@ -2403,17 +2287,17 @@ class Werkbank(QMainWindow):
         # Diese Methode ist der einzige Weg, auf dem ein Terminalbefehl
         # losgeht - egal ob #run# oder #admin#, aus dem Eingabefeld, aus der
         # Zwischenablage, vom Waechter, nach einer Rueckfrage oder aus einer
-        # Vormerkung. Darum steht das Leeren genau hier und nirgends sonst -
-        # und leert nur den Terminalbereich, nie den Claude-Verlauf.
-        self._ausgabe_leeren(f"Terminalbefehl ({art})", self.terminal_verlauf)
+        # Vormerkung. Darum steht das Leeren genau hier und nirgends sonst.
+        self._ausgabe_leeren(f"Terminalbefehl ({art})")
+        self._terminal_anzeige_belegt = True
         self._verlauf_anhaengen(befehl, "terminal")
         self._status_zeigen(satz)
         self.sprecher.sprich(satz, art="meldung")  # stumm: Zwischenmeldung
-        _journal_beginnt(self, art, bruecke_nummer, block_nummer)
         self._terminal_faden = TerminalFaden(art, befehl, self.projekt.pfad, self)
         self._terminal_faden.fertig_da.connect(self._terminal_fertig)
         self._terminal_faden.teil_da.connect(self._terminal_teil)
         self._terminal_faden.admin_wartet_auf_uac.connect(self._admin_uac_hinweis)
+        self.balken.auftrag_begonnen("terminal", block_nummer, bruecke_nummer)
         self._terminal_faden.start()
 
     @slot_geschuetzt
@@ -2438,29 +2322,21 @@ class Werkbank(QMainWindow):
         # Block 82: "Läuft: ..." zeigt wieder "–", sobald self._terminal_faden
         # nicht mehr laeuft (_laeuft_kennung prueft das zuerst).
         self._statusleiste_aktualisieren()
-        # Gehoerte der Befehl zur Bruecke (core/bruecke.py), wird die Ausgabe
-        # weiter unten zusaetzlich dorthin hochgeladen - die Rueckspielung ins
-        # zuletzt aktive fremde Fenster (Zwischenablage + Strg+V) laeuft
-        # trotzdem mit, genau wie bei allen anderen Wegen.
         bruecke_nummer, self._terminal_bruecke_nummer = self._terminal_bruecke_nummer, None
+        block_nummer, self._terminal_block_nummer = self._terminal_block_nummer, None
         # Block 70, Teil A: der Befehl ist jetzt wirklich fertig (Erfolg oder
         # Fehler) - erst jetzt gilt sein Eingangsordner-Auftrag als erledigt.
         eingang_datei, self._terminal_eingang_datei = self._terminal_eingang_datei, None
         if eingang_datei is not None:
             abschliessen(eingang_datei)
+        # Das Ausgabefeld ist ab hier wieder frei: der Befehl ist fertig, das
+        # Ergebnis kommt gleich hinein - danach darf auch Zurueckgehaltenes
+        # aus einem parallel laufenden Auftrag nachruecken.
+        self._terminal_anzeige_belegt = False
         text = ergebnis.ausgabe or ergebnis.fehler or "(keine Ausgabe)"
         kopf = "Terminalausgabe" if ergebnis.erfolg else f"Terminalausgabe (Fehler, Code {ergebnis.code})"
-        orch = _orch_ist(self, eingang_datei)
-        _orch_bericht(self, eingang_datei, f"{kopf}:\n{text}",
-                      status="fertig" if ergebnis.erfolg else "Fehler", art="RUN")
         log.info("Terminalbefehl beendet, Erfolg=%s, Code=%s", ergebnis.erfolg, ergebnis.code)
-        _journal_endet(self, bruecke_nummer, self._laufender_block_nummer, None,
-                            f"erfolg={'ja' if ergebnis.erfolg else 'nein'} code={ergebnis.code}")
-        if not ergebnis.erfolg:
-            auftragsjournal.schreibe("fehler", f"terminalbefehl code={ergebnis.code}",
-                                     nummer=bruecke_nummer, block=self._laufender_block_nummer)
         self._verlauf_anhaengen(f"{kopf}:\n{text}", "terminal")
-        self._letzte_terminal_ausgabe = text
         satz = "Terminalbefehl fertig." if ergebnis.erfolg else "Terminalbefehl fehlgeschlagen."
         befehl_lief = self._terminal_faden.befehl if self._terminal_faden else ""
         marker_treffer = next(
@@ -2485,135 +2361,18 @@ class Werkbank(QMainWindow):
                 befehl_lief,
             )
         if bruecke_nummer is not None:
-            # Hochladen an die Bruecke - zusaetzlich zur Rueckspielung unten,
-            # nicht statt ihr (wissen/plan_bruecke.md, Stufe B3).
             self._bruecke_bericht_hochladen(bruecke_nummer, text)
-        # Ergebnis geht automatisch in das Fenster zurueck, aus dem der
-        # Auftrag kam (siehe zielfenster.py) - das gilt gleich fuer Auftraege
-        # aus dem Eingabefeld, der Zwischenablage und der Bruecke. Ist beim
-        # Auftragsstart keins gemerkt worden, nimmt zielfenster.einfuegen()
-        # das zuletzt bekannte Ziel. Nur wenn noch nie eins bekannt war,
-        # bleibt das Ergebnis in der Zwischenablage liegen.
-        if orch:
-            # Orchestrator-Auftrag: das Ergebnis liegt im Berichtsspeicher
-            # (bericht_holen), nichts wird in ein fremdes Fenster eingefuegt.
-            satz += " Ergebnis an den Orchestrator."
-        elif bild_bleibt:
-            # Das Skript hat sein Bild schon selbst in die Zwischenablage
-            # gelegt - die Text-Rueckspielung wuerde es sofort wieder mit der
-            # gedruckten Meldung ueberschreiben, darum bleibt sie hier aus.
-            satz += " Bild liegt in der Zwischenablage."
-        elif (len(text) > zustellwache.TERMINAL_KURZ_GRENZE
-              and zugangsdaten_lesen() is not None):
-            # Zu lang fuer den Chat: Volltext ins Ablagefach, in den Chat nur
-            # die Kurzmeldung (mit Protokollnummer, sobald abgelegt).
-            ziel, block, erfolg = self._terminal_ziel, self._laufender_block_nummer, ergebnis.erfolg
-            projekt, zeichen = self.projekt.name, len(text)
-
-            def senden(protokoll) -> None:
-                meldung = zustellwache.kurzmeldung_terminal(
-                    bruecke_nummer, projekt, block, erfolg, protokoll, zeichen)
-                self._terminal_einfuegen(bruecke_nummer, block, ziel, meldung)
-
-            self._bruecke_protokoll_ablegen(text, "build", bruecke_nummer,
-                                            "Terminalergebnis", danach=senden)
-            satz += " Langes Ergebnis im Ablagefach, Kurzmeldung geht in den Chat."
-        else:
-            eingefuegt = self._terminal_einfuegen(
-                bruecke_nummer, self._laufender_block_nummer, self._terminal_ziel, text)
-            if eingefuegt is True:
-                satz += " Ergebnis eingefügt."
-            elif eingefuegt is False:
-                satz += " Ergebnis liegt in der Zwischenablage."
-        if bruecke_nummer is not None:
             satz += " Auch an Brücke hochgeladen."
-        self._terminal_ziel = None
+        if bild_bleibt:
+            satz += " Bild liegt in der Zwischenablage."
+        zustand = "abgebrochen" if ergebnis.abgebrochen else "fertig" if ergebnis.erfolg else "FEHLER"
+        self.balken.auftrag_beendet("terminal", ZUSTAND_TAETIGKEIT[zustand.lower()])
+        _fertigmeldung_starten(self, block_nummer, bruecke_nummer, zustand,
+                               None if bild_bleibt else text)
         self._status_zeigen(satz)
         # Abschluss eines #run#/#admin#-Auftrags - die eine Ansage am Ende.
-        if zielfenster.UNTER_WINDOWS:
-            self.sprecher.sprich(satz, art="fertig" if ergebnis.erfolg else "fehler")
-        else:
-            self._ansage_sammeln(satz, ergebnis.erfolg)
-        self._bereiche_aktualisieren(terminal_fertig=True)
-
-    def _terminal_einfuegen(self, bruecke_nummer, block, ziel, text: str):
-        """Fuegt ein Terminalergebnis (oder seine Kurzmeldung) ins Chatfenster
-        ein. Windows: True/False je nach Erfolg. Linux: Warteschlange, ein
-        Ergebnis nach dem anderen (None); die Ansage kommt gesammelt aus
-        _einfuegen_fertig."""
-        if zielfenster.UNTER_WINDOWS:
-            return bool(zielfenster.einfuegen(ziel, text))
-        zugestellt = None
-        if bruecke_nummer is not None:
-            zugestellt = self._zustellen_versuchen(bruecke_nummer, "run", text, ziel)
-        if zugestellt is None:
-            _einfuegen_mit_kennung(
-                self._einfueger_holen(), ziel, text,
-                auftragsjournal.kennung(bruecke_nummer, block, "run"))
-        return None
-
-    # -- Ergebnisse einfuegen (Linux) ----------------------------------------
-
-    def _einfueger_holen(self):
-        """Legt die Einfuege-Warteschlange beim ersten Gebrauch an."""
-        if getattr(self, "_einfueger", None) is None:
-            self._einfueger = einfueger.Einfueger(
-                einfueger.XdotoolWerkzeug(),
-                _QtZwischenablage(),
-                lambda ms, funktion: QTimer.singleShot(ms, funktion),
-                lambda: bool(einstellungen_lesen().get("ergebnis_enter", True)),
-                self._einfuegen_fertig,
-                zielfenster.bild_in_zwischenablage_legen,
-            )
-            self._ansagen: list = []
-            self._ablage_hinweis = False
-            self._ansage_zeitgeber = QTimer(self)
-            self._ansage_zeitgeber.setSingleShot(True)
-            self._ansage_zeitgeber.timeout.connect(self._ansage_sprechen)
-        return self._einfueger
-
-    def _einfuegen_fertig(self, erfolge: int, gescheitert: list) -> None:
-        if gescheitert:
-            self._ablage_hinweis = True
-            self._ansage_zeitgeber.start(ANSAGE_SAMMELZEIT_MS)
-
-
-    def _ansage_sammeln(self, satz: str, erfolg: bool) -> None:
-        self._einfueger_holen()
-        self._ansagen.append((satz, erfolg))
-        self._ansage_zeitgeber.start(ANSAGE_SAMMELZEIT_MS)
-
-    @slot_geschuetzt
-    def _ansage_sprechen(self) -> None:
-        """Eine gemeinsame Ansage fuer alle Ergebnisse, die kurz nacheinander
-        fertig wurden. Laeuft die Warteschlange noch, wird weiter gesammelt."""
-        if self._einfueger is not None and self._einfueger.wartend():
-            self._ansage_zeitgeber.start(ANSAGE_SAMMELZEIT_MS)
-            return
-        ansagen, self._ansagen = self._ansagen, []
-        hinweis, self._ablage_hinweis = self._ablage_hinweis, False
-        if not ansagen and not hinweis:
-            return
-        if len(ansagen) == 1:
-            satz = ansagen[0][0]
-        elif ansagen:
-            schlecht = sum(1 for _, erfolg in ansagen if not erfolg)
-            satz = f"{len(ansagen)} Terminalbefehle fertig."
-            if schlecht:
-                satz += f" {schlecht} davon fehlgeschlagen."
-        else:
-            satz = ""
-        if hinweis:
-            if QGuiApplication.clipboard().text():
-                satz = (satz + " Ergebnis liegt in der Zwischenablage.").strip()
-            else:
-                log.warning("Ergebnis nicht in der Zwischenablage: sie ist leer, "
-                            "die Ansage nennt sie nicht")
-        # Gibt es nur den Zwischenablage-Hinweis (kein Terminalbefehl dahinter,
-        # z.B. nach einem Bruecken-Bericht), darf er eine laufende
-        # "Fertig."-Ansage nicht abbrechen.
-        self.sprecher.sprich(satz, unterbrechen=bool(ansagen),
-                             art="fertig" if all(e for _, e in ansagen) else "fehler")
+        self.sprecher.sprich(satz, art="fertig" if ergebnis.erfolg else "fehler")
+        self._verlauf_nachtragen()
 
     # -- Bild (#BILD#) --------------------------------------------------------
 
@@ -2658,7 +2417,7 @@ class Werkbank(QMainWindow):
         Tasten wirkungslos; geprueft wird das bei jedem Tastendruck neu,
         damit ein Umschalten sofort wirkt. Seit Block 657 Standard AUS: das
         eigenstaendige Werkzeug "Pausetaste"
-        (%USERPROFILE%\\.cwb-werkzeuge\\pausetaste) uebernimmt die
+        (~/.cwb-werkzeuge/pausetaste) uebernimmt die
         Taste, dieser Weg hier funktionierte nur einmal pro CWB-Lauf
         zuverlaessig."""
         if not einstellungen_lesen().get("pause_screenshot", False):
@@ -2669,8 +2428,7 @@ class Werkbank(QMainWindow):
     def _bild_markierung(self, *, bruecke_nummer: int | None = None,
                           eingang_datei: Path | None = None,
                           block_nummer: int | None = None,
-                          quelle: str = "Eingabe",
-                          angenommen_vermerkt: bool = False) -> None:
+                          quelle: str = "Eingabe") -> None:
         """Verarbeitet einen #BILD#-Auftrag: die Markierung allein genuegt,
         es gehoert kein Befehlstext dahinter. Laeuft nie ueber Claude Code
         und nie ueber das Terminal - kein Ausgabefeld wird belegt, keine
@@ -2688,34 +2446,18 @@ class Werkbank(QMainWindow):
             if eingang_datei is not None:
                 verwerfen(eingang_datei, "Screenshot-Weg war beim Start belegt")
             return
-        if not angenommen_vermerkt and bruecke_nummer is None and eingang_datei is None:
-            # Kachel, Pause-Taste, Zwischenablage: ohne diese Zeile fehlte im
-            # Journal die Annahme (Eingabefeld, Bruecke und Eingang schreiben
-            # sie selbst und melden angenommen_vermerkt).
-            auftragsjournal.angenommen(
-                "pausetaste" if quelle == "Eingabe" else quelle.lower(),
-                block=block_nummer, art="bild")
         self._bild_bruecke_nummer = bruecke_nummer
         self._bild_eingang_datei = eingang_datei
-        # Nur ueber die Bruecke (Linux): Chatfenster jetzt merken, solange der
-        # Nutzer noch dort ist - das Bild geht am Ende dorthin.
-        self._bild_ziel = None
-        if bruecke_nummer is not None and not zielfenster.UNTER_WINDOWS:
-            try:
-                self._bild_ziel = einfueger.ziel_merken()
-            except Exception as fehler:  # noqa: BLE001
-                log.exception("Zielfenster fuer Bild nicht gemerkt: %s", fehler)
         self._laufender_block_nummer = block_nummer
         self._laufender_quelle = quelle
         self._laufender_zeit = datetime.now()
-        self._bild_beginn = self._laufender_zeit
         self._statusleiste_aktualisieren()
         log.info("Bild-Auftrag gestartet (#BILD#)")
         self._status_zeigen("Screenshot wird geholt…")
         self.sprecher.sprich("Screenshot wird geholt…", art="meldung")  # stumm: Zwischenmeldung
-        _journal_beginnt(self, "bild", bruecke_nummer, block_nummer)
         self._bild_faden = BildFaden(self.projekt.pfad, self)
         self._bild_faden.fertig_da.connect(self._bild_fertig)
+        self.balken.auftrag_begonnen("bild", block_nummer, bruecke_nummer)
         self._bild_faden.start()
 
     @slot_geschuetzt
@@ -2728,37 +2470,36 @@ class Werkbank(QMainWindow):
         # eine kurze Textmeldung - der lokale Ablauf (Zwischenablage, Ansage)
         # bleibt unveraendert, ein blinder Nutzer am PC profitiert ja genauso.
         bruecke_nummer, self._bild_bruecke_nummer = self._bild_bruecke_nummer, None
+        self.balken.auftrag_beendet("bild", "fertig" if ergebnis.erfolg else "Fehler")
         # Block 70, Teil A: der Screenshot-Auftrag ist jetzt wirklich fertig
         # (Erfolg oder Fehler) - erst jetzt gilt sein Eingangsordner-Auftrag
         # als erledigt.
         eingang_datei, self._bild_eingang_datei = self._bild_eingang_datei, None
         if eingang_datei is not None:
             abschliessen(eingang_datei)
-        _journal_endet(self, bruecke_nummer, self._laufender_block_nummer, "bild",
-                            f"erfolg={'ja' if ergebnis.erfolg else 'nein'}")
         if ergebnis.erfolg:
             log.info(
                 "Screenshot bereit: %s (%dx%d)", ergebnis.pfad, ergebnis.breite, ergebnis.hoehe
             )
-            # Bild erst hier in die Zwischenablage legen: dieser Slot
+            # Dateiverweis erst hier in die Zwischenablage legen: dieser Slot
             # laeuft auf dem GUI-Thread (fertig_da-Signal), waehrend der
-            # BildFaden-Thread QClipboard nicht anfassen darf. Unter Linux
-            # nur als image/png-Daten (kein Dateipfad, sonst lehnt Chrome ab),
-            # unter Windows als Dateiverweis (zielfenster.bild_in_zwischenablage_legen).
-            if not zielfenster.bild_in_zwischenablage_legen(str(ergebnis.pfad)):
-                log.error("Screenshot nicht in die Zwischenablage gelegt: %s", ergebnis.pfad)
+            # BildFaden-Thread QClipboard nicht anfassen darf.
+            if not zielfenster.datei_in_zwischenablage_legen(str(ergebnis.pfad)):
+                log.error("Screenshot-Dateiverweis nicht in die Zwischenablage gelegt")
                 self._status_zeigen(f"Screenshot liegt nur unter: {ergebnis.pfad}")
-                self.sprecher.sprich("Fehler. Bild nicht in der Zwischenablage.", art="fehler")
+                self.sprecher.sprich(
+                    "Screenshot bereit, aber nicht in die Zwischenablage gelegt.", art="fehler"
+                )
                 if bruecke_nummer is not None:
                     self._bruecke_bericht_hochladen(
                         bruecke_nummer,
-                        f"Fehler. Bild nicht in der Zwischenablage: {ergebnis.pfad}",
+                        f"Screenshot bereit, aber nicht in die Zwischenablage gelegt: "
+                        f"{ergebnis.pfad}",
                     )
-                    self._bild_hinweis(bruecke_nummer, "Bild nicht in der Zwischenablage.")
                 return
             self._status_zeigen(f"Screenshot bereit: {ergebnis.pfad}")
             # Die eine kurze Ansage - kein Text geht ins Ausgabefeld, die
-            # Zwischenablage traegt schon das Bild und bleibt
+            # Zwischenablage traegt schon den Dateiverweis und bleibt
             # unangetastet.
             self.sprecher.sprich("Screenshot bereit.", art="fertig")
             if bruecke_nummer is not None:
@@ -2767,8 +2508,6 @@ class Werkbank(QMainWindow):
                     f"Screenshot bereit ({ergebnis.breite}x{ergebnis.hoehe}). Die Bilddatei "
                     f"selbst lässt sich über die Brücke nicht hochladen, nur diese Meldung.",
                 )
-                # Nur Brueckenauftraege: das Bild selbst in den Chat.
-                self._bild_in_chat(bruecke_nummer, str(ergebnis.pfad))
         else:
             log.error("Screenshot fehlgeschlagen: %s", ergebnis.fehler)
             self._status_zeigen(f"Screenshot fehlgeschlagen: {ergebnis.fehler}")
@@ -2778,7 +2517,6 @@ class Werkbank(QMainWindow):
             if bruecke_nummer is not None:
                 self._bruecke_bericht_hochladen(
                     bruecke_nummer, f"Screenshot fehlgeschlagen: {ergebnis.fehler}")
-                self._bild_hinweis(bruecke_nummer, str(ergebnis.fehler or "unbekannt"))
 
     # -- Modellwahl ---------------------------------------------------------
 
@@ -2799,15 +2537,16 @@ class Werkbank(QMainWindow):
         sich bei jedem Verbindungsaufbau und jedem Modellwechsel mit dem
         tatsaechlich aufgeloesten Modellnamen (core/sitzung.py,
         Sitzung.modell_name, z.B. "claude-sonnet-5") - nicht nur beim
-        allerersten Aufbau. Zeigt ihn dauerhaft in der Kopfzeile (core/
-        kopfzeile.py, modell_zeigen) und sagt ihn an, wenn sich der Stand
+        allerersten Aufbau. Aktualisiert die Kopfzeile
+        waehrend Claude-Auftraegen. Sagt den Namen an, wenn sich der Stand
         seit der letzten Ansage geaendert hat; eine reine Kontingent-
         Reconnect mit demselben Modell wiederholt die Ansage darum nicht.
         Weicht der aufgeloeste Name von der gespeicherten Wahl ab (z.B. weil
         das Abo das gewaehlte Modell nicht mehr hergibt), warnt die Ansage
         ausdruecklich statt nur den neuen Namen zu nennen."""
         lang, kurz = anzeige_name(modell_name)
-        self.ausgabekopf.modell_zeigen(lang, kurz)
+        if self._bauer_faden is None and self._auftrag_laeuft:
+            self.ausgabekopf.modell_zeigen(lang, kurz)
         if self._modell_eigenauftrag_rest > 0:
             # Block 77, Punkte 1/2: Hin- oder Rueckwechsel eines einmaligen
             # Modellwechsels fuer genau einen Auftrag (_auftrag_starten) -
@@ -2835,17 +2574,11 @@ class Werkbank(QMainWindow):
     # -- Ereignisse aus der Sitzung ----------------------------------------
 
     def _bereit(self) -> None:
-        # Modellwechsel, Neuverbinden und Code-Index melden "bereit", auch
-        # waehrend ein Auftrag noch arbeitet - dann darf das Band nicht
-        # umspringen und nichts angesagt werden.
-        if self._laeuft():
-            log.info("Bereit-Meldung uebergangen, es laeuft noch etwas")
-            return
         self._zustand_zeigen("bereit")
         modell = self.faden.sitzung.modell_name if self.faden.sitzung else ""
         zusatz = f", Modell {modell}" if modell else ""
         self._status_zeigen(f"Bereit — Projekt {self.projekt.name}{zusatz}")
-        self.sprecher.melde("bereit", "Claude bereit.", sprechen=True)
+        self.sprecher.melde("bereit", "Bereit.", sprechen=True)
 
     @slot_geschuetzt
     def _ereignis(self, zustand: str, ansage: str, detail: str,
@@ -2867,23 +2600,12 @@ class Werkbank(QMainWindow):
         'hinweis', siehe sprache.ERLAUBTE_ARTEN), steht in der Statuszeile
         und als Hinweiszeile im Ausgabefeld; Balken und Ton bleiben, wie sie
         sind, der Auftrag laeuft ohne Unterbrechung weiter."""
+        if (zustand in WERKZEUG_ZUSTAENDE and taetigkeit) or ansage == "Ueberlegt":
+            self.ausgabekopf.lebenszeichen_melden("Claude")
         if hinweis:
             self._status_zeigen(ansage)
             self._verlauf_anhaengen(detail or ansage, "hinweis")
             self.sprecher.sprich(kurzfassen(ansage), unterbrechen=False, art="hinweis")
-            return
-        if zustand in ("fertig", "bereit") and self._laeuft():
-            # Waehrend des Auftrags (auch Nachtrag, Neuverbinden) setzt nur
-            # `_fertig` das Band auf fertig, wenn Bericht und Upload stehen.
-            log.info("Zustand %s waehrend des Laufs uebergangen", zustand)
-            return
-        if zustand in WERKZEUG_ZUSTAENDE and not self._laeuft():
-            # Arbeitszustand ohne Auftrag: der Code-Index meldet beim
-            # Verbinden "denkt" (Indizieren), bei "uebersprungen" folgt aber
-            # kein "fertig" - das Band bliebe im Leerlauf blau. Auch
-            # Nachzuegler nach dem Auftragsende landen hier. Das Band zeigt
-            # nur, was wirklich laeuft.
-            log.info("Zustand %s ohne laufenden Auftrag uebergangen", zustand)
             return
         self._zustand_zeigen(zustand)
         self._taetigkeit_zeigen(
@@ -2896,7 +2618,6 @@ class Werkbank(QMainWindow):
             self._status_zeigen(ansage)
             self._verlauf_anhaengen(ansage, "fehler")
         elif zustand in WERKZEUG_ZUSTAENDE and taetigkeit:
-            self._journal_werkzeuge = getattr(self, "_journal_werkzeuge", 0) + 1
             self._verlauf_anhaengen(
                 self._werkzeug_zeile(taetigkeit, pfad, ansage), zustand
             )
@@ -2916,85 +2637,130 @@ class Werkbank(QMainWindow):
         ziel = ansage.split(": ", 1)[1] if ": " in ansage else ""
         return f"{taetigkeit}: {ziel}" if ziel else taetigkeit
 
-    def _ausgabe_leeren(self, grund: str, feld=None) -> None:
-        """Leert einen Ausgabebereich (Vorgabe: den Claude-Verlauf). Einzige
-        Stelle, an der das geschieht - der Logeintrag macht hinterher
-        nachweisbar, ob und wofuer geleert wurde."""
-        feld = feld if feld is not None else self.verlauf
+    def _ausgabe_leeren(self, grund: str) -> None:
+        """Leert das Ausgabefeld. Einzige Stelle, an der das geschieht - der
+        Logeintrag macht hinterher nachweisbar, ob und wofuer geleert wurde,
+        statt es beim naechsten Zweifel wieder raten zu muessen."""
         try:
-            feld.clear()
-            log.info("Ausgabefeld geleert (%s): %s", feld.objectName(), grund)
+            self.verlauf.clear()
+            self._letzter_anzeigebefehl = None
+            self._letzter_sprecher = ""
+            self._verlauf_puffer.clear()
+            log.info("Ausgabefeld geleert: %s", grund)
         except Exception as fehler:  # noqa: BLE001
             log.exception("Ausgabefeld nicht geleert (%s): %s", grund, fehler)
 
+    def _terminal_belegt(self) -> bool:
+        """Gehoert das Ausgabefeld gerade einem laufenden Terminalbefehl? Der
+        Merker allein genuegt nicht: bliebe er nach einem Absturz des Fadens
+        haengen, verschwaende jede weitere Ausgabe im Puffer. Darum zaehlt
+        zusaetzlich, ob der Faden ueberhaupt noch laeuft."""
+        if not self._terminal_anzeige_belegt:
+            return False
+        faden = self._terminal_faden
+        if faden is None or not faden.isRunning():
+            self._terminal_anzeige_belegt = False
+            return False
+        return True
+
+    def _verlauf_nachtragen(self) -> None:
+        """Traegt nach, was waehrend eines Terminalbefehls zurueckgehalten
+        wurde - nichts geht verloren, es kommt nur spaeter."""
+        if not self._verlauf_puffer:
+            return
+        wartend, self._verlauf_puffer = self._verlauf_puffer, []
+        log.info("Zurueckgehaltene Absaetze nachgetragen: %d", len(wartend))
+        for text, art in wartend:
+            self._absatz_schreiben(text, art)
+
     def _verlauf_anhaengen(self, text: str, art: str = "antwort") -> None:
-        """Haengt einen Absatz an den passenden Bereich: Terminaltext
-        (Art 'terminal') in die Terminal-Ausgabe, alles andere in den
-        Claude-Verlauf. Die Art bestimmt die Klasse (Farbe aus verlauf.css)
-        und das Vorsatzzeichen; unbekannte Arten gelten als Antwort. Die
-        beiden Bereiche beeinflussen sich nicht - es gibt nichts
-        Zurueckzuhalten."""
+        """Haengt einen Absatz an das Ausgabefeld. Die Art bestimmt die Klasse
+        (Farbe aus verlauf.css) und das Vorsatzzeichen; unbekannte Arten
+        gelten als gewoehnliche Antwort.
+
+        Laeuft gerade ein #run#/#admin#-Befehl, wird alles zurueckgehalten,
+        was nicht zu ihm gehoert - nur so bleibt wirklich nur der aktuelle
+        Befehl sichtbar. Rueckfragen und Fehler gehen immer sofort durch, die
+        darf niemand uebersehen."""
         if art not in VERLAUF_ARTEN:
             art = "antwort"
-        feld = self.terminal_verlauf if art == "terminal" else self.verlauf
-        self._absatz_schreiben(text, art, feld)
+        if art not in ("terminal", "frage", "fehler") and self._terminal_belegt():
+            self._verlauf_puffer.append((text, art))
+            return
+        self._absatz_schreiben(text, art)
 
-    def _absatz_schreiben(self, text: str, art: str, feld=None) -> None:
-        """Schreibt einen Absatz wirklich ins Feld."""
-        feld = feld if feld is not None else self.verlauf
-        inhalt = f"{VERLAUF_ARTEN[art]}{text}".strip()
+    def _absatz_schreiben(self, text: str, art: str) -> None:
+        """Schreibt einen Absatz wirklich ins Feld - ohne die Rueckhaltung aus
+        `_verlauf_anhaengen`, damit das Nachtragen nicht wieder im Puffer
+        landet.
+
+        Liest der Nutzer gerade im Verlauf (Fokus dort), bleiben Lesecursor,
+        Auswahl und Scrollstellung unberuehrt. Nur wenn der Fokus im
+        Eingabefeld liegt, rollt das Feld ans Ende; steht der Fokus woanders,
+        folgt es dem neuen Text nur, wenn es schon ganz unten stand."""
+        vorsatz = VERLAUF_ARTEN[art]
+        if art == "antwort" and getattr(self, "_letzter_sprecher", "") != "antwort":
+            vorsatz = "Claude: "
+        inhalt = f"{vorsatz}{text}".strip()
         if not inhalt:
             return
+        leiste = self.verlauf.verticalScrollBar()
+        wird_gelesen = self.verlauf.hasFocus()
+        stand_unten = leiste.value() >= leiste.maximum() - 2
+        cursor_vorher = self.verlauf.textCursor()
+        marke = (cursor_vorher.anchor(), cursor_vorher.position())
+        stelle_vorher = leiste.value()
         self._verlauf_waechst = True
         try:
-            feld.append(
-                f'<div class="{art}">'
-                + html.escape(inhalt).replace(chr(10), "<br>")
-                + "</div>"
-            )
+            letzter = getattr(self, "_letzter_anzeigebefehl", None)
+            block = self.verlauf.document().lastBlock()
+            if art == "fuehrt_aus" and letzter and letzter[:2] == (inhalt, block.position()):
+                anzahl = letzter[2] + 1
+                cursor = QTextCursor(block)
+                cursor.movePosition(QTextCursor.EndOfBlock)
+                if anzahl > 2:
+                    cursor.movePosition(QTextCursor.Left, QTextCursor.KeepAnchor,
+                                        len(f" (x {anzahl - 1})"))
+                cursor.insertText(f" (x {anzahl})")
+                self._letzter_anzeigebefehl = (inhalt, block.position(), anzahl)
+            else:
+                self.verlauf.append(
+                    f'<div class="{art}">'
+                    + html.escape(inhalt).replace(chr(10), "<br>")
+                    + "</div>"
+                )
+                self._letzter_anzeigebefehl = (
+                    (inhalt, self.verlauf.document().lastBlock().position(), 1)
+                    if art == "fuehrt_aus" else None
+                )
+            self._letzter_sprecher = art
         except Exception as fehler:  # noqa: BLE001
             log.exception("Verlauf nicht ergänzt: %s", fehler)
             return
         finally:
             self._verlauf_waechst = False
-        leiste = feld.verticalScrollBar()
-        leiste.setValue(leiste.maximum())
-
-    # -- Zustandsanzeige je Bereich ------------------------------------------
-
-    def _terminal_aktiv(self) -> bool:
-        return self._terminal_faden is not None and self._terminal_faden.isRunning()
-
-    def _zustand_text(self, name: str, laeuft: bool, beginn) -> str:
-        if not laeuft:
-            return f"{name}: bereit"
-        sekunden = max(0, int((datetime.now() - beginn).total_seconds())) if beginn else 0
-        return f"{name}: läuft seit {self._dauer_wort(sekunden)}"
-
-    def _bereiche_aktualisieren(self, terminal_fertig: bool = False) -> None:
-        """Setzt die beiden Zustandsanzeigen ("Claude: ..." / "Terminal: ...")
-        unabhaengig voneinander. Der sichtbare Text zaehlt jede Sekunde mit;
-        die Beschreibung fuer den Screenreader wird nur bei einem Wechsel
-        zwischen laeuft und bereit gesetzt, sonst spraeche er sekuendlich."""
-        try:
-            claude_an = self._code_laeuft()
-            terminal_an = self._terminal_aktiv() and not terminal_fertig
-            for label, name, an, beginn, merker in (
-                (self.claude_zustand, "Claude", claude_an, self._auftrags_beginn,
-                 "_claude_war_an"),
-                (self.terminal_zustand, "Terminal", terminal_an, self._terminal_beginn,
-                 "_terminal_war_an"),
-            ):
-                text = self._zustand_text(name, an, beginn)
-                if label.text() != text:
-                    label.setText(text)
-                if getattr(self, merker, None) != an:
-                    setattr(self, merker, an)
-                    label.setAccessibleDescription(text)
-        except Exception as fehler:  # noqa: BLE001
-            log.exception("Bereichsanzeige nicht aktualisiert: %s", fehler)
+        if wird_gelesen:
+            # Lesecursor und Auswahl zurueck, falls Qt sie verschoben hat.
+            try:
+                cursor = self.verlauf.textCursor()
+                if (cursor.anchor(), cursor.position()) != marke:
+                    cursor = QTextCursor(self.verlauf.document())
+                    cursor.setPosition(marke[0])
+                    cursor.setPosition(marke[1], QTextCursor.KeepAnchor)
+                    gesperrt = self.verlauf.blockSignals(True)
+                    try:
+                        self.verlauf.setTextCursor(cursor)
+                    finally:
+                        self.verlauf.blockSignals(gesperrt)
+                leiste.setValue(stelle_vorher)
+            except Exception as fehler:  # noqa: BLE001
+                log.warning("Lesestelle nicht gehalten: %s", fehler)
+            return
+        if self.eingabe.hasFocus() or stand_unten:
+            leiste.setValue(leiste.maximum())
 
     def _text(self, text: str) -> None:
+        self.ausgabekopf.lebenszeichen_melden("Claude")
         self._verlauf_anhaengen(text, "antwort")
 
     def _verbrauch(self, verbrauch: dict) -> None:
@@ -3009,6 +2775,54 @@ class Werkbank(QMainWindow):
 
     @slot_geschuetzt
     def _fertig(self, bilanz: dict) -> None:
+        try:
+            self.ausgabekopf.lebenszeichen_stoppen()
+            self.ausgabekopf.modell_zeigen("Kein Bauer aktiv")
+        except Exception as fehler:
+            log.exception("Modellanzeige nach Auftragsende nicht aktualisiert: %s", fehler)
+        auto_wechsel = getattr(self, "_auto_claude_wechsel", None)
+        auto_claude = isinstance(auto_wechsel, list)
+        auto_kontext = None
+        if auto_claude:
+            self._auto_claude_wechsel = None
+            auto_kontext, self._auto_kontext = getattr(self, "_auto_kontext", None), None
+        kontingent = bilanz.get("kontingent")
+        if kontingent is not None and not bilanz.get("abgebrochen") and not self._schliesst:
+            ausweichen = (not self._aktuelle_bilder and not self.nur_lesen
+                          and einstellungen_lesen().get("kontingent_ausweichen_extern", True))
+            if ausweichen:
+                if auto_kontext is None:
+                    text = self.letzter_auftrag
+                    auto_kontext = self._revolver_kontext(
+                        text, None, self._bruecke_code_nummer, self._aktueller_block_nummer,
+                        self._eingang_code_datei)
+                    auto_kontext["claude_starten"] = functools.partial(
+                        self._claude_starten, text, [], "", False, False,
+                        self._aktueller_block_nummer, None, None, None)
+                punkt = bilanz.get("sicherungspunkt")
+                try:
+                    rueckbau_ok = (punkt is not None
+                                   and self.faden.sitzung.wache.netz.auftrag_zurueckbauen(punkt))
+                except Exception:
+                    log.exception("Rückbau nach Claude-Kontingentlimit fehlgeschlagen")
+                    rueckbau_ok = False
+                if rueckbau_ok:
+                    auto_kontext["text"] = auto_kontext["original"]
+                    bilanz = {**bilanz, "geaendert": []}
+                    if self._extern_ausweichen(auto_kontext, kontingent):
+                        return
+                    grund = "Claude: Kontingent erschöpft. Keine geeignete Patrone frei."
+                    if self._revolver_warten(auto_kontext, grund):
+                        return
+                else:
+                    self._claude_leer_merken(kontingent, datetime.now())
+                    grund = "Claude: Kontingent erschöpft. Rückbau fehlgeschlagen, Auftrag gestoppt."
+                bilanz = {**bilanz, "kontingent": None, "fehler": grund}
+            elif auto_claude:
+                bilanz = {**bilanz, "kontingent": None,
+                          "fehler": "Claude hat eine Kontingentpause gemeldet"}
+        elif kontingent is not None:
+            bilanz = {**bilanz, "kontingent": None}
         self.letzte_antwort = bilanz.get("antwort", "")
         # Gehoerte der gerade beendete Auftrag zur Bruecke (core/bruecke.py,
         # Vorhaben "Bruecke" Stufe B3), wird der Bericht weiter unten dorthin
@@ -3024,6 +2838,7 @@ class Werkbank(QMainWindow):
         # einen Wechsel).
         modell_hinweis = self._laufender_modell_hinweis or bilanz.get("modell_hinweis") or ""
         self._laufender_modell_hinweis = ""
+        _chat_messer.claude_lauf_markieren()
         # Der Platz beim Arbeitsfaden ist wieder frei; die Bilder wurden schon
         # beim Abschicken uebergeben.
         self._auftrag_laeuft = False
@@ -3035,7 +2850,7 @@ class Werkbank(QMainWindow):
         # lief. Der tatsaechlich fertige Auftrag blieb dadurch in laeuft/
         # liegen und wurde beim naechsten Neustart von wieder_aufnehmen()
         # erneut angestossen, obwohl Claude Code ihn schon erledigt hatte
-        # ("schon erledigt" - Nutzer, 07.10.2026). Darum jetzt abgesichert:
+        # (Rueckmeldung "schon erledigt", 07.10.2026). Darum jetzt abgesichert:
         # ein Fehler hier darf den Abschluss nicht mehr verhindern.
         try:
             self.balken.animation_stoppen()
@@ -3050,7 +2865,10 @@ class Werkbank(QMainWindow):
         self._kontingent_anzeige_aktualisieren()
 
         kontingent = bilanz.get("kontingent")
-        if kontingent is not None:
+        if kontingent is None:
+            self._kontingent_versucht.clear()
+            self._kontingent_wechsel_hinweise.clear()
+        if kontingent is not None and not auto_claude:
             # Das Max-Kontingent ist erschoepft (core/sitzung.py, auftrag()) -
             # kein gescheiterter Auftrag, sondern eine Pause. Weder Bericht
             # noch Bruecken-Upload noch "naechsten_starten" noch abschliessen()
@@ -3085,17 +2903,20 @@ class Werkbank(QMainWindow):
         # (siehe sprache.ERLAUBTE_ARTEN): nur Abschluss und Fehler.
         satzart = "fertig"
         if bilanz.get("fehler"):
-            zustand_ende = "fehler"
+            band_zustand = "fehler"
+            self._zustand_zeigen(band_zustand)
             satz = "Fehler."
             hinweis = f" {bilanz['fehler']}"
-            ansage = kurzfassen(f"Claude Fehler. {bilanz['fehler']}")
+            ansage = kurzfassen(f"Fehler. {bilanz['fehler']}")
             satzart = "fehler"
         elif bilanz.get("abgebrochen"):
-            zustand_ende = "abgebrochen"
+            band_zustand = "abgebrochen"
+            self._zustand_zeigen(band_zustand)
             satz = "Abgebrochen."
-            ansage = "Claude abgebrochen."
+            ansage = satz
         else:
-            zustand_ende = "fertig"
+            band_zustand = "fertig"
+            self._zustand_zeigen(band_zustand)
             geaendert = bilanz.get("geaendert", [])
             anzahl = len(geaendert)
             if anzahl == 0:
@@ -3107,10 +2928,18 @@ class Werkbank(QMainWindow):
             hinweis = " Antwort vorlesen mit F3, zurücknehmen mit Strg Z."
             # Gesprochen wird nur "Fertig" - die Bilanz (wie viele Dateien
             # geaendert) steht in Statuszeile und Ausgabefeld.
-            ansage = "Claude fertig."
+            ansage = "Fertig."
+
+        self.balken.auftrag_beendet("code", ZUSTAND_TAETIGKEIT[band_zustand])
 
         try:
             self._letzter_bericht = self._bericht_bauen(bilanz, block_nummer, modell_hinweis)
+            if auto_claude:
+                versucht = (auto_kontext or {}).get("versucht", {})
+                verlauf = [*auto_wechsel]
+                if bilanz.get("fehler"):
+                    verlauf += [f"{name}: {grund}" for name, grund in versucht.items()]
+                self._letzter_bericht = _auto_bericht("Claude", verlauf, self._letzter_bericht)
         except Exception as fehler:  # noqa: BLE001
             log.exception("Bericht nicht gebaut: %s", fehler)
             self._letzter_bericht = ""
@@ -3120,62 +2949,32 @@ class Werkbank(QMainWindow):
         )
         if self._letzter_bericht_pfad:
             hinweis += f" Bericht auch gespeichert unter {self._letzter_bericht_pfad}."
-        try:
-            auftragsjournal.schreibe(
-                "bericht_erstellt",
-                f"zeichen={len(self._letzter_bericht or '')} "
-                f"datei={'ja' if self._letzter_bericht_pfad else 'nein'}",
-                nummer=bruecke_nummer, block=block_nummer, art="code", ohne_kontext=True)
-            if bilanz.get("fehler"):
-                auftragsjournal.schreibe("fehler", str(bilanz.get("fehler"))[:120],
-                                         nummer=bruecke_nummer, block=block_nummer,
-                                         art="code", ohne_kontext=True)
-            elif bilanz.get("abgebrochen"):
-                auftragsjournal.schreibe("abgebrochen", "Not-Aus oder Abbruch",
-                                         nummer=bruecke_nummer, block=block_nummer,
-                                         art="code", ohne_kontext=True)
-            _journal_endet(self, bruecke_nummer, block_nummer, "code",
-                                "fehler" if bilanz.get("fehler") else
-                                "abgebrochen" if bilanz.get("abgebrochen") else "ok")
-        except Exception as fehler:  # noqa: BLE001
-            log.exception("Auftragsjournal (fertig): %s", fehler)
 
-        bruecke_text = self._letzter_bericht or ansage
-        orch = _orch_ist(self, eingang_datei)
-        _orch_bericht(self, eingang_datei, bruecke_text, block_nummer,
-                      "Fehler" if bilanz.get("fehler") else
-                      "abgebrochen" if bilanz.get("abgebrochen") else "fertig", "CODE")
         if bruecke_nummer is not None:
-            self._bruecke_bericht_hochladen(bruecke_nummer, bruecke_text, block_nummer)
+            self._bruecke_bericht_hochladen(
+                bruecke_nummer, self._letzter_bericht or ansage)
             hinweis += " Bericht an Brücke hochgeladen."
-        self._letzter_bericht_bruecke = bruecke_nummer
-        # Erst jetzt, mit geschriebenem Bericht und angestossenem Upload, geht
-        # das Band auf fertig (oder fehler/abgebrochen).
-        self._zustand_zeigen(zustand_ende)
-        if zustand_ende == "abgebrochen":
-            self._abbruch_rueckfall_planen()
 
         self._status_zeigen(satz)
         self._verlauf_anhaengen(satz + hinweis,
                                 "fehler" if bilanz.get("fehler") else "hinweis")
-        # Die einzige Ansage nach einem Auftrag: "Fertig" (oder der Fehler),
-        # bei Auftraegen ohne Bruecke samt Hinweis auf die Zwischenablage. Der
-        # Inhalt des Ausgabefelds wird nie von allein vorgelesen - dafuer F3.
-        # Bei Brueckenauftraegen kommt nichts mehr in die Zwischenablage: der
-        # Volltext liegt im Ablagefach, im Chat steht nur die Kurzmeldung.
-        ablage_satz = ("" if bruecke_nummer is not None or orch
-                       else self._bericht_ablegen_nach_auftrag())
-        nachsatz = getattr(self, "_notaus_nachsatz", "")
-        self._notaus_nachsatz = ""
-        if nachsatz and bilanz.get("abgebrochen"):
-            ablage_satz += " " + nachsatz
-        self.sprecher.sprich((ansage + ablage_satz).strip(), art=satzart)
-        # Die Meldung zum Bruecken-Bericht geht zusaetzlich ins zuletzt aktive
-        # Chatfenster, egal ob CWB gerade im Vordergrund ist.
-        if bruecke_nummer is not None:
-            self._bericht_zustellen(bruecke_nummer, bruecke_text, bilanz,
-                                    block_nummer, self._code_ziel)
-        self._code_ziel = None
+        self._start_fertig_zeile(
+            "fertig", "Claude", block_nummer if block_nummer is not None else bruecke_nummer,
+            ok=not bilanz.get("fehler"), abgebrochen=bool(bilanz.get("abgebrochen")))
+        self.sprecher.sprich(ansage, art=satzart)
+        if bilanz.get("abgebrochen"):
+            zustand = "abgebrochen"
+        elif bilanz.get("fehler"):
+            zustand = "FEHLER"
+        else:
+            zustand = "fertig"
+        bericht_kopieren = einstellungen_lesen().get("bericht_kopieren", True)
+        ergebnistext = self._letzter_bericht if bericht_kopieren else self.letzte_antwort
+        _fertigmeldung_starten(
+            self, block_nummer, bruecke_nummer, zustand, ergebnistext or ansage,
+            bericht_pfad=self._letzter_bericht_pfad if bericht_kopieren else None,
+            protokoll_nummer=bilanz.get("protokoll_nummer"),
+        )
 
         # Wartet noch ein Auftrag, laeuft er jetzt von allein los.
         self._naechsten_starten()
@@ -3194,10 +2993,7 @@ class Werkbank(QMainWindow):
         """Block 36 (vorher 77, Punkte 3 und 4): liest nach jedem beendeten
         Auftrag die zuletzt gemeldeten RateLimitEvent-Meldungen der Sitzung
         (core/sitzung.py, `kontingent_zustand`/`sparmodus_aktiv`) und zieht
-        daraus drei Dinge: die Kontingent-Anzeige mit echten Prozentzahlen
-        fuer die Statusleiste ueber dem Ausgabefeld (Block 82, `_kontingent_zeigen`;
-        F2 nennt denselben Zustand ueber `Sitzung.stand()`), die einmalige Ansage
-        beim Ueberschreiten von
+        daraus die einmalige Ansage beim Ueberschreiten von
         90 % bzw. 95 % Wochenauslastung sowie, sofern F12 -> Verhalten ->
         "Sparmodus bei knappem Wochenkontingent" an ist (Ab Werk an), die
         Sparmodus-Umschaltung anhand der dort einstellbaren Prozent-Schwelle
@@ -3211,9 +3007,6 @@ class Werkbank(QMainWindow):
             return
         try:
             zustand = sitzung.kontingent_zustand()
-            ansicht = _orch_ansicht_von(self)
-            if ansicht is not None:
-                ansicht.kontingent_setzen(_orch_kontingent_von(self))
             self._kontingent_zeigen(
                 zustand.get("stufe", "normal"), zustand.get("text", ""),
                 zustand.get("woche_anzeige", ""), zustand.get("sitzung_anzeige"),
@@ -3249,7 +3042,7 @@ class Werkbank(QMainWindow):
                     self._warteschlange.extend(self._sparmodus_wartend)
                     self._sparmodus_wartend = []
                     self._warteschlange_zeigen()
-                    if not self._code_laeuft():
+                    if not self._auftrag_laeuft and self._kontingent_info is None:
                         self._naechsten_starten()
         except Exception as fehler:  # noqa: BLE001
             log.exception("Kontingent-Anzeige/Sparmodus nicht aktualisiert: %s", fehler)
@@ -3279,6 +3072,7 @@ class Werkbank(QMainWindow):
                 # den Fortsetzungsversuch nach der Pause.
                 "modell_wunsch": self._laufender_modell_wunsch,
                 "modell_grund": self._laufender_modell_grund,
+                "modell_wunsch_original": self._laufender_modell_wunsch,
                 # Block 82: Kennung fuer "Läuft: ..." waehrend der Pause
                 # (core/fenster.py, _laeuft_kennung).
                 "quelle": self._laufender_quelle,
@@ -3287,12 +3081,41 @@ class Werkbank(QMainWindow):
         else:
             log.info("Kontingent weiterhin erschöpft, neue Freigabezeit übernommen")
 
+        if self._kontingent_modell_wechseln(kontingent):
+            return
+
+        # Claude ist ganz erschoepft: auf einen eingetragenen externen Bauer
+        # (Codex, Kimi, MiniMax, DeepSeek) ausweichen, statt zu warten.
+        info = self._kontingent_info
+        vorspann_text = KONTINGENT_VORSPANN + (info.get("text") or "")
+        kontext = {
+            "bruecke_nummer": bruecke_nummer, "block_nummer": block_nummer,
+            "eingang_datei": eingang_datei, "text": vorspann_text,
+            "original": info.get("text") or "",
+            "bilder": list(info.get("bilder") or []), "wechsel": [],
+            "claude_starten": functools.partial(
+                self._claude_starten, vorspann_text, list(info.get("bilder") or []),
+                "", False, False, block_nummer, info.get("modell_wunsch"),
+                info.get("modell_grund"), None),
+        }
+        if self._extern_ausweichen(kontext, kontingent, neu_beginnen=True):
+            if self._kontingent_info is info:
+                self._kontingent_info = None
+            self._kontingent_versucht.clear()
+            self._statusleiste_aktualisieren()
+            return
+
+        # Alle Modelle erschoepft: der naechste Versuch beginnt wieder mit dem
+        # urspruenglichen Wunsch bzw. dem bevorzugten Modell.
+        self._kontingent_versucht.clear()
+        self._kontingent_info["modell_wunsch"] = self._kontingent_info.get(
+            "modell_wunsch_original")
         entscheidung = kontingent_entscheidung(kontingent.get("resets_at"), datetime.now())
 
         if entscheidung["wochenlimit"]:
             # Vermutlich das Wochenlimit, nicht das Fuenf-Stunden-Fenster:
             # kein automatischer Fortsetzungsversuch, die Warteschlange
-            # bleibt angehalten, bis der Nutzer selbst eingreift.
+            # bleibt angehalten, bis man selbst eingreift.
             # Block 70, Nachbesserung: abschliessen() steht hier ganz vorn,
             # VOR Anzeige, Ansage und Berichtsbau - ein Fehler dort darf
             # nicht mehr verhindern, dass die Datei aus laeuft/ kommt.
@@ -3317,6 +3140,11 @@ class Werkbank(QMainWindow):
             self._letzter_bericht_pfad = (
                 self._bericht_datei_speichern() if self._letzter_bericht else None
             )
+            _fertigmeldung_starten(
+                self, block_nummer, bruecke_nummer, "FEHLER",
+                self._letzter_bericht or grund, bericht_pfad=self._letzter_bericht_pfad,
+            )
+            self.balken.auftrag_beendet("code", "Fehler")
             self._kontingent_info = None
             self._statusleiste_aktualisieren()
             return
@@ -3336,6 +3164,158 @@ class Werkbank(QMainWindow):
         )
         self._kontingent_uhr.start(int(entscheidung["wartesekunden"] * 1000))
         self._statusleiste_aktualisieren()
+        if erster_versuch:
+            try:
+                _fertigmeldung_starten(
+                    self, block_nummer, bruecke_nummer, "WARTET",
+                    f"Alle Modelle erschöpft. {status}")
+            except Exception as fehler:  # noqa: BLE001
+                log.exception("Wartemeldung nicht zugestellt: %s", fehler)
+
+    def _claude_leer_merken(self, kontingent: dict, jetzt: datetime) -> None:
+        """Merkt Claude als leer, bis die Rueckkehrzeit aus der Meldung
+        (resets_at) erreicht ist; ohne lesbare Zeit CLAUDE_ERSATZ_MINUTEN."""
+        werte = _leser.werte("claude").werte
+        leser_zeit = lokal_naiv(werte.sitzung_reset) if werte is not None else None
+        bis = rueckkehrzeit(jetzt, str(kontingent.get("meldung") or ""),
+                            leser_zeit, kontingent.get("resets_at"))
+        _revolver.sperre_bis("Claude", bis)
+        self._revolver_status_zeigen()
+
+    def _revolver_warten(self, kontext: dict, grund: str, *, nur_claude=False,
+                         fortsetzen=False) -> bool:
+        """Alle Patronen leer: den Auftrag zurueckstellen und nach
+        NEUVERSUCH_SEKUNDEN erneut versuchen (derselbe Weg wie die
+        Kontingent-Pause). Hinweis ueber die vorhandene Zustellung."""
+        try:
+            original = kontext.get("original") or kontext.get("text") or ""
+            self._kontingent_info = {
+                "text": original, "bilder": list(self._aktuelle_bilder),
+                "revolver_neustart": True,
+                "bruecke_nummer": kontext.get("bruecke_nummer"),
+                "block_nummer": kontext.get("block_nummer"),
+                "eingang_datei": kontext.get("eingang_datei"),
+                "modell_wunsch": None, "modell_grund": None,
+                "quelle": self._laufender_quelle or "Eingabe",
+                "zeit": self._laufender_zeit,
+            }
+            if nur_claude or fortsetzen:
+                self._kontingent_info["revolver"] = (kontext, nur_claude)
+            self._auftrag_laeuft = False
+            self._auftrags_uhr.stop()
+            try:
+                self.balken.animation_stoppen()
+            except Exception as fehler:  # noqa: BLE001
+                log.exception("Anzeige beim Warten nicht aktualisiert: %s", fehler)
+            if nur_claude:
+                status = "Auftrag wartet wegen Qualitätsschutz auf Claude. Neuversuch in 10 Minuten."
+            elif fortsetzen:
+                status = "Keine weitere Patrone frei. Neuversuch in 10 Minuten."
+            else:
+                status = "Alle Patronen leer, nächster Versuch in 10 Minuten."
+            self._zustand_zeigen("wartet_kontingent")
+            self._taetigkeit_zeigen("wartet auf Kontingent")
+            self._revolver_aktiv = ""
+            self._revolver_status_zeigen(status)
+            self._revolver_protokoll_schreiben(
+                kontext, "Keine", "warten", grund,
+                min((b for _n, a, b in self._revolver_zustaende() if b), default=None))
+            self._verlauf_anhaengen(status, "hinweis")
+            ansage = status if nur_claude or fortsetzen else (
+                "Alle Patronen leer, ich versuche es alle 10 Minuten.")
+            self.sprecher.sprich(ansage, art="fehler")
+            log.warning("Revolver wartet (%s): %s", grund, status)
+            self._kontingent_uhr.start(NEUVERSUCH_SEKUNDEN * 1000)
+            self._statusleiste_aktualisieren()
+            try:
+                _fertigmeldung_starten(
+                    self, kontext.get("block_nummer"), kontext.get("bruecke_nummer"),
+                    "WARTET", status)
+            except Exception as fehler:  # noqa: BLE001
+                log.exception("Wartemeldung nicht zugestellt: %s", fehler)
+            return True
+        except Exception as fehler:  # noqa: BLE001
+            log.exception("Warten bei leerem Revolver gescheitert: %s", fehler)
+            self._kontingent_info = None
+            return False
+
+    def _extern_ausweichen(self, kontext: dict, kontingent: dict,
+                           neu_beginnen: bool = False) -> bool:
+        """Claude hat kein Kontingent mehr: startet den Auftrag auf dem ersten
+        freien externen Bauer der Revolver-Reihenfolge (core/revolver.py).
+        Schalter "kontingent_ausweichen_extern" (Standard an). Nicht bei
+        Bildern im Auftrag (die erreichen den Bauer nicht). True, wenn ein
+        Bauer uebernommen hat; sonst wird wie bisher gewartet."""
+        try:
+            werte = einstellungen_lesen()
+            if not werte.get("kontingent_ausweichen_extern", True):
+                log.info("Ausweichen auf externen Bauer ausgeschaltet")
+                return False
+            if kontext.get("bilder"):
+                log.info("Kein Ausweichen auf externen Bauer: Auftrag enthaelt Bilder")
+                return False
+            jetzt = datetime.now()
+            kontext.setdefault("original", kontext.get("text", ""))
+            self._claude_leer_merken(kontingent, jetzt)
+            kontext.setdefault("versucht", {})["Claude"] = "Kontingent"
+            reihe, moeglich, qualitaet = self._revolver_auswahl(kontext, nach="Claude")
+            if not reihe:
+                kontext["bauer_zuletzt"] = "Claude"
+                mit_ausfall = any(g.startswith("Ausfall") for g in kontext["versucht"].values())
+                return (qualitaet or (moeglich and mit_ausfall)) and self._revolver_warten(
+                    kontext, "keine geeignete Patrone frei", nur_claude=qualitaet,
+                    fortsetzen=mit_ausfall)
+            if neu_beginnen:
+                self._revolver_wieder_starten()
+            self._patrone_wechseln("Claude", reihe[0], "Kontingent", kontext)
+            return True
+        except Exception as fehler:  # noqa: BLE001
+            log.exception("Ausweichen auf externen Bauer gescheitert: %s", fehler)
+            return False
+
+    def _kontingent_modell_wechseln(self, kontingent: dict) -> bool:
+        """Schaltet bei erschoepftem Kontingent auf das naechste Modell der
+        Reihenfolge (Einstellung "modell_reihenfolge", Standard Sonnet, Opus,
+        Haiku; des Nutzers Wahl zuerst) und setzt den Auftrag sofort fort. Je
+        Modell hoechstens ein Wechsel je Auftrag. True, wenn umgeschaltet
+        wurde; False, wenn kein Modell mehr frei ist (dann wird gewartet)."""
+        try:
+            if kontingent.get("rate_limit_type") in ("five_hour", "seven_day"):
+                # Fuenf-Stunden- und Wochenfenster gelten fuer alle Claude-
+                # Modelle zugleich: ein anderes Claude-Modell wuerde nur
+                # sofort wieder abgewiesen.
+                log.info("Kontingent %s gilt fuer alle Claude-Modelle, kein Wechsel "
+                         "innerhalb von Claude", kontingent.get("rate_limit_type"))
+                return False
+            faden = getattr(self, "faden", None)
+            aktuell = kontingent.get("modell") or modellwechsel.kurzname(self.modell)
+            self._modell_erschoepft.merken(aktuell, kontingent.get("resets_at"))
+            self._kontingent_versucht.add(modellwechsel.kurzname(aktuell))
+            if faden is None or self._kontingent_info is None:
+                return False
+            reihenfolge = modellwechsel.reihenfolge_lesen(
+                einstellungen_lesen(), bevorzugt=self.modell)
+            verfuegbar = [e.get("wert") for e in self.modelle if e.get("wert")]
+            neu = modellwechsel.naechstes_modell(
+                reihenfolge, aktuell, self._kontingent_versucht, verfuegbar,
+                self._modell_erschoepft.aktuell())
+            if neu is None:
+                log.warning("Kein weiteres Modell frei (versucht: %s)",
+                            sorted(self._kontingent_versucht))
+                return False
+            satz = f"Modell gewechselt: {aktuell} -> {neu} (Grund Kontingent)"
+            self._kontingent_wechsel_hinweise.append(satz)
+            self._kontingent_info["modell_wunsch"] = neu
+            self._kontingent_info["modell_grund"] = "Kontingent erschöpft"
+            log.warning(satz)
+            self._status_zeigen(satz)
+            self._verlauf_anhaengen(satz, "hinweis")
+            self.sprecher.sprich(f"Kontingent erschöpft, weiter mit {neu}.", art="fehler")
+            QTimer.singleShot(0, self._kontingent_fortsetzen)
+            return True
+        except Exception as fehler:  # noqa: BLE001
+            log.exception("Modellwechsel bei Kontingent gescheitert: %s", fehler)
+            return False
 
     @slot_geschuetzt
     def _kontingent_fortsetzen(self) -> None:
@@ -3359,6 +3339,34 @@ class Werkbank(QMainWindow):
         if info is None:
             # F8 (Not-Aus) hat die Pause inzwischen verworfen.
             return
+        if "revolver" in info:
+            kontext, nur_claude = info["revolver"]
+            if nur_claude:
+                jetzt = datetime.now()
+                _revolver.konfigurieren(einstellungen_lesen())
+                # Eine Auslastungsmeldung aus dem letzten Lauf wird erst beim
+                # nächsten SDK-Kontakt erneuert. Eine bekannte Leersperre gilt weiter.
+                if "Claude" in _revolver.anbieter_reihe(jetzt):
+                    self._revolver_wieder_starten()
+                    self._auto_anbieter_starten("Claude", kontext)
+                    return
+                self._revolver_warten(kontext, "Claude noch nicht frei", nur_claude=True)
+            else:
+                name = kontext["bauer_zuletzt"]
+                reihe, moeglich, qualitaet = self._revolver_auswahl(kontext, nach=name)
+                if reihe:
+                    self._revolver_wieder_starten()
+                    self._patrone_wechseln(name, reihe[0], kontext["versucht"][name], kontext)
+                elif qualitaet or moeglich:
+                    self._revolver_warten(kontext, "keine weitere Patrone frei",
+                                         nur_claude=qualitaet, fortsetzen=True)
+                else:
+                    grund = "Alle geeigneten Patronen versucht, Auftrag fehlgeschlagen."
+                    bericht = grund + "\n\nVersuchte Patronen:\n" + "\n".join(
+                        f"- {patrone}: {ursache}" for patrone, ursache in kontext["versucht"].items())
+                    self._bauer_kontext = {k: v for k, v in kontext.items() if k != "bauer"}
+                    self._bauer_fertig({"grund": grund, "bericht": bericht})
+            return
         if info.get("eingang_datei") is not None:
             projekt = self._naechstes_fremdes_projekt()
             if projekt is not None:
@@ -3372,12 +3380,14 @@ class Werkbank(QMainWindow):
                     0, lambda zielprojekt=projekt: self._auto_projekt_wechseln(zielprojekt))
                 return
         log.info("Kontingent-Pause vorbei, setze Auftrag fort: %s", info["text"][:120])
+        text = info["text"] if info.get("revolver_neustart") else KONTINGENT_VORSPANN + info["text"]
         self._auftrag_starten(
-            f"{KONTINGENT_VORSPANN}{info['text']}", info["bilder"], ansagen=False,
+            text, info["bilder"], ansagen=False,
             bruecke_nummer=info["bruecke_nummer"], block_nummer=info["block_nummer"],
             eingang_datei=info.get("eingang_datei"),
             modell_wunsch=info.get("modell_wunsch"), modell_grund=info.get("modell_grund"),
             quelle=info.get("quelle") or "Eingabe", zeit=info.get("zeit"),
+            modell_hinweis="\n".join(getattr(self, "_kontingent_wechsel_hinweise", [])),
         )
 
     def _bericht_bauen(self, bilanz: dict, block_nummer: int | None = None,
@@ -3532,95 +3542,14 @@ class Werkbank(QMainWindow):
         try:
             if sys.platform == "win32":
                 os.startfile(str(ordner))  # noqa: S606
-            else:
-                subprocess.Popen(["xdg-open", str(ordner)],
-                                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                                 stderr=subprocess.DEVNULL)
+            elif not QDesktopServices.openUrl(QUrl.fromLocalFile(str(ordner))):
+                raise OSError("Kein Dateimanager erreichbar")
         except OSError as fehler:
-            log.exception("Explorer nicht zu öffnen (%s): %s", ordner, fehler)
+            log.exception("Dateimanager nicht zu öffnen (%s): %s", ordner, fehler)
             self.sprecher.sprich("Der Ordner ließ sich nicht öffnen.", art="fehler")
             return
         log.info("Berichtordner geöffnet: %s", ordner)
         self.sprecher.sprich("Berichtordner geöffnet.", art="meldung")
-
-    def _bericht_ablegen(self) -> str:
-        """Legt den Bericht in die Zwischenablage: vorzugsweise als
-        Dateiverweis auf die gespeicherte Berichtdatei (self.
-        _letzter_bericht_pfad), sonst als Text. So laesst er sich mit Strg+V
-        andernorts als echter Anhang einfuegen statt als leerer Text.
-
-        Rückgabe nennt, welche der beiden Formen jetzt dort liegt - haengt
-        sich an den Ergebnissatz an, damit Bilanz und Zwischenablage-Hinweis
-        in einer einzigen Ansage zusammenkommen statt in zwei kurz
-        hintereinander. Genannt wird nur, was nach dem Schreiben zurueckgelesen
-        wurde (`zwischenablage_enthaelt_datei`/`_text`); sonst bleibt der Satz
-        leer und eine WARNING-Zeile im Log nennt den Grund."""
-        if self._letzter_bericht_pfad:
-            if datei_in_zwischenablage(self._letzter_bericht_pfad):
-                ok, grund = zwischenablage_enthaelt_datei(self._letzter_bericht_pfad)
-                if ok:
-                    auftragsjournal.schreibe("ablage_zwischenablage", "datei")
-                    return " Bericht-Datei liegt in der Zwischenablage."
-            else:
-                grund = "Datei liess sich nicht ablegen"
-            log.warning("Bericht-Datei nicht in der Zwischenablage (%s): %s",
-                        self._letzter_bericht_pfad, grund)
-            auftragsjournal.schreibe("ablage_zwischenablage", f"datei NICHT belegt: {grund}")
-        if self._letzter_bericht:
-            try:
-                QGuiApplication.clipboard().setText(self._letzter_bericht)
-            except Exception as fehler:  # noqa: BLE001
-                log.exception("Bericht nicht in die Zwischenablage gelegt: %s", fehler)
-                return " Bericht konnte nicht kopiert werden."
-            ok, grund = zwischenablage_enthaelt_text(self._letzter_bericht)
-            if ok:
-                auftragsjournal.schreibe("ablage_zwischenablage", "text")
-                return " Bericht-Text liegt in der Zwischenablage."
-            log.warning("Bericht-Text nicht in der Zwischenablage: %s", grund)
-            auftragsjournal.schreibe("ablage_zwischenablage", f"text NICHT belegt: {grund}")
-            return ""
-        return " Bericht konnte nicht erstellt werden."
-
-    def _bericht_ablegen_nach_auftrag(self) -> str:
-        """Legt den Bericht nach jedem Auftrag in die Zwischenablage (siehe
-        _bericht_ablegen), sofern in den Einstellungen nicht abgeschaltet.
-
-        Abgelegt wird nur, wenn das CWB-Fenster im Vordergrund ist. Sonst
-        wuerde das ueberschreiben, was der Nutzer inzwischen anderswo kopiert
-        hat; es wird dann gemerkt und beim naechsten Wechsel ins Fenster
-        nachgelegt."""
-        if not self._letzter_bericht:
-            return " Bericht konnte nicht erstellt werden."
-        if not einstellungen_lesen().get("bericht_kopieren", True):
-            return ""
-        if not self.isActiveWindow():
-            self._bericht_wartet = True
-            log.info("Bericht vorgemerkt, Fenster ist nicht im Vordergrund")
-            return ""
-        return self._bericht_ablegen()
-
-    def _bericht_nachlegen(self) -> None:
-        """Legt einen vorgemerkten Bericht in die Zwischenablage, sobald das
-        Fenster wieder im Vordergrund ist, und sagt es an."""
-        if not self._bericht_wartet or not self._letzter_bericht:
-            return
-        self._bericht_wartet = False
-        if self._letzter_bericht_bruecke in self._bruecke_eingefuegt:
-            # Ging schon in den Chat (_bruecke_bericht_einfuegen); ihn jetzt
-            # noch einmal in die Zwischenablage zu legen lud zum zweiten
-            # Einfuegen per Strg+V ein.
-            log.info("Vorgemerkter Bericht nicht nachgelegt: Bruecken-Bericht %s "
-                     "schon eingefuegt", self._letzter_bericht_bruecke)
-            return
-        zusatz = self._bericht_ablegen().strip()
-        if not zusatz:
-            return
-        log.info("Vorgemerkter Bericht abgelegt: %s", zusatz)
-        # Gehoert zur Abschlussmeldung: beim Fertigwerden war das Fenster nicht
-        # im Vordergrund, der Hinweis auf die Zwischenablage kommt erst jetzt.
-        # Ohne Unterbrechen: sonst bricht er eine noch laufende "Fertig."-
-        # Ansage ab (ein Wechsel ins Fenster folgt oft kurz nach dem Ende).
-        self.sprecher.sprich(zusatz, unterbrechen=False, art="fertig")
 
     @slot_geschuetzt
     def _bericht_erneut_kopieren(self) -> None:
@@ -3630,7 +3559,6 @@ class Werkbank(QMainWindow):
         if not self._letzter_bericht:
             self.sprecher.sprich("Es gibt noch keinen Bericht.", art="fehler")
             return
-        self._bericht_wartet = False
         if not zielfenster._in_zwischenablage_legen(self._letzter_bericht):
             self.sprecher.sprich("Bericht konnte nicht kopiert werden.", art="fehler")
             return
@@ -3647,7 +3575,6 @@ class Werkbank(QMainWindow):
             self.sprecher.sprich("Es gibt noch keine gespeicherte Berichtdatei.",
                                  art="fehler")
             return
-        self._bericht_wartet = False
         if not datei_in_zwischenablage(self._letzter_bericht_pfad):
             self.sprecher.sprich("Bericht-Datei konnte nicht kopiert werden.",
                                  art="fehler")
@@ -3805,9 +3732,6 @@ class Werkbank(QMainWindow):
         dort fuer den Bericht-Upload - und die Blockansage nennt "Claude" als
         Quelle, weil sie es dort tatsaechlich ist."""
         art, inhalt = auftrag.art, auftrag.inhalt
-        if (auftrag.quelle == orchestrator.QUELLE and auftrag.auftrag_nummer is not None
-                and auftrag.datei is not None):
-            self._orch_nummern[auftrag.datei.name] = auftrag.auftrag_nummer
         von_bruecke = auftrag.quelle == QUELLE_BRUECKE
         bruecke_nummer = auftrag.auftrag_nummer if von_bruecke else None
         log.info(
@@ -3864,7 +3788,6 @@ class Werkbank(QMainWindow):
             # existiert die Kopfzeile noch nicht. Der naechste Blick
             # (PRUEF_ABSTAND_MS) holt die Anzeige nach.
             return
-        self._unbekannte_verwerfen()
         try:
             self.ausgabekopf.eingang_fremde_zeigen(projekte)
             # Block 82: derselbe periodische Blick des Eingangswaechters
@@ -3875,55 +3798,16 @@ class Werkbank(QMainWindow):
             namen = frozenset(projekte.keys())
             if not namen:
                 self._eingang_fremde_angesagt = frozenset()
-                ansagegedaechtnis.pruefen("fremde_projekte", "")
-                return
-            if namen == self._eingang_fremde_angesagt or self._laeuft():
-                return
-            self._eingang_fremde_angesagt = namen
-            # Gemerkt ueber Neustarts: dieselbe Lage wird nie ein zweites Mal angesagt.
-            if not ansagegedaechtnis.pruefen("fremde_projekte", ",".join(sorted(namen))):
-                return
-            geordnet = sorted(namen)
-            ziel = geordnet[0] if len(geordnet) == 1 else \
-                ", ".join(geordnet[:-1]) + " und " + geordnet[-1]
-            self.sprecher.sprich(f"Es warten Aufträge für Projekt {ziel}.",
-                                  unterbrechen=False, art="hinweis")
+            elif namen != self._eingang_fremde_angesagt and not self._auftrag_laeuft:
+                self._eingang_fremde_angesagt = namen
+                geordnet = sorted(namen)
+                ziel = geordnet[0] if len(geordnet) == 1 else \
+                    ", ".join(geordnet[:-1]) + " und " + geordnet[-1]
+                self.sprecher.sprich(f"Es warten Aufträge für Projekt {ziel}.",
+                                      unterbrechen=False, art="hinweis")
         except Exception as fehler:  # noqa: BLE001
             log.exception("Fremde Projekte im Eingang nicht gemeldet: %s", fehler)
         self._auto_projekt_pruefen()
-
-    def _unbekannte_verwerfen(self) -> None:
-        """Wirft Eingangsdateien fuer ein unbekanntes Projekt nach 15 Minuten
-        weg (core/eingangsordner.py, unbekannte_verwerfen) und sagt es einmal
-        an, damit sie nicht endlos in "Wartet" haengen."""
-        try:
-            namen = None
-
-            def bekannt(name: str) -> bool:
-                nonlocal namen
-                if namen is None:
-                    namen = [p.name for p in projekte_finden()]
-                    if not namen:
-                        log.warning("Projektliste leer: im Eingang wird nichts verworfen")
-                return bekannt_unter(namen)(name)
-
-            verworfen = unbekannte_verwerfen(bekannt)
-            if not verworfen:
-                return
-            projekte = sorted({projekt for projekt, _datei in verworfen})
-            if self._auto_projekt_unbekannt_angesagt in projekte:
-                self._auto_projekt_unbekannt_angesagt = None
-            ziel = ", ".join(projekte[:-1]) + " und " + projekte[-1] if len(projekte) > 1 \
-                else projekte[0]
-            anzahl = len(verworfen)
-            satz = (f"Ein Auftrag für das unbekannte Projekt {ziel} wurde verworfen."
-                    if anzahl == 1 else
-                    f"{anzahl} Aufträge für das unbekannte Projekt {ziel} wurden verworfen.")
-            log.warning("Eingang: %s", satz)
-            self.sprecher.sprich(satz, unterbrechen=False, art="hinweis")
-            self._statusleiste_aktualisieren()
-        except Exception as fehler:  # noqa: BLE001
-            log.exception("Unbekannte Projekte im Eingang nicht verworfen: %s", fehler)
 
     def _naechstes_fremdes_projekt(self) -> Projekt | None:
         """Liefert das Projekt des aeltesten wartenden Eingangs-/Bruecken-
@@ -3936,44 +3820,47 @@ class Werkbank(QMainWindow):
         Pause (_kontingent_fortsetzen) - beide muessen dieselbe
         Eingangsreihenfolge befolgen, nicht nur der Leerlauf."""
         if not einstellungen_lesen().get("auto_projektwechsel", True):
+            self.balken.fehlt_zeigen("")
             return None
         ziel_roh = naechste_fremde_projekt_datei(self.projekt.name)
-        if ziel_roh is None:
-            self._auto_projekt_unbekannt_angesagt = None
-            ansagegedaechtnis.pruefen("unbekanntes_projekt", "")
-            return None
-        projekt = next(
-            (p for p in projekte_finden() if projekt_gleichwertig(p.name, ziel_roh)), None
-        )
-        if projekt is None:
-            if self._auto_projekt_unbekannt_angesagt != ziel_roh:
-                self._auto_projekt_unbekannt_angesagt = ziel_roh
-                log.warning("Eingang: Auftrag fuer unbekanntes Projekt wartet: %s", ziel_roh)
-                if not ansagegedaechtnis.pruefen("unbekanntes_projekt", ziel_roh):
-                    return None
-                self.sprecher.sprich(
-                    f"Ein Auftrag für ein unbekanntes Projekt namens {ziel_roh} "
-                    "wartet im Eingang.", unterbrechen=False, art="hinweis")
-            return None
-        self._auto_projekt_unbekannt_angesagt = None
+        projekt = None
+        if ziel_roh is not None:
+            projekt = next(
+                (p for p in projekte_finden() if projekt_gleichwertig(p.name, ziel_roh)), None
+            )
+        urteil = fremdprojekt_entscheiden(
+            ziel_roh, projekt is not None, self._wechsel_erlaubt(),
+            self._auto_projekt_unbekannt_angesagt, still=bool(self._auftrag_laeuft))
+        self._auto_projekt_unbekannt_angesagt = urteil.angesagt
+        self.balken.fehlt_zeigen(ziel_roh if urteil.aktion == "fehlt" else "")
+        if urteil.aktion == "fehlt" and urteil.ansage:
+            log.warning("Eingang: Auftrag fuer unbekanntes Projekt wartet: %s", ziel_roh)
+            self.sprecher.sprich(urteil.ansage, unterbrechen=False, art="hinweis")
         return projekt
+
+    def _wechsel_erlaubt(self) -> bool:
+        """Wahr, wenn jetzt kein Auftrag laeuft und nichts den Wechsel sperrt."""
+        return not (self._auftrag_laeuft or self._warteschlange
+                    or self._kontingent_info is not None
+                    or self.frage_offen or self.wechselt)
 
     def _auto_projekt_pruefen(self) -> None:
         """Block 70, Teil C: wechselt im Leerlauf von selbst zu einem anderen
         bekannten Projekt, sobald dort der aelteste wartende Auftrag aus
         Eingang oder Bruecke wartet (_naechstes_fremdes_projekt) - wie F9,
-        nur ohne Zutun des Nutzers. Aufgerufen nach jedem Blick des
+        nur ohne eigenes Zutun. Aufgerufen nach jedem Blick des
         Eingangswaechters (_eingang_fremde_melden), auch dann, wenn gerade
         kein eigener Auftrag lief. Kein Wechsel, solange ein eigener Auftrag
         laeuft, die Warteschlange nicht leer ist, eine Kontingent-Pause
         laeuft, eine Rueckfrage offen ist oder ein Wechsel schon im Gang ist
         - sonst verschwaende das Fenster unter der Hand, waehrend noch etwas
         darauf wartet."""
-        if (self._laeuft() or self._warteschlange or self._kontingent_info is not None
-                or self.frage_offen or self.wechselt):
-            return
+        # Zuerst entscheiden (Band "Projekt X fehlt", Ansage), auch wenn
+        # gerade etwas laeuft; gewechselt wird nur im Leerlauf. Der Waechter
+        # blickt alle paar Sekunden erneut, so wird nach dem Leerlauf
+        # nachgeholt, was vorher warten musste.
         projekt = self._naechstes_fremdes_projekt()
-        if projekt is None:
+        if projekt is None or not self._wechsel_erlaubt():
             return
         # Ueber den Ereignisumlauf entkoppelt, statt den Wechsel (der dieses
         # Fenster schliesst) noch innerhalb des Waechter-Rueckrufs
@@ -3985,19 +3872,11 @@ class Werkbank(QMainWindow):
         derselbe Ablauf wie `_projekt_wechseln` (F9), nur ohne die
         Projektwahl zu zeigen: `Start._oeffnen` oeffnet das Zielprojekt
         direkt."""
-        if self._laeuft():
-            log.info("Automatischer Projektwechsel zu %s verschoben: es laeuft noch etwas",
-                     projekt.name)
-            return
         log.info("Automatischer Projektwechsel zu %s", projekt.name)
-        auftragsjournal.schreibe("projektwechsel",
-                                 f"von={self.projekt.name} nach={projekt.name} automatisch",
-                                 ohne_kontext=True)
         self.sprecher.sprich(f"Wechsle zu Projekt {projekt.name}.", art="immer")
         self.wechselt = True
         if self in OFFENE_FENSTER:
             OFFENE_FENSTER.remove(self)
-        _orch_beenden(self)
         try:
             self.faden.beenden()
             self.faden.wait(5000)
@@ -4009,24 +3888,143 @@ class Werkbank(QMainWindow):
 
     # -- Bruecke (core/bruecke.py, Vorhaben "Bruecke" Stufe B3) ----------------
 
-    def _bruecke_zustand_anwenden(self) -> None:
-        """Bringt Thread, Kachel und Kopfzeile auf den Stand des Schalters
-        "bruecke_aktiv" (einstellungen.json). Aufgerufen beim Start, nach
-        jedem Schliessen der Einstellungen (F12) und von
-        `_bruecke_umschalten` (Kachel/Umschalt+F8)."""
-        schalter = bool(einstellungen_lesen().get("bruecke_aktiv", True))
-        pausiert = schalter and notaus_pause.bruecke_pausiert()
-        an = schalter and not pausiert
-        self.ausgabekopf.bruecke_zeigen(an, pausiert)
-        text = "Brücke pausiert" if pausiert else ("Brücke an" if an else "Brücke aus")
-        symbol = BRUECKE_SYMBOL_AN if an else BRUECKE_SYMBOL_AUS
-        self.kacheln.kachel_beschriften(BRUECKE_KENNUNG, text, text, symbol)
-        self.kacheln.kachel_faerben(BRUECKE_KENNUNG,
-                                    BRUECKE_FARBE_AN if an else BRUECKE_FARBE_AUS)
+    # Zustand der Bruecke. Klassenwerte, damit auch ein nur teilweise
+    # aufgebautes Fenster (Tests) sie kennt.
+    _bruecke_bekannt = None          # zuletzt angewendeter Schalterstand
+    _bruecke_quelle = None           # wer gerade umschaltet (fuer das Log)
+    _bruecke_not_aus = False         # aus durch Not-Aus: bewusst, keine Warnung
+    _bruecke_wartende = 0
+    _bruecke_zaehl_faden = None
+    _bruecke_zaehl_uhr = None
+    _bruecke_zaehler_objekt = None
+    _bruecke_warnung_objekt = None
+
+    def _bruecke_zaehler(self) -> WarteZaehler:
+        if self._bruecke_zaehler_objekt is None:
+            self._bruecke_zaehler_objekt = WarteZaehler()
+        return self._bruecke_zaehler_objekt
+
+    def _bruecke_warnung(self) -> BrueckenWarnung:
+        if self._bruecke_warnung_objekt is None:
+            self._bruecke_warnung_objekt = BrueckenWarnung()
+        return self._bruecke_warnung_objekt
+
+    def _bruecke_zustand_anwenden(self, quelle: str | None = None) -> None:
+        """Bringt Thread und Kopfzeile auf den Stand des Schalters
+        "bruecke_aktiv" (einstellungen.json; fehlt er, gilt AUS). Aufgerufen
+        beim Start, nach dem Schliessen der Einstellungen (F12), von
+        `_bruecke_umschalten` und vom Not-Aus. Jede Aenderung des Standes
+        steht im Log: alter und neuer Wert und die Quelle (Start,
+        Umschalt+F8, Chip, F12, Not-Aus, Datei)."""
+        an = bruecke_aktiv_lesen(einstellungen_lesen())
+        quelle = quelle or self._bruecke_quelle or (
+            "Start" if self._bruecke_bekannt is None else "Datei")
+        self._bruecke_quelle = None
+        alt = self._bruecke_bekannt
+        if alt is None or alt != an:
+            log.info("Brücke-Schalter: %s -> %s, Quelle %s",
+                     "unbekannt" if alt is None else ("an" if alt else "aus"),
+                     "an" if an else "aus", quelle)
+        if alt is None:
+            self._bruecke_standard_festhalten()
+        self._bruecke_bekannt = an
+        if an:
+            self._bruecke_not_aus = False
+            self._bruecke_wartende = 0
+            self._bruecke_zaehler().leeren()
+            self._bruecke_warnung().zuruecksetzen()
+        elif alt is not False:
+            # Frisch auf "aus": gleich zaehlen, nicht erst nach 20 s.
+            self._bruecke_zaehler().leeren()
+            self._bruecke_warnung().zuruecksetzen()
+            self._bruecke_zaehlen_starten()
+        self._bruecke_anzeigen()
         if an:
             self._bruecke_starten()
         else:
             self._bruecke_stoppen()
+        self._bruecke_uhr_sicherstellen()
+
+    def _bruecke_standard_festhalten(self) -> None:
+        """Beim Start: fehlt der Schluessel in einer vorhandenen, lesbaren
+        Datei, wird der Standard AUS ausdruecklich eingetragen, damit auch die
+        Einstellungsseite (F12) den richtigen Stand zeigt. Eine kaputte oder
+        fehlende Datei bleibt unberuehrt."""
+        try:
+            werte = einstellungen_lesen()
+            if ("bruecke_aktiv" in werte or getattr(werte, "_lesefehler", False)
+                    or not EINSTELLUNGEN_DATEI.exists()):
+                return
+            werte["bruecke_aktiv"] = False
+            einstellungen_schreiben(werte)
+        except Exception as fehler:  # noqa: BLE001
+            log.exception("Brücken-Standard nicht festgehalten: %s", fehler)
+
+    def _bruecke_anzeigen(self) -> None:
+        an = bool(self._bruecke_bekannt)
+        self.ausgabekopf.bruecke_zeigen(
+            an, 0 if an or self._bruecke_not_aus else self._bruecke_wartende,
+            not_aus=self._bruecke_not_aus)
+
+    def _bruecke_uhr_sicherstellen(self) -> None:
+        """Alle 20 s: prueft, ob die Datei noch zum angezeigten Stand passt
+        (sonst Quelle "Datei"), und zaehlt bei "aus" die wartenden Auftraege."""
+        if self._bruecke_zaehl_uhr is None:
+            uhr = QTimer(self)
+            uhr.setInterval(ZAEHL_ABSTAND_SEKUNDEN * 1000)
+            uhr.timeout.connect(self._bruecke_uhr_tick)
+            self._bruecke_zaehl_uhr = uhr
+        if not self._bruecke_zaehl_uhr.isActive():
+            self._bruecke_zaehl_uhr.start()
+
+    @slot_geschuetzt
+    def _bruecke_uhr_tick(self) -> None:
+        if bruecke_aktiv_lesen(einstellungen_lesen()) != self._bruecke_bekannt:
+            self._bruecke_zustand_anwenden("Datei")
+        if not self._bruecke_bekannt and not self._bruecke_not_aus:
+            self._bruecke_zaehlen_starten()
+        self._bruecke_warnung_auswerten()
+
+    def _bruecke_zaehlen_starten(self) -> None:
+        """Eine Zaehl-Abfrage im eigenen Thread (nichts abholen, nichts
+        ausfuehren); laeuft noch eine, wird keine zweite gestartet."""
+        if (self._bruecke_bekannt or self._bruecke_not_aus
+                or not einstellungen_lesen().get("bruecke_warteschlange_zaehlen", False)):
+            return
+        faden = self._bruecke_zaehl_faden
+        if faden is None:
+            faden = ZaehlFaden(self)
+            faden.gesehen.connect(self._bruecke_gezaehlt)
+            faden.fehler.connect(self._bruecke_zaehlen_fehlgeschlagen)
+            self._bruecke_zaehl_faden = faden
+        if not faden.isRunning():
+            faden.start()
+
+    @slot_geschuetzt
+    def _bruecke_gezaehlt(self, nummer) -> None:
+        self._bruecke_zaehler().melden(nummer, time.monotonic())
+        self._bruecke_warnung_auswerten()
+
+    @slot_geschuetzt
+    def _bruecke_zaehlen_fehlgeschlagen(self) -> None:
+        # Der letzte Stand bleibt stehen, bis sein Gedaechtnis ablaeuft.
+        self._bruecke_warnung_auswerten()
+
+    def _bruecke_warnung_auswerten(self, jetzt: float | None = None) -> None:
+        """Zeigt "Brücke aus – N warten" und spricht die Warnung (sofort, dann
+        alle 2 Minuten) - nur bei ausgeschalteter Bruecke, nicht bei Not-Aus,
+        nur bei N > 0."""
+        jetzt = time.monotonic() if jetzt is None else jetzt
+        an = bool(self._bruecke_bekannt)
+        anzahl = self._bruecke_zaehler().anzahl(jetzt)
+        sichtbar = 0 if an or self._bruecke_not_aus else anzahl
+        if sichtbar != self._bruecke_wartende:
+            self._bruecke_wartende = sichtbar
+            self._bruecke_anzeigen()
+        satz = self._bruecke_warnung().pruefen(an, self._bruecke_not_aus, anzahl, jetzt)
+        if satz:
+            log.warning("Brücke aus, %d Aufträge warten (Warnung gesprochen)", anzahl)
+            self.sprecher.sprich(satz, art="fehler")
 
     def _bruecke_starten(self) -> None:
         if self.bruecke_faden is not None and self.bruecke_faden.isRunning():
@@ -4045,24 +4043,58 @@ class Werkbank(QMainWindow):
         log.info("Brücke angehalten")
 
     @slot_geschuetzt
+    def _bruecke_chip_geklickt(self) -> None:
+        """Der Chip in der Kopfzeile: wie Umschalt+F8, nur mit eigener
+        Quelle im Log."""
+        self._bruecke_quelle = "Chip"
+        self._bruecke_umschalten()
+
+    @slot_geschuetzt
     def _bruecke_umschalten(self) -> None:
-        """Kachel "Brücke" / Umschalt+F8: schaltet den persistierten Schalter
-        um - dieselbe Einstellung wie die Kachel in F12 → Verhalten, nur ohne
-        den Umweg über das Einstellungsfenster. Waehrend der Not-Aus-Pause
-        beendet sie die Pause, und die Brücke läuft wieder."""
+        """Kachel "Brücke" / Umschalt+F8 / Chip: schaltet den persistierten
+        Schalter um - dieselbe Einstellung wie die Kachel in F12 → Verhalten.
+        Einschalten geht sofort, AUSSCHALTEN nur nach Rückfrage (Nein ist
+        vorbelegt)."""
+        quelle = self._bruecke_quelle or "Umschalt+F8"
+        self._bruecke_quelle = None
         werte = einstellungen_lesen()
-        if notaus_pause.bruecke_pausiert():
-            self._notaus_pause_abbrechen()
-            self._bruecke_zustand_anwenden()
-            self._leitstand_zustand_anwenden()
-            self.sprecher.sprich("Brücke an.", art="immer")
+        war_an = bruecke_aktiv_lesen(werte)
+        if war_an and not self._bruecke_ausschalten_fragen():
+            log.info("Brücke-Schalter: Ausschalten nicht bestätigt, bleibt an, Quelle %s",
+                     quelle)
+            self.sprecher.sprich("Brücke bleibt an.", art="immer")
             return
-        self._notaus_pause_abbrechen()
-        an = not bool(werte.get("bruecke_aktiv", True))
+        an = not war_an
         werte["bruecke_aktiv"] = an
-        einstellungen_schreiben(werte)
-        self._bruecke_zustand_anwenden()
+        if einstellungen_schreiben(werte) is False:
+            log.error("Brücke-Schalter: Umschalten nicht gespeichert, Quelle %s", quelle)
+            self.sprecher.sprich("Brücke konnte nicht umgeschaltet werden.", art="fehler")
+            return
+        self._bruecke_zustand_anwenden(quelle)
         self.sprecher.sprich(f"Brücke {'an' if an else 'aus'}.", art="immer")
+
+    def _bruecke_ausschalten_fragen(self) -> bool:
+        """Die Rückfrage vor dem Ausschalten. `True` nur bei ausdrücklichem
+        Ja."""
+        frage = BrueckeAusFrage(self)
+        self.sprecher.sprich("Brücke wirklich ausschalten? Nein ist vorbelegt.",
+                             art="frage")
+        with fokus_zurueck():
+            return frage.exec() == QDialog.Accepted
+
+    def _bruecke_nach_einstellungen(self, vorher: bool) -> None:
+        """Nach dem Schliessen von F12: wurde die Bruecke dort ausgeschaltet,
+        kommt dieselbe Rueckfrage nachtraeglich; bei Nein wird sie wieder
+        eingeschaltet."""
+        if vorher and not bruecke_aktiv_lesen(einstellungen_lesen()):
+            if not self._bruecke_ausschalten_fragen():
+                werte = einstellungen_lesen()
+                werte["bruecke_aktiv"] = True
+                einstellungen_schreiben(werte)
+                log.info("Brücke-Schalter: Ausschalten in F12 nicht bestätigt, "
+                         "wieder an, Quelle F12")
+                self.sprecher.sprich("Brücke bleibt an.", art="immer")
+        self._bruecke_zustand_anwenden("F12")
 
     @slot_geschuetzt
     def _bruecke_nicht_erreichbar(self) -> None:
@@ -4072,400 +4104,41 @@ class Werkbank(QMainWindow):
         self._status_zeigen("Brücke nicht erreichbar.")
         self.sprecher.sprich("Brücke nicht erreichbar.", art="fehler")
 
-    # -- Orchestrator (core/orchestrator.py, core/orchestrator_ansicht.py) ----
-
-    def _orch_einrichten(self, mitte: QWidget) -> None:
-        """Haengt die Orchestrator-Ansicht neben die normale Arbeitsflaeche
-        (Seitenstapel). Nur gerufen, wenn der Schalter \"orchestrator\" an ist."""
-        ansicht = OrchestratorAnsicht(self.projekt, self.sprecher, self)
-        ansicht.frage_gestellt.connect(self._orch_frage)
-        ansicht.zurueck_gewuenscht.connect(self._orch_umschalten)
-        ansicht.neustart_gewuenscht.connect(self._neustart)
-        ansicht.fenster_zustand_setzen(self._orch_fensterzustand)
-        stapel = QStackedWidget()
-        stapel.addWidget(mitte)
-        stapel.addWidget(ansicht)
-        self._orch_ansicht = ansicht
-        self._orch_stapel = stapel
-        self._huelle_layout.addWidget(stapel, 1)
-        # Meldungen, die der letzte Lauf nicht mehr zustellen konnte, kommen
-        # kurz nach dem Start in die Orchestrator-Sitzung.
-        if ansicht.schlange.anzahl():
-            QTimer.singleShot(3000, ansicht.nachholen)
-        log.info("Orchestrator-Ansicht eingerichtet (Strg+O)")
-
-    def _orch_fensterzustand(self) -> dict:
-        """Stand fuer das Werkzeug `status`; gelesen aus dem Faden der
-        Orchestrator-Sitzung, darum nur einfache Werte."""
-        return {"projekt": self.projekt.name, "laeuft": bool(self._laeuft()),
-                "wartet": len(self._warteschlange),
-                "taetigkeit": self._letzte_taetigkeit}
-
-    def _orch_sichtbar(self) -> bool:
-        return (self._orch_stapel is not None
-                and self._orch_stapel.currentWidget() is self._orch_ansicht)
-
-    def _senden_taste(self) -> None:
-        """Strg+Eingabe bei eingeschaltetem Orchestrator."""
-        if self._orch_sichtbar():
-            self._orch_ansicht.senden()
-        else:
-            self._absenden()
-
-    @slot_geschuetzt
-    def _orch_umschalten(self) -> None:
-        """Strg+O: wechselt zwischen Claude-Code-Ansicht und Orchestrator."""
-        if self._orch_stapel is None:
-            return
-        if self._orch_sichtbar():
-            self._orch_stapel.setCurrentWidget(self._arbeitsflaeche)
-            self._waechter_platzieren()
-            self.eingabe.setFocus()
-            self.sprecher.sprich("Claude Code.", art="immer")
-        else:
-            self._orch_stapel.setCurrentWidget(self._orch_ansicht)
-            self._waechter_platzieren()
-            self._orch_ansicht.fokus_setzen()
-            self.sprecher.sprich("Orchestrator.", art="immer")
-
-    def _waechter_platzieren(self) -> None:
-        """Setzt den Waechter-Platzhalter fest links neben den grossen
-        Statusbalken der gerade sichtbaren Ansicht."""
-        try:
-            ziel = (self._orch_ansicht.titel_zeile if self._orch_sichtbar()
-                    else self._balken_quer)
-            platz = self.waechter_platzhalter
-            for zeile in (self._balken_quer, getattr(self._orch_ansicht, "titel_zeile", None)):
-                if zeile is not None and zeile is not ziel:
-                    zeile.removeWidget(platz)
-            if ziel.indexOf(platz) < 0:
-                ziel.insertWidget(0, platz, 0, Qt.AlignVCenter)
-            platz.show()
-        except Exception as fehler:  # noqa: BLE001
-            log.exception("Wächter nicht umgesetzt: %s", fehler)
-
-    @slot_geschuetzt
-    def _orch_frage(self, satz: str, kurz_satz: str) -> None:
-        self.sprecher.melde("wartet", f"Orchestrator fragt. {kurz_satz}", sprechen=True,
-                            art="frage")
-
-    def _nach_unsauberem_ende_behandeln(self) -> None:
-        """Folgte dieser Start auf einen harten Abbruch (Lauf-Marker, siehe
-        core/absturzschutz.py), werden die damals angenommenen, nicht
-        abgeschlossenen Auftraege dieses Projekts als "unterbrochen"
-        markiert statt wieder aufgenommen: Journal, Verlauf, und bei
-        Bruecken-Auftraegen ein Bericht, damit der Absender neu bestellt.
-        Gesprochen wird nichts - der Nutzer hoert schon den Warnton."""
-        if not absturzschutz.unsauber_abholen():
-            return
-        try:
-            unterbrochen = unterbrochene_markieren(markierung_erkennen, self.projekt.name)
-        except Exception as fehler:  # noqa: BLE001
-            log.exception("Unterbrochene Auftraege nicht markiert: %s", fehler)
-            unterbrochen = []
-        satz = "Der letzte Lauf von CWB endete unsauber (Absturz)."
-        if unterbrochen:
-            satz += (f" {len(unterbrochen)} Aufträge waren unterbrochen und werden NICHT "
-                     "wiederholt, bitte neu bestellen."
-                     if len(unterbrochen) > 1 else
-                     " Ein Auftrag war unterbrochen und wird NICHT wiederholt, "
-                     "bitte neu bestellen.")
-        self._verlauf_anhaengen(satz, "hinweis")
-        for auftrag in unterbrochen:
-            if auftrag.quelle == QUELLE_BRUECKE and auftrag.auftrag_nummer is not None:
-                block_nummer, _inhalt, _voll = block_erkennen(auftrag.art, auftrag.inhalt)
-                self._bruecke_bericht_hochladen(
-                    auftrag.auftrag_nummer,
-                    "UNTERBROCHEN: CWB ist waehrend dieses Auftrags abgestuerzt. Der Auftrag "
-                    "wurde nicht abgeschlossen und nicht wiederholt - bitte neu bestellen.",
-                    block_nummer=block_nummer)
-
-    def _bruecke_bericht_hochladen(self, auftrag_nummer, text: str,
-                                   block_nummer=None) -> None:
+    def _bruecke_bericht_hochladen(self, auftrag_nummer, text: str) -> None:
         """Laedt den Bericht/die Ausgabe eines Bruecken-Auftrags hoch, ohne
         die Oberflaeche zu blockieren - eigener Thread pro Hochladung
         (core/bruecke.py.BerichtFaden), wie beim Terminal- oder
         Bild-Auftrag. Ein Fehlschlag bleibt still (nur Log), passend zu
         "Netzfehler still" aus wissen/plan_bruecke.md."""
-        if block_nummer is None:
-            block_nummer = getattr(self, "_laufender_block_nummer", None)
-        faden = BerichtFaden(auftrag_nummer, text, self, block=block_nummer)
+        faden = BerichtFaden(auftrag_nummer, text, self)
         faden.fertig_da.connect(functools.partial(self._bruecke_bericht_fertig, faden))
         self._bruecke_berichte.append(faden)
         faden.start()
-
-    def _bruecke_protokoll_ablegen(self, text: str, art: str = "hinweis",
-                                   auftrag_nummer=None, titel: str | None = None,
-                                   danach=None) -> None:
-        """Legt zusaetzlich zum Chat-Weg einen CWB-Hinweis oder Fehler ins
-        Ablagefach der Bruecke (core/bruecke.py.ProtokollFaden), damit die KI
-        ihn jederzeit nachlesen kann. Nie blockierend, Fehler nur im Log; ohne
-        eingerichtete Bruecke passiert nichts. `danach(protokollnummer)` wird
-        nach dem Ablegen gerufen, mit None, wenn nichts abgelegt werden
-        konnte - auch ohne Bruecke und bei jedem Fehler."""
-        try:
-            if not text or zugangsdaten_lesen() is None:
-                if danach is not None:
-                    danach(None)
-                return
-            projekt = getattr(getattr(self, "projekt", None), "name", None)
-            faden = ProtokollFaden(text, art, projekt, auftrag_nummer, titel, self)
-            faden.danach = danach
-            faden.fertig_da.connect(functools.partial(self._bruecke_protokoll_fertig, faden))
-            self._bruecke_protokolle.append(faden)
-            faden.start()
-        except Exception as fehler:  # noqa: BLE001
-            log.exception("Protokoll nicht abgelegt: %s", fehler)
-            if danach is not None:
-                danach(None)
-
-    @slot_geschuetzt
-    def _bruecke_protokoll_fertig(self, faden, erfolg: bool) -> None:
-        if faden in self._bruecke_protokolle:
-            self._bruecke_protokolle.remove(faden)
-        if faden.danach is not None:
-            try:
-                faden.danach(faden.nummer if erfolg else None)
-            except Exception as fehler:  # noqa: BLE001
-                log.exception("Meldung nach dem Ablegen nicht gesendet: %s", fehler)
-
-    def _bericht_zustellen(self, nummer, text: str, bilanz: dict, block_nummer,
-                           ziel) -> None:
-        """Bruecken-Bericht (#CODE#): legt den Volltext ins Ablagefach und
-        schickt nur eine Kurzmeldung in den Chat. Ist der Schalter
-        "bericht_voll_im_chat" an, geht der Volltext wie frueher hinein."""
-        if einstellungen_lesen().get("bericht_voll_im_chat", False):
-            self._bruecke_bericht_einfuegen(nummer, text, ziel)
-            return
-        status = ("fehler" if bilanz.get("fehler")
-                  else "abgebrochen" if bilanz.get("abgebrochen") else "fertig")
-        projekt = getattr(getattr(self, "projekt", None), "name", None)
-        zeichen = len(text)
-        dateien = len(bilanz.get("geaendert") or [])
-
-        def senden(protokoll) -> None:
-            meldung = zustellwache.kurzmeldung_bericht(
-                nummer, projekt, block_nummer, status, protokoll, zeichen, dateien)
-            self._bruecke_bericht_einfuegen(nummer, meldung, ziel)
-
-        self._bruecke_protokoll_ablegen(text, "bericht", nummer, f"Auftrag {nummer}",
-                                        danach=senden)
-
-    def _hinweis_ablegen(self, nummer, art: str, text: str) -> None:
-        """Rueckruf der Zustellwache fuer jeden CWB-Hinweis (Zeitwache,
-        Zustellwache, Screenshot-Hinweis)."""
-        titel = "Zeitwache" if art.startswith("zeit") else "Zustellwache"
-        if art == "hinweis_bild":
-            titel = "Screenshot"
-        self._bruecke_protokoll_ablegen(text, "hinweis", nummer, titel)
-
-    def _bruecke_bericht_einfuegen(self, auftrag_nummer, text: str, ziel) -> bool:
-        """Fuegt den Bericht eines Bruecken-Auftrags (#CODE#) ins zuletzt
-        aktive Chatfenster ein - wie bei #RUN# (`_terminal_fertig`), also auch
-        dann, wenn CWB nicht im Vordergrund ist. Hoechstens einmal je
-        Bruecken-Nummer: `_bruecke_eingefuegt` verhindert, dass derselbe
-        Bericht ein zweites Mal im Chat landet (auch das Nachlegen beim
-        Aktivieren, `_bericht_nachlegen`, schaut dort nach). Rueckgabe: wurde
-        eingefuegt bzw. eingereiht."""
-        if auftrag_nummer in self._bruecke_eingefuegt:
-            log.info("Bruecken-Bericht %s schon eingefuegt, nicht erneut", auftrag_nummer)
-            return False
-        if not text:
-            return False
-        self._bruecke_eingefuegt.add(auftrag_nummer)
-        log.info("Bruecken-Bericht %s wird eingefuegt (Ziel: %s)", auftrag_nummer,
-                 (ziel[1][:60] if ziel and len(ziel) > 1 else ziel))
-        # Zustellwache: erster Versuch jetzt, bei Misserfolg Wiederholungen
-        # und Hinweis (core/zustellwache.py).
-        eingereiht = self._zustellen_versuchen(auftrag_nummer, "code", text, ziel)
-        if eingereiht is not None:
-            if zielfenster.UNTER_WINDOWS:
-                return self._zustellwache_holen().ist_zugestellt(auftrag_nummer, "code")
-            return eingereiht
-        if zielfenster.UNTER_WINDOWS:
-            erfolg = bool(zielfenster.einfuegen(ziel, text))
-            if not erfolg:
-                log.info("Bruecken-Bericht %s liegt in der Zwischenablage", auftrag_nummer)
-            return erfolg
-        _einfuegen_mit_kennung(self._einfueger_holen(), ziel, text,
-                               auftragsjournal.kennung(auftrag_nummer, None, "code"))
-        return True
-
-    def _zustellwache_holen(self):
-        """Legt die Zustellwache beim ersten Gebrauch an."""
-        if getattr(self, "_zustellwache", None) is None:
-            self._zustellwache = zustellwache.Zustellwache(
-                self._zustell_einreihen,
-                lambda ms, funktion: QTimer.singleShot(ms, funktion),
-                (lambda: getattr(einfueger, "_letztes_ziel", None))
-                if zielfenster.UNTER_WINDOWS else einfueger.ziel_finden,
-                self._zustellung_ansagen,
-                self._zustell_pruefen if not zielfenster.UNTER_WINDOWS else None,
-                self._zustell_kachel_zeigen,
-                self._hinweis_ablegen,
-            )
-        return self._zustellwache
-
-    def _zustell_pruefen(self, ziel, manuell: bool = False) -> tuple[bool, str]:
-        """Ist die Luft rein fuer eine Zustellung? (Chat erreichbar, seit 3
-        Sekunden keine Eingabe; bei der Zustelltaste ohne Ruhezeit.)"""
-        return self._einfueger_holen().zustellung_moeglich(ziel, manuell)
-
-    def _zustellung_ansagen(self, zahl: int) -> None:
-        """Die eine Ansage, wenn Ergebnisse laenger als 20 Sekunden warten;
-        sie liegen schon auf der Bruecke. Wiederholt wird nur bei mehr."""
-        log.info("%d Ergebnisse warten auf Zustellung", zahl)
-        try:
-            if not ansagegedaechtnis.pruefen("ergebnisse_warten", str(zahl)):
-                return
-            if not zielfenster.UNTER_WINDOWS and einfueger.suche_erfolglos():
-                satz = ("Kein Chatfenster gefunden, Ergebnis liegt auf der Brücke."
-                        if zahl == 1 else
-                        f"Kein Chatfenster gefunden, {zahl} Ergebnisse liegen auf der Brücke.")
-                self.sprecher.sprich(satz, unterbrechen=False, art="hinweis")
-                return
-            satz = ("Ein Ergebnis wartet." if zahl == 1 else f"{zahl} Ergebnisse warten.")
-            self.sprecher.sprich(f"{satz} Mit Strg+F8 zustellen.",
-                                 unterbrechen=False, art="hinweis")
-        except Exception as fehler:  # noqa: BLE001
-            log.exception("Wartemeldung nicht gesprochen: %s", fehler)
-
-    def _zustell_kachel_zeigen(self, zahl: int) -> None:
-        """Kachel "Ergebnisse zustellen": zeigt die Zahl der Wartenden, ist
-        ausgeblendet, wenn nichts wartet."""
-        try:
-            if zahl == 0:
-                ansagegedaechtnis.pruefen("ergebnisse_warten", "")
-            if zahl > 0:
-                text = f"Ergebnisse zustellen ({zahl})"
-                self.kacheln.kachel_beschriften(
-                    ZUSTELL_KENNUNG, text,
-                    f"Ergebnisse zustellen, {zahl} warten", ZUSTELL_SYMBOL)
-            self.kacheln.kachel_zeigen(ZUSTELL_KENNUNG, zahl > 0)
-        except Exception as fehler:  # noqa: BLE001
-            log.exception("Zustellkachel nicht umgeschaltet: %s", fehler)
-
-    @slot_geschuetzt
-    def _ergebnisse_zustellen(self) -> None:
-        """Strg+F8 / Kachel: stellt alle wartenden Ergebnisse der Reihe nach
-        zu (2 Sekunden Abstand), auch wenn Robert gerade erst getippt hat."""
-        wache = self._zustellwache_holen()
-        zahl, grund = wache.vorbereiten_manuell()
-        if zahl == 0:
-            self.sprecher.sprich("Keine Ergebnisse warten.", art="immer")
-            return
-        if grund:
-            self.sprecher.sprich(
-                f"{zahl} Ergebnisse warten, Zustellung jetzt nicht möglich: {grund}.",
-                art="immer")
-            return
-        self.sprecher.sprich(f"Stelle {zahl} Ergebnisse zu.", art="immer")
-        wache.manuell_starten()
-
-    def _zustellen_versuchen(self, nummer, art: str, text: str, ziel,
-                              bild_pfad: str | None = None):
-        """Gibt das Ergebnis an die Zustellwache; None, wenn sie sich nicht
-        anlegen liess (dann gilt der alte, direkte Weg). Ab hier ist das
-        Einfuegen moeglich: das Journal zaehlt seine Frist erst jetzt."""
-        if art in ("code", "run"):
-            auftragsjournal.zustellbereit(nummer=nummer, art=art)
-        try:
-            wache = self._zustellwache_holen()
-        except Exception as fehler:  # noqa: BLE001
-            log.exception("Zustellwache nicht angelegt: %s", fehler)
-            return None
-        return wache.zustellen(nummer, art, text, ziel, bild_pfad)
-
-    def _zustell_einreihen(self, ziel, text, bild_pfad, kennung, rueckruf) -> bool:
-        """Einreihen fuer die Zustellwache: Linux ueber den Einfueger, Windows
-        ueber zielfenster.einfuegen (kennt kein Bild)."""
-        if zielfenster.UNTER_WINDOWS:
-            if bild_pfad:
-                return False
-            rueckruf(bool(zielfenster.einfuegen(ziel, text)), "Windows-Einfuegen")
-            return True
-        einfueger_objekt = self._einfueger_holen()
-        einfueger_objekt.naechste_kennung = kennung
-        einfueger_objekt.naechster_rueckruf = rueckruf
-        if bild_pfad:
-            einfueger_objekt.hinzufuegen(ziel, text, bild_pfad)
-        else:
-            einfueger_objekt.hinzufuegen(ziel, text)
-        return True
-
-    def _bild_in_chat(self, bruecke_nummer, pfad: str) -> None:
-        """Brueckenauftrag #BILD# (nur Linux): das Bild geht ins gemerkte
-        Chatfenster (Strg+V, Enter), Zustellwache wiederholt einmal."""
-        if zielfenster.UNTER_WINDOWS:
-            return
-        ziel, self._bild_ziel = self._bild_ziel, None
-        ergebnis = self._zustellen_versuchen(
-            bruecke_nummer, "bild", f"[Bild {Path(pfad).name}]", ziel, bild_pfad=pfad)
-        log.info("Bild zu Bruecken-Auftrag %s %s", bruecke_nummer,
-                 "eingereiht" if ergebnis else "nicht eingereiht")
-
-    def _bild_hinweis(self, bruecke_nummer, grund: str) -> None:
-        """Brueckenauftrag #BILD# ohne Bild: die KI erfaehrt es im Chat."""
-        if zielfenster.UNTER_WINDOWS:
-            return
-        ziel, self._bild_ziel = self._bild_ziel, None
-        self._zustellen_versuchen(
-            bruecke_nummer, "hinweis_bild",
-            f"CWB-Hinweis: Screenshot zu Auftrag {bruecke_nummer} fehlgeschlagen: {grund}",
-            ziel)
 
     @slot_geschuetzt
     def _bruecke_bericht_fertig(self, faden, erfolg: bool) -> None:
         if faden in self._bruecke_berichte:
             self._bruecke_berichte.remove(faden)
-        try:
-            # Ab jetzt laeuft die Uhr der Zustellwache (erfolgreich oder nicht:
-            # in den Chat soll der Bericht trotzdem).
-            nummer_uhr = getattr(faden, "_auftrag_nummer", None)
-            if nummer_uhr is not None:
-                self._zustellwache_holen().hochgeladen(nummer_uhr)
-        except Exception as fehler:  # noqa: BLE001
-            log.exception("Zustellwache (hochgeladen): %s", fehler)
         if not erfolg:
-            log.error("Bruecken-Bericht nicht hochgeladen (auch Wiederholung scheiterte)")
-        else:
-            nummer = getattr(faden, "_auftrag_nummer", None)
-            try:
-                if nummer is not None:
-                    bericht_vermerken(int(nummer))
-            except (TypeError, ValueError):
-                log.warning("Berichtsvermerk: ungueltige Nummer %r", nummer)
+            log.info("Bruecken-Bericht nicht hochgeladen (Netzfehler, bleibt stumm)")
 
     # -- Leitstand (core/leitstand.py, Block 72, wissen/plan_leitstand.md) ----
 
     def _leitstand_zustand_anwenden(self) -> None:
-        """Bringt Kachel und Kopfzeile auf den Stand des Schalters
+        """Bringt die Kopfzeile auf den Stand des Schalters
         "leitstand_aktiv" (einstellungen.json). Aufgerufen beim Start und
         nach jedem Schliessen der Einstellungen (F12), wie
         `_bruecke_zustand_anwenden`."""
         an = leitstand.aktiv()
         self.ausgabekopf.leitstand_zeigen(an)
-        text = "Leitstand an" if an else "Leitstand aus"
-        symbol = LEITSTAND_SYMBOL_AN if an else LEITSTAND_SYMBOL_AUS
-        self.kacheln.kachel_beschriften(LEITSTAND_KENNUNG, text, text, symbol)
-        self.kacheln.kachel_faerben(LEITSTAND_KENNUNG,
-                                    LEITSTAND_FARBE_AN if an else LEITSTAND_FARBE_AUS)
 
     @slot_geschuetzt
     def _leitstand_umschalten(self) -> None:
         """Kachel "Leitstand" / Umschalt+F9: schaltet den persistierten
         Schalter um - dieselbe Einstellung wie F12 -> Leitstand, nur ohne den
-        Umweg ueber das Einstellungsfenster. Waehrend der Not-Aus-Pause
-        beendet sie die Pause, und der Leitstand laeuft wieder."""
+        Umweg ueber das Einstellungsfenster."""
         werte = einstellungen_lesen()
-        if notaus_pause.leitstand_pausiert():
-            self._notaus_pause_abbrechen()
-            self._bruecke_zustand_anwenden()
-            self._leitstand_zustand_anwenden()
-            self.sprecher.sprich("Leitstand an.", art="immer")
-            return
-        self._notaus_pause_abbrechen()
-        an = not bool(werte.get("leitstand_aktiv", True))
+        an = not bool(werte.get("leitstand_aktiv", False))
         werte["leitstand_aktiv"] = an
         einstellungen_schreiben(werte)
         self._leitstand_zustand_anwenden()
@@ -4620,7 +4293,7 @@ class Werkbank(QMainWindow):
                 text, encoding="utf-8")
         except OSError as fehler:
             log.error("Leitstand: nachtbericht.md nicht schreibbar: %s", fehler)
-        if bool(einstellungen_lesen().get("bruecke_aktiv", True)):
+        if bruecke_aktiv_lesen(einstellungen_lesen()):
             faden = NachtberichtFaden(self.projekt.name, text, self)
             faden.fertig_da.connect(functools.partial(self._leitstand_nachtbericht_fertig, faden))
             self._nachtberichte.append(faden)
@@ -4684,13 +4357,13 @@ class Werkbank(QMainWindow):
         if not art and not geglaettet:
             return False
 
-        if geglaettet and self._code_laeuft() and self.letzter_auftrag and (
+        if geglaettet and self._auftrag_laeuft and self.letzter_auftrag and (
                 self._text_glaetten(self.letzter_auftrag) == geglaettet):
             self._dublette_melden("Läuft bereits.", art, "laufender Auftrag")
             return True
         if geglaettet:
-            for eintrag in self._warteschlange:
-                wartender_text = eintrag[0]
+            for wartender_text, _bilder, _bruecke_nummer, _block_nummer, _eingang_datei \
+                    in self._warteschlange:
                 if self._text_glaetten(wartender_text) == geglaettet:
                     self._dublette_melden("Wartet schon.", art, "Warteschlange")
                     return True
@@ -4886,17 +4559,11 @@ class Werkbank(QMainWindow):
             text = inhalt
             roh = f"{MARKIERUNG_CODE}\n{text}" if art == "code" else text
 
-        if eingang_datei is None:
-            # Bruecke und Eingangsordner schreiben ihr "angenommen" selbst
-            # (core/bruecke.py, core/eingangsordner.py); hier nur die beiden
-            # lokalen Wege.
-            auftragsjournal.angenommen("eingabefeld" if quelle == "Eingabe" else "zwischenablage",
-                                       block=block_nummer, art=art or "code")
         if art == "bild":
             # #BILD# braucht keinen Befehlstext: die Markierung allein loest
             # schon aus, direkt der Screenshot-Ausloeser, ohne Claude Code.
             self.eingabe.clear()
-            self._bild_markierung(block_nummer=block_nummer, angenommen_vermerkt=True)
+            self._bild_markierung(block_nummer=block_nummer)
             return
         if art in ("run", "admin"):
             # #run# und #admin# laufen nie ueber Claude Code: kein
@@ -4973,7 +4640,7 @@ class Werkbank(QMainWindow):
         self.bilder.clear()
         self.eingabe.clear()
 
-        if self._sparmodus_aktiv and not dringend:
+        if self._sparmodus_aktiv and not dringend and ausfuehrer_erkennen(text) != "auto":
             # Block 77, Punkt 3: Sparmodus bei knappem Wochenkontingent -
             # nur Auftraege mit "Dringend: ja" laufen, alle anderen sammeln
             # sich hier statt in self._warteschlange und werden erst
@@ -4989,9 +4656,6 @@ class Werkbank(QMainWindow):
             if vorspann:
                 satz = f"{vorspann} {satz}"
             log.info("Auftrag im Sparmodus zurueckgestellt: %s", text[:120])
-            auftragsjournal.schreibe("in_warteschlange", "sparmodus",
-                                     nummer=bruecke_nummer, block=block_nummer,
-                                     art="code", ohne_kontext=True)
             self._verlauf_anhaengen(f"{satz} {text}", "hinweis")
             self._status_zeigen(satz)
             if block_angesagt:
@@ -5001,31 +4665,7 @@ class Werkbank(QMainWindow):
                     "Auftrag erhalten, er wartet wegen des Sparmodus.", art="auftrag")
             return
 
-        if not self._code_laeuft():
-            # Kontingentsperre: nur wenn gerade nichts laeuft; sonst reiht der
-            # Auftrag sich unten ein und das Tor sitzt in _naechsten_starten.
-            eintrag = (text, bilder, bruecke_nummer, block_nummer, eingang_datei,
-                       modell_wunsch, modell_grund, quelle, zeit, modell_sticky, modell_hinweis)
-            urteil = self._kontingent_tor.pruefen(kontingentsperre.modell_von(eintrag))
-            if urteil.aktion == kontingentsperre.HALTEN or self._warteschlange:
-                # Auch bei offenem Tor hinten anstellen, solange noch gehaltene
-                # Auftraege vor ihm warten - die Reihenfolge bleibt.
-                if not kontingentsperre.schon_vorgemerkt(self._warteschlange, eingang_datei):
-                    self._warteschlange.append(eintrag)
-                    self._warteschlange_zeigen()
-                    auftragsjournal.schreibe("in_warteschlange", "kontingent",
-                                             nummer=bruecke_nummer, block=block_nummer,
-                                             art="code", ohne_kontext=True)
-                else:
-                    log.info("Kontingentsperre: Auftrag steht schon in der Warteschlange: %s",
-                             text[:120])
-                self._naechsten_starten()
-                return
-            eintrag = kontingentsperre.eintrag_herabsetzen(eintrag, urteil)
-            modell_wunsch, modell_sticky = eintrag[5], eintrag[9]
-            self._kontingent_urteil_melden(urteil, bruecke_nummer, block_nummer, eingang_datei)
-
-        if self._code_laeuft():
+        if self._auftrag_laeuft or self._kontingent_info is not None:
             # Es laeuft schon einer - oder die Sitzung wartet gerade auf ein
             # erschoepftes Kontingent (core/sitzung.py, auftrag(),
             # "kontingent"). Der neue geht nicht verloren und blockiert
@@ -5040,10 +4680,6 @@ class Werkbank(QMainWindow):
                 satz = f"{vorspann} {satz}"
             log.info("Auftrag in die Warteschlange auf Platz %d: %s",
                      len(self._warteschlange) + 1, text[:120])
-            auftragsjournal.schreibe("in_warteschlange",
-                                     f"platz={len(self._warteschlange) + 1}",
-                                     nummer=bruecke_nummer, block=block_nummer,
-                                     art="code", ohne_kontext=True)
             self._verlauf_anhaengen(f"{satz} {text}", "hinweis")
             self._status_zeigen(satz)
             # Auch ein wartender Auftrag wird einmal kurz bestaetigt, sonst
@@ -5099,7 +4735,7 @@ class Werkbank(QMainWindow):
         unmittelbar vor bzw. nach `auftrag_geben` einzureihen. `modell_grund`
         ist nur bei einer
         Hochstufung nach Fehlschlaegen gesetzt (Punkt 2) - dann bleibt die
-        Ansage aus (der Nutzer ist in dieser Lage oft nicht am Platz), nur der
+        Ansage aus (in dieser Lage ist oft niemand am Platz), nur der
         Bericht bekommt den Vermerk; ohne Grund (ausdruecklicher Wunsch per
         "Modell: …"-Zeile) wird die Umstellung angesagt.
 
@@ -5111,17 +4747,26 @@ class Werkbank(QMainWindow):
         dauerhaft veraendert - weder durch F12 (das Feld entfaellt) noch durch
         eine "#MODELL#"-Zeile. `modell_hinweis` (z.B. unbekannter Name) landet
         unveraendert im Bericht, ohne dass etwas unternommen wird."""
+        if modell_wunsch is None and modell_sticky is None:
+            # Noch erschoepftes Wunschmodell (Rueckkehrzeit bekannt oder
+            # Ersatzzeit): gleich auf das naechste freie Modell starten.
+            try:
+                bevorzugt = modellwechsel.kurzname(self.modell)
+                erschoepft = getattr(self, "_modell_erschoepft", None)
+                erschoepft = erschoepft.aktuell() if erschoepft is not None else {}
+                if bevorzugt in erschoepft:
+                    ersatz = modellwechsel.naechstes_modell(
+                        modellwechsel.reihenfolge_lesen(einstellungen_lesen(), bevorzugt),
+                        bevorzugt, set(),
+                        [e.get("wert") for e in self.modelle if e.get("wert")], erschoepft)
+                    if ersatz:
+                        modell_wunsch = ersatz
+                        modell_grund = "Wunschmodell noch ohne Kontingent"
+            except Exception as fehler:  # noqa: BLE001
+                log.exception("Ersatzmodell nicht bestimmt: %s", fehler)
         self._auftrag_laeuft = True
-        _journal_beginnt(self, "code", bruecke_nummer, block_nummer,
-                              f"quelle={quelle} modell={modell_wunsch or modell_sticky or 'standard'}")
+        _chat_messer.claude_lauf_markieren()
         self._bruecke_code_nummer = bruecke_nummer
-        # Ein Bruecken-Bericht soll am Ende ins zuletzt aktive Chatfenster
-        # (siehe _bruecke_bericht_einfuegen) - das Ziel wird jetzt gemerkt,
-        # solange der Nutzer noch dort ist, nicht erst beim Auftragsende.
-        self._code_ziel = None
-        if bruecke_nummer is not None:
-            self._code_ziel = (zielfenster.fenster_merken() if zielfenster.UNTER_WINDOWS
-                               else einfueger.ziel_merken())
         self._aktueller_block_nummer = block_nummer
         self._eingang_code_datei = eingang_datei
         self._laufender_modell_wunsch = modell_wunsch
@@ -5139,20 +4784,67 @@ class Werkbank(QMainWindow):
         # Ausgabe stehen, waere ueber die Sprachausgabe nicht zu
         # unterscheiden, was zum neuen Auftrag gehoert und was vom vorigen
         # uebrig ist.
-        self._ausgabe_leeren("Auftrag an Claude Code")
+        bauer = ausfuehrer_erkennen(text)
+        if bauer in (None, "claude") and not self.nur_lesen and _claude_gemerkt_leer(bilder):
+            bauer = "auto"
+            log.info("Claude ist als leer gemerkt - Auftrag geht gleich an die naechste Patrone")
+        if bauer in BAUER_NAMEN:
+            name = BAUER_NAMEN[bauer]
+            werte = einstellungen_lesen()
+            if not bauer_aus_grund(name, werte):
+                if name in qualitaet_gesperrt(text, werte):
+                    log.info("Qualitätsschutz: %s für diesen Auftrag gesperrt", name)
+                    bauer = "auto"
+                elif (_revolver.ist_gestoert(name, datetime.now())
+                      or (name == "Codex" and _revolver.ist_gesperrt(name, datetime.now()))):
+                    log.info("Patrone %s pausiert, wähle per Revolver", name)
+                    bauer = "auto"
+        ziel = "Auto" if bauer == "auto" else BAUER_NAMEN.get(bauer, "Claude Code")
+        self._ausgabe_leeren(f"Auftrag an {ziel}")
         self._verlauf_anhaengen(text, "auftrag")
         self.letzter_auftrag = text
         self._aktuelle_bilder = list(bilder)
         self.letzter_verbrauch = {}
         # Die Statuszeile zeigt keine laufende Arbeit an, nur Ergebnisse.
         self._status_zeigen("")
+        self.balken.auftrag_begonnen("code", block_nummer, bruecke_nummer)
         self._taetigkeit_zeigen("beginnt")
         self._auftrags_beginn = datetime.now()
         self.zeit_anzeige.setText("0 s")
         self._auftrags_uhr.start()
         self.balken.animation_starten()
+        claude_starten = functools.partial(
+            Werkbank._claude_starten, self, text, bilder, vorspann, ansagen,
+            block_angesagt, block_nummer, modell_wunsch, modell_grund, modell_sticky,
+        )
+        if bauer == "auto":
+            self._auto_starten(text, claude_starten, bruecke_nummer, block_nummer, eingang_datei)
+        elif bauer in BAUER_NAMEN:
+            kontext = self._revolver_kontext(text, claude_starten, bruecke_nummer,
+                                           block_nummer, eingang_datei)
+            kontext["fest"] = True
+            self._revolver_gewaehlt(name, "wahl", "fest vorgegeben", kontext)
+            self._bauer_starten(bauer, text, bruecke_nummer, block_nummer, eingang_datei,
+                                auto=kontext)
+        else:
+            self._revolver_gewaehlt("Claude", "wahl", "Standard", {
+                "block_nummer": block_nummer, "bruecke_nummer": bruecke_nummer})
+            Werkbank._claude_starten(self, text, bilder, vorspann, ansagen, block_angesagt,
+                                     block_nummer, modell_wunsch, modell_grund, modell_sticky)
 
+    def _claude_starten(self, text, bilder, vorspann, ansagen, block_angesagt,
+                        block_nummer, modell_wunsch, modell_grund, modell_sticky) -> None:
+        grund = bauer_aus_grund("Claude", einstellungen_lesen())
+        if grund:
+            self._fertig({"fehler": grund, "abgebrochen": False})
+            return
+        self.ausgabekopf.lebenszeichen_starten("Claude", self.projekt.pfad)
+        self._start_fertig_zeile("start", "Claude", block_nummer)
         faden = getattr(self, "faden", None)
+        sitzung = faden.sitzung if faden is not None else None
+        modell_name = getattr(sitzung, "modell_name", "")
+        if modell_name:
+            self.ausgabekopf.modell_zeigen(*anzeige_name(modell_name))
         # Block 77: ein Modellwunsch braucht den Arbeitsfaden, um die Sitzung
         # umzuschalten - ohne ihn (siehe "faden is None" unten) entfaellt er,
         # das ist der seltene Fall ganz am Anfang, bevor der erste Faden steht.
@@ -5218,6 +4910,428 @@ class Werkbank(QMainWindow):
         if einmal_modell or einmal_sticky:
             faden.modell_setzen(self.modell)
 
+    def _claude_freigabe(self, jetzt: datetime) -> bool:
+        """Plan nach Uhrzeit und Prozent. Zuerst die harte Weiche aus dem
+        Ratenlimit-Ereignis (Warnung, ab 90 % oder abgelehnt: Pause bis
+        resets_at), dann die Werte des Lesers, sonst die der Sitzung; die
+        Chat-Reserve kommt aus F12. Eine geschätzte Woche (Soll nach Uhr)
+        sperrt nie: ohne Messwert gibt es hier keinen Ist-Wert."""
+        _leser.claude_lesen()
+        pause, pause_grund = _leser.claude_pause(jetzt_berlin())
+        if pause is not None and pause > jetzt:
+            if pause > (_revolver.sperre_ende("Claude") or jetzt):
+                _revolver.sperre_bis("Claude", pause)
+                log.warning("Claude pausiert bis %s (%s)", pause, pause_grund)
+                self._revolver_status_zeigen()
+            return False
+        sitzung = getattr(getattr(self, "faden", None), "sitzung", None)
+        woche, funf = (
+            _kontingent_prozent(eintrag)
+            if eintrag and (not eintrag.get("resets_at") or eintrag["resets_at"] > jetzt.timestamp())
+            else None
+            for eintrag in (getattr(sitzung, "limit_woche", None),
+                            getattr(sitzung, "limit_funf_stunden", None))
+        )
+        if not einstellungen_lesen().get("kontingent_zeitplan_aktiv", False):
+            return True
+        reset = None
+        werte = _leser.werte("claude").werte
+        if werte is not None:
+            sitzung_reset = lokal_naiv(werte.sitzung_reset)
+            if werte.sitzung_prozent is not None and (sitzung_reset is None or sitzung_reset > jetzt):
+                funf = werte.sitzung_prozent
+            woche_reset = lokal_naiv(werte.woche_reset)
+            if werte.woche_art != "geschaetzt" and (woche_reset is None or woche_reset > jetzt):
+                woche = werte.woche_prozent
+                reset = woche_reset
+        # Wochenwarnung des SDK sperrt nicht, nimmt aber den Puffer weg (Soll
+        # ohne Puffer).
+        puffer = 0.0 if _leser.claude_woche_warnung(jetzt_berlin())[0] else PUFFER_STANDARD
+        erlaubt, grund = claude_darf_nach_plan(
+            woche, funf, jetzt, reset, puffer=puffer,
+            reserve=reserve_info(einstellungen_lesen(), _chat_messer, datetime.now())[0])
+        if not erlaubt:
+            log.info("Claude pausiert nach Plan: %s (Woche %s, Sitzung %s)", grund, woche, funf)
+        return erlaubt
+
+    def _leser_pruefen(self) -> None:
+        """Im Hauptthread: Claude-Stand neu aus der Datei, Statuszeile bei
+        Lesefehlern und geschätzter Woche, Codex-Wochenlimit merken."""
+        try:
+            _leser.claude_lesen()
+            text = _leser.fehlertext()
+            if text and text != getattr(self, "_leser_letzter_text", ""):
+                self._status_zeigen(text)
+            self._leser_letzter_text = text
+            woche_text = _leser.claude_text()
+            if woche_text and woche_text != getattr(self, "_woche_letzter_text", ""):
+                self._status_zeigen(woche_text)
+            self._woche_letzter_text = woche_text
+            self._chat_messen()
+            # Codex: Wochenlimit ab 95 % mit Rücksetzzeit in der Zukunft = leer.
+            codex_text = _leser.codex_text()
+            _revolver.codex_woche_leer = bool(codex_text)
+            self._codex_letzter_text = codex_text
+            pause, _grund = _leser.claude_pause(jetzt_berlin())
+            bis = _revolver.sperre_ende("Claude")
+            if pause is not None and (bis is None or bis < pause):
+                _revolver.sperre_bis("Claude", pause)
+                bis = pause
+            self._revolver_status_zeigen()
+        except Exception as fehler:  # noqa: BLE001
+            log.exception("Kontingent-Leser-Anzeige: %s", fehler)
+
+    def _chat_messen(self) -> None:
+        """Chat-Verbrauch messen (Anstieg ohne CWB-Lauf) und die Reserve anzeigen."""
+        if self._auftrag_aktiv():
+            _chat_messer.claude_lauf_markieren()
+        # Nur echte Messwerte zaehlen; Schaetzung und Von-Hand-Wert nie, dann
+        # bleibt es beim festen Startwert.
+        messung = _leser.werte("claude")
+        if messung.werte is not None and not messung.fehler \
+                and messung.werte.woche_art == "gemessen" and messung.gemessen is not None \
+                and messung.gemessen != getattr(self, "_chat_letzte_messung", None):
+            self._chat_letzte_messung = messung.gemessen
+            _chat_messer.messen(messung.gemessen, messung.werte.woche_prozent)
+        info = reserve_info(einstellungen_lesen(), _chat_messer, datetime.now())
+        if info != getattr(self, "_chat_letzte_info", None):
+            self._chat_letzte_info = info
+            self._status_zeigen(reserve_text(*info))
+            log.info("Chat-Reserve: %s", reserve_text(*info))
+
+    def _leser_starten(self) -> None:
+        """Startet den 15-Minuten-Takt, außer in Tests oder bei ausgeschaltetem Schalter."""
+        if os.environ.get("PYTEST_CURRENT_TEST") or \
+                not einstellungen_lesen().get("kontingent_leser_an", False):
+            return
+        _leser.starten()
+        self._leser_uhr = QTimer(self)
+        self._leser_uhr.timeout.connect(self._leser_pruefen)
+        self._leser_uhr.start(60_000)
+
+    def _revolver_auswahl(self, kontext, nach=None):
+        """Die gemeinsame Reihenfolge für Einstieg und Weitergabe."""
+        werte = einstellungen_lesen()
+        _revolver.konfigurieren(werte)
+        jetzt = datetime.now()
+        verfuegbar = {"Claude"}
+        if not kontext.get("bilder") and not self.nur_lesen:
+            verfuegbar.update(BAUER_NAMEN[b] for b in bauer_extern.verfuegbare_bauer()
+                              if b in BAUER_NAMEN)
+        qualitaet = qualitaet_gesperrt(kontext["original"], werte)
+        versucht = kontext.get("versucht", {})
+        moeglich = verfuegbar - _revolver.ausgeschaltet - qualitaet - versucht.keys()
+        reihe = _revolver.anbieter_reihe(jetzt, self._claude_freigabe(jetzt))
+        if nach in _revolver.reihenfolge:
+            folge = _revolver.reihenfolge
+            grenze = folge.index(nach) + 1
+            reihe = [a for a in folge[grenze:] + folge[:grenze] if a in reihe]
+        frei = [a for a in reihe if a in moeglich]
+        log.info("Revolver nach %s: Reihenfolge %s, aus %s, verfügbar %s, leer %s, "
+                 "gestört %s, Qualitätsschutz %s, versucht %s, frei %s",
+                 nach or "Start", _revolver.reihenfolge, sorted(_revolver.ausgeschaltet),
+                 sorted(verfuegbar), [a for a in _revolver.reihenfolge
+                                     if _revolver.ist_gesperrt(a, jetzt)],
+                 [a for a in _revolver.reihenfolge if _revolver.ist_gestoert(a, jetzt)],
+                 sorted(qualitaet), list(versucht), frei)
+        return frei, moeglich, bool(qualitaet)
+
+    def _codex_bis(self, jetzt):
+        """Rückkehrzeit des Codex-Wochenlimits aus dem Leser, sonst None."""
+        if not _leser.codex_text():
+            return None
+        stand = _leser.werte("codex").werte
+        bis = lokal_naiv(stand.woche.reset) if stand is not None and stand.woche else None
+        return bis if bis is not None and bis > jetzt else None
+
+    def _revolver_zustaende(self):
+        jetzt = datetime.now()
+        return patronen_zustaende(_revolver, jetzt, self._codex_bis(jetzt))
+
+    def _revolver_status_zeigen(self, vorsatz=""):
+        """Die eine Statuszeile: wer arbeitet, wer leer oder gestört ist, bis wann.
+        Ersetzt die früheren Einzelmeldungen zu Claude- und Codex-Rückkehr."""
+        try:
+            jetzt = datetime.now()
+            zeile = revolver_statuszeile(_revolver, jetzt, getattr(self, "_revolver_aktiv", "")
+                                         if self._auftrag_laeuft else "",
+                                         self._codex_bis(jetzt))
+            self._status_zeigen(" ".join(t for t in (vorsatz, zeile) if t))
+        except Exception as fehler:  # noqa: BLE001
+            log.exception("Revolver-Statuszeile: %s", fehler)
+
+    def _rueckkehr_von(self, name):
+        """Bekannte Rückkehrzeit einer Patrone (Sperre, Störung, Codex-Woche)."""
+        for patrone, _art, bis in self._revolver_zustaende():
+            if patrone == name:
+                return bis
+        return None
+
+    def _revolver_protokoll_schreiben(self, kontext, patrone, ereignis, grund, rueckkehr=None):
+        nummer = kontext.get("block_nummer") or kontext.get("bruecke_nummer")
+        _revolver_protokoll.schreiben(nummer, patrone, ereignis, grund, rueckkehr)
+
+    def _revolver_gewaehlt(self, name, ereignis, grund, kontext, rueckkehr=None):
+        """Merkt die arbeitende Patrone, protokolliert die Wahl und zeigt die Zeile."""
+        self._revolver_aktiv = name
+        self._revolver_protokoll_schreiben(kontext, name, ereignis, grund, rueckkehr)
+        self._revolver_status_zeigen()
+
+    def _revolver_wieder_starten(self):
+        self._auftrag_laeuft = True
+        self._auftrags_beginn = datetime.now()
+        self._auftrags_uhr.start()
+        self.balken.animation_starten()
+
+    def _patrone_wechseln(self, alt, neu, grund, kontext):
+        satz = f"Patrone gewechselt: {alt} -> {neu} (Grund {grund})"
+        kontext["wechsel"].append(satz)
+        log.warning("%s", satz)
+        self._verlauf_anhaengen(satz, "hinweis")
+        self.sprecher.sprich(satz, art="immer")
+        self._revolver_gewaehlt(neu, "wechsel", f"{alt}: {grund}", kontext,
+                                rueckkehr=self._rueckkehr_von(alt))
+        self._auto_anbieter_starten(neu, kontext)
+
+    def _revolver_kontext(self, text, claude_starten, bruecke_nummer, block_nummer,
+                          eingang_datei):
+        return {"bruecke_nummer": bruecke_nummer, "block_nummer": block_nummer,
+                "eingang_datei": eingang_datei, "text": text, "original": text,
+                "bilder": self._aktuelle_bilder, "claude_starten": claude_starten,
+                "wechsel": [], "versucht": {}}
+
+    def _auto_starten(self, text, claude_starten, bruecke_nummer, block_nummer,
+                      eingang_datei) -> None:
+        kontext = self._revolver_kontext(text, claude_starten, bruecke_nummer,
+                                       block_nummer, eingang_datei)
+        reihe, _, qualitaet = self._revolver_auswahl(kontext)
+        if reihe:
+            self._revolver_gewaehlt(reihe[0], "wahl", "Reihenfolge", kontext)
+            self._auto_anbieter_starten(reihe[0], kontext)
+        elif not self._revolver_warten(kontext, "keine Patrone frei", nur_claude=qualitaet):
+            self._bauer_kontext = kontext
+            self._bauer_fertig({"grund": _ALLE_ANBIETER_LEER, "bericht": _ALLE_ANBIETER_LEER})
+
+    def _auto_anbieter_starten(self, name: str, kontext: dict) -> None:
+        if name == "Claude":
+            self._auto_claude_wechsel = kontext["wechsel"]
+            self._auto_kontext = kontext
+            self._bruecke_code_nummer = kontext["bruecke_nummer"]
+            self._aktueller_block_nummer = kontext["block_nummer"]
+            self._eingang_code_datei = kontext["eingang_datei"]
+            kontext["claude_starten"]()
+        else:
+            self._bauer_starten(name.lower(), kontext["text"], kontext["bruecke_nummer"],
+                                kontext["block_nummer"], kontext["eingang_datei"], auto=kontext)
+
+    def _bauer_starten(self, bauer: str, text: str, bruecke_nummer, block_nummer,
+                       eingang_datei, *, auto: dict | None = None) -> None:
+        """Gibt den Auftrag an einen externen Bauer (core/bauer_extern.py) statt
+        an Claude. Der Lauf geschieht im BauerFaden; `_bauer_fertig` schliesst ab."""
+        name = BAUER_NAMEN[bauer]
+        self._bauer_kontext = {**(auto or {}), "bauer": bauer, "bruecke_nummer": bruecke_nummer,
+                               "block_nummer": block_nummer, "eingang_datei": eingang_datei}
+        self._bruecke_code_nummer = None
+        self._aktueller_block_nummer = None
+        self._eingang_code_datei = None
+        self._taetigkeit_zeigen("beginnt")
+        self._start_fertig_zeile("start", name, block_nummer if block_nummer is not None
+                                 else bruecke_nummer)
+        self._status_zeigen(f"{name} wird vorbereitet.")
+        log.info("Auftrag für externen Bauer %s vorbereitet", name)
+        wechsel = {}
+        if auto is not None:
+            wechsel = {"ausfallwechsel": True} if auto.get("fest") and bauer != "codex" else {"auto": True}
+        faden = BauerFaden(bauer, self.projekt.pfad, text, self.nur_lesen, self, **wechsel)
+        faden.gestartet_da.connect(self._bauer_modell_zeigen)
+        faden.lebenszeichen_da.connect(self.ausgabekopf.lebenszeichen_melden)
+        faden.anzeige_da.connect(self._bauer_zeile_zeigen)
+        faden.fertig_da.connect(self._bauer_fertig)
+        self._bauer_faden = faden
+        faden.start()
+
+    @slot_geschuetzt
+    def _bauer_modell_zeigen(self, name: str) -> None:
+        self.ausgabekopf.lebenszeichen_starten(name, self.projekt.pfad)
+        self.ausgabekopf.modell_zeigen(name)
+        log.info("Externer Bauer %s gestartet", name)
+        if name != "Codex":
+            self._zustand_zeigen("arbeitet")
+        self._taetigkeit_zeigen("arbeitet" if name == "Codex" else f"{name} arbeitet")
+        self._status_zeigen(f"{name} arbeitet.")
+        if not self._bauer_kontext.get("wechsel"):
+            self.sprecher.sprich(f"{name} arbeitet.", art="auftrag")
+
+    def _start_fertig_zeile(self, wie: str, ausfuehrer: str, nummer, *, ok: bool = True,
+                            abgebrochen: bool = False) -> None:
+        """Zeile "Auftrag N gestartet ..." bzw. "Auftrag N fertig ..." im Ausgabefeld,
+        für alle Ausführer gleich. Fehler hier dürfen den Auftrag nie stören."""
+        try:
+            if wie == "start":
+                projekt = fremdbauer_anzeige.schwaerzen(self.projekt.name)
+                text = fremdbauer_anzeige.startzeile(nummer, ausfuehrer, projekt)
+                art = "hinweis"
+            else:
+                beginn = self._auftrags_beginn
+                laufzeit = (datetime.now() - beginn).total_seconds() if beginn else 0
+                text = fremdbauer_anzeige.fertigzeile(nummer, ausfuehrer, laufzeit, ok,
+                                                      abgebrochen)
+                art = "hinweis" if ok or abgebrochen else "fehler"
+            log.info("%s", text)
+            self._verlauf_anhaengen(text, art)
+        except Exception as fehler:  # noqa: BLE001
+            log.warning("Start-/Fertigzeile nicht angezeigt: %s", type(fehler).__name__)
+
+    def _stille_zeigen(self) -> None:
+        """Rot im Lebenszeichen: ehrlich sagen, dass nichts kam - ohne Zwischenstand zu erfinden."""
+        try:
+            quelle = self.ausgabekopf._lebenszeichen_quelle or "Ausführer"
+            self._verlauf_anhaengen(
+                f"{quelle}: keine Meldungen und keine Dateiänderungen seit mindestens "
+                "300 s. Der Ausführer kann trotzdem weiterarbeiten.", "hinweis")
+        except Exception as fehler:  # noqa: BLE001
+            log.warning("Stille nicht angezeigt: %s", type(fehler).__name__)
+
+    @slot_geschuetzt
+    def _bauer_zeile_zeigen(self, name: str, art: str, text: str) -> None:
+        if name != "Codex" and (
+                art in WERKZEUG_ZUSTAENDE or art in {"fehler", "antwort", "frage"}):
+            zustand = {"antwort": "arbeitet", "frage": "wartet"}.get(art, art)
+            self._zustand_zeigen(zustand)
+            self._taetigkeit_zeigen(f"{name} {ZUSTAND_TAETIGKEIT[zustand]}")
+        self._verlauf_anhaengen(text, art)
+
+    @slot_geschuetzt
+    def _bauer_fertig(self, ergebnis: dict) -> None:
+        """Abschluss eines externen Laufs: Anzeige, Bericht, Brueckenupload,
+        Ansage, naechster Auftrag."""
+        kontext, self._bauer_kontext = self._bauer_kontext, {}
+        ergebnis = dict(ergebnis)
+        for feld in ("antwort", "bericht", "grund", "ausfall"):
+            if ergebnis.get(feld):
+                ergebnis[feld] = fremdbauer_anzeige.schwaerzen(ergebnis[feld])
+        faden, self._bauer_faden = self._bauer_faden, None
+        name = BAUER_NAMEN.get(kontext.get("bauer", ""), "Bauer")
+        fest = kontext.pop("fest", False)
+        if kontext.get("bauer") == "codex":
+            _leser.jetzt_lesen()  # Codex hat gerade geschrieben: Limits frisch lesen
+        wechsel_erlaubt = not fest or ergebnis.get("ausfall") or (
+            name == "Codex" and ergebnis.get("limit"))
+        auto_wechsel = kontext.get("wechsel") if wechsel_erlaubt else None
+        if faden is not None:
+            try:
+                self.ausgabekopf.lebenszeichen_stoppen()
+                self.ausgabekopf.modell_zeigen("Kein Bauer aktiv")
+            except Exception as fehler:
+                log.exception("Modellanzeige nach Bauerlauf nicht aktualisiert: %s", fehler)
+            if isinstance(faden, BauerFaden) and faden.ist_abgebrochen():
+                ergebnis["abgebrochen"] = True
+            faden.finished.connect(faden.deleteLater)
+            if not faden.isRunning():
+                faden.deleteLater()
+        # Strg+Z kann nach einem externen Lauf zum Sicherungspunkt zurück.
+        sitzung = getattr(getattr(self, "faden", None), "sitzung", None)
+        if sitzung is not None and ergebnis.get("punkt") is not None:
+            sitzung.wache.letzter_punkt = ergebnis["punkt"]
+
+        if auto_wechsel is not None:
+            name = BAUER_NAMEN.get(kontext.get("bauer"), "")
+            inhalt = ergebnis.get("bericht", "")
+            if name:
+                _, _, inhalt = inhalt.partition("\n")
+                inhalt = inhalt.lstrip("\n")
+            if ergebnis.get("abgebrochen") or self._schliesst:
+                inhalt = "Abgebrochen."
+                ergebnis["abgebrochen"] = True
+            elif ergebnis.get("limit") or ergebnis.get("ausfall") or ergebnis.get("uebersprungen"):
+                jetzt = datetime.now()
+                ausfall = ergebnis.get("ausfall")
+                grund = ausfall or ("Limit erreicht" if ergebnis.get("limit") else ergebnis["grund"])
+                versucht = kontext.setdefault("versucht", {})
+                versucht[name] = grund
+                if ausfall:
+                    _revolver.stoerung_setzen(name, jetzt)
+                elif ergebnis.get("limit"):
+                    freigabe = ergebnis.get("freigabe")
+                    if freigabe is not None and freigabe > jetzt:
+                        _revolver.sperre_bis(name, freigabe + timedelta(minutes=2))
+                    elif name == "Codex" and (bis := self._codex_bis(jetzt)) is not None:
+                        _revolver.sperre_bis(name, bis)
+                    else:
+                        _revolver.sperre_setzen(name, jetzt)
+                mit_ausfall = any(g.startswith("Ausfall") for g in versucht.values())
+                if not (ergebnis.get("rueckbau_ok") or ergebnis.get("uebersprungen")):
+                    inhalt = f"{name}: {grund}. Rückbau fehlgeschlagen, Auftrag gestoppt."
+                else:
+                    reihe, moeglich, qualitaet = self._revolver_auswahl(kontext, nach=name)
+                    if reihe:
+                        self._patrone_wechseln(name, reihe[0], grund, kontext)
+                        return
+                    kontext["bauer_zuletzt"] = name
+                    if (qualitaet or moeglich or not mit_ausfall) and self._revolver_warten(
+                            kontext, f"{name}: {grund}", nur_claude=qualitaet,
+                            fortsetzen=mit_ausfall):
+                        return
+                    inhalt = "Alle geeigneten Patronen versucht, Auftrag fehlgeschlagen."
+                ergebnis["grund"] = inhalt
+                inhalt += "\n\nVersuchte Patronen:\n" + "\n".join(
+                    f"- {patrone}: {ursache}" for patrone, ursache in versucht.items())
+            ergebnis["bericht"] = _auto_bericht(name, auto_wechsel, inhalt)
+
+        self._auftrag_laeuft = False
+        self._auftrags_uhr.stop()
+        try:
+            self.balken.animation_stoppen()
+        except Exception as fehler:  # noqa: BLE001
+            log.exception("Anzeige nach Bauerlauf nicht aktualisiert: %s", fehler)
+        eingang_datei = kontext.get("eingang_datei")
+        self._bruecke_code_nummer = None
+        self._aktueller_block_nummer = None
+        self._eingang_code_datei = None
+        if eingang_datei is not None:
+            abschliessen(eingang_datei)
+        self.letzte_antwort = ergebnis.get("antwort", "")
+        self._letzter_bericht = fremdbauer_anzeige.schwaerzen(ergebnis.get("bericht", ""))
+        self._letzter_bericht_pfad = (
+            self._bericht_datei_speichern() if self._letzter_bericht else None)
+        if ergebnis.get("abgebrochen"):
+            self._zustand_zeigen("abgebrochen")
+            satz, art, zustand = "Abgebrochen.", "fertig", "abgebrochen"
+        elif ergebnis.get("ok"):
+            self._zustand_zeigen("fertig")
+            satz, art, zustand = f"{name} fertig.", "fertig", "fertig"
+        else:
+            self._zustand_zeigen("fehler")
+            satz, art = f"{ergebnis.get('grund') or name + ' fehlgeschlagen'}.", "fehler"
+            zustand = "FEHLER"
+        abschluss = ZUSTAND_TAETIGKEIT[zustand.lower()]
+        openrouter = kontext.get("bauer") in BAUER_NAMEN and name != "Codex"
+        if openrouter:
+            abschluss = f"{name} {abschluss}"
+        self.balken.auftrag_beendet("code", abschluss)
+        if openrouter:
+            self._taetigkeit_zeigen(abschluss)
+        hinweis = ""
+        if kontext.get("bruecke_nummer") is not None:
+            self._bruecke_bericht_hochladen(kontext["bruecke_nummer"], self._letzter_bericht or satz)
+            hinweis = " Bericht an Brücke hochgeladen."
+        self._status_zeigen(satz)
+        if openrouter and ergebnis.get("ok") and self.letzte_antwort:
+            self._verlauf_anhaengen(f"Ergebnis: {self.letzte_antwort}", "antwort")
+        self._start_fertig_zeile(
+            "fertig", name, kontext.get("block_nummer") if kontext.get("block_nummer") is not None
+            else kontext.get("bruecke_nummer"), ok=bool(ergebnis.get("ok")),
+            abgebrochen=bool(ergebnis.get("abgebrochen")))
+        self._verlauf_anhaengen(satz + hinweis, "hinweis" if ergebnis.get("ok") else "fehler")
+        self.sprecher.sprich(satz, art=art)
+        _fertigmeldung_starten(
+            self, kontext.get("block_nummer"), kontext.get("bruecke_nummer"),
+            zustand, self._letzter_bericht or satz, bericht_pfad=self._letzter_bericht_pfad,
+            protokoll_nummer=ergebnis.get("protokoll_nummer"),
+        )
+        self._naechsten_starten()
+        self._statusleiste_aktualisieren()
+
     def _warteschlange_zeigen(self) -> None:
         """Bringt die Zahl der wartenden Auftraege in die Kopfzeile."""
         try:
@@ -5226,7 +5340,7 @@ class Werkbank(QMainWindow):
             log.exception("Warteschlange nicht angezeigt: %s", fehler)
         self._statusleiste_aktualisieren()
 
-    # -- Block 82: Leiste "Läuft"/"Wartet" ueber dem Ausgabefeld -------------
+    # -- Block 82: Laufende und wartende Auftraege fuer die F2-Ansage -------------
 
     def _laeuft_kennung(self) -> str:
         """Kennung des GERADE LAUFENDEN Auftrags (CODE, RUN, ADMIN oder BILD)
@@ -5239,7 +5353,12 @@ class Werkbank(QMainWindow):
                 info.get("block_nummer"), info.get("quelle") or "Eingabe",
                 info.get("zeit") or datetime.now(),
             )
-        if not self._laeuft():
+        laeuft = (
+            self._auftrag_laeuft
+            or (self._terminal_faden is not None and self._terminal_faden.isRunning())
+            or (self._bild_faden is not None and self._bild_faden.isRunning())
+        )
+        if not laeuft:
             return "–"
         return auftrags_kennung(
             self._laufender_block_nummer, self._laufender_quelle or "Eingabe",
@@ -5269,11 +5388,6 @@ class Werkbank(QMainWindow):
                 _modell_wunsch, _modell_grund, quelle, zeit, _modell_sticky, \
                 _modell_hinweis = eintrag
             kennungen.append(auftrags_kennung(block_nummer, quelle, zeit))
-        # Derselbe Block steht sonst als laufend UND wartend da (z.B. die
-        # Eingangsdatei, solange sie noch nicht aus dem Ordner verschwunden ist).
-        laeuft_jetzt = self._laeuft_kennung()
-        if laeuft_jetzt != "–":
-            kennungen = [k for k in kennungen if k != laeuft_jetzt]
         try:
             for pfad in wartende_dateien():
                 try:
@@ -5286,40 +5400,20 @@ class Werkbank(QMainWindow):
                 projekt = auftrag.projekt if (
                     auftrag.projekt and not projekt_gleichwertig(auftrag.projekt, self.projekt.name)
                 ) else None
-                kennung = auftrags_kennung(block_nummer, quelle, zeit, projekt)
-                if kennung != laeuft_jetzt:
-                    kennungen.append(kennung)
+                kennungen.append(auftrags_kennung(block_nummer, quelle, zeit, projekt))
         except Exception as fehler:  # noqa: BLE001
             log.exception("Eingangsordner-Dateien nicht in 'Wartet' uebernommen: %s", fehler)
         return kennungen
 
     def _statusleiste_satz(self) -> str:
-        """Der gesprochene Satz fuer F2 ('Wo stehen wir') - derselbe Inhalt
-        wie die Leiste, nur als Satz."""
+        """Der gesprochene Satz fuer F2 ('Wo stehen wir')."""
         wartet = self._wartet_kennungen()
         wartet_satz = ", ".join(wartet) if wartet else "keiner"
         return f"Läuft: {self._laeuft_kennung()}. Wartet: {wartet_satz}."
 
     def _statusleiste_aktualisieren(self) -> None:
-        """Zeichnet die Leiste ueber dem Ausgabefeld neu - aufgerufen bei
-        jeder Aenderung: Auftragsstart/-ende (CODE/RUN/ADMIN/BILD),
-        Warteschlangen-Aenderung (_warteschlange_zeigen) und beim
-        periodischen Blick des Eingangswaechters (_eingang_fremde_melden)."""
-        try:
-            self.laeuft_anzeige.setText(f"Läuft: {self._laeuft_kennung()}")
-            wartet = self._wartet_kennungen()
-            wartet_text = ", ".join(wartet) if wartet else "–"
-            self.wartet_anzeige.setText(f"Wartet: {wartet_text}")
-            satz = self._statusleiste_satz()
-            self.laeuft_anzeige.setToolTip(satz)
-            self.wartet_anzeige.setToolTip(satz)
-            self.laeuft_anzeige.setAccessibleDescription(satz)
-            self.wartet_anzeige.setAccessibleDescription(satz)
-            warte_kachel = getattr(self, "_warte_kachel_zeigen", None)
-            if warte_kachel is not None:
-                warte_kachel(len(wartet))
-        except Exception as fehler:  # noqa: BLE001
-            log.exception("Statusleiste nicht aktualisiert: %s", fehler)
+        """Kompatibler Aufruf für die frühere Läuft-Anzeige."""
+        return
 
     def _kontingent_stufe_setzen(self, feld: QLabel, stufe: str) -> None:
         if str(feld.property("kontingentstufe") or "") != stufe:
@@ -5329,143 +5423,21 @@ class Werkbank(QMainWindow):
 
     def _kontingent_zeigen(self, stufe: str, text: str, woche_anzeige: str,
                             sitzung_anzeige: str | None) -> None:
-        """Zeichnet die beiden Kontingent-Felder in der Statusleiste neu -
-        hierher aus core/kopfzeile.py verlegt (Block 36/37 -> 82). Gerufen von
-        _kontingent_anzeige_aktualisieren() mit dem Ergebnis von
-        Sitzung.kontingent_zustand(). Ohne bekannte Prozentzahl steht ein
-        ruhiger Platzhalter ("Sitzung: –") statt einer erfundenen Zahl oder
-        eines verborgenen Feldes - so springt die Leiste nicht, wenn die erste
-        RateLimitEvent-Meldung eintrifft."""
-        try:
-            stufe = stufe or "normal"
-            satz = text or "Woche: unter Warnschwelle."
-
-            self.kontingent_anzeige.setText(woche_anzeige or "Woche: unter Warnschwelle")
-            self.kontingent_anzeige.setToolTip(satz)
-            self.kontingent_anzeige.setAccessibleDescription(satz)
-            self._kontingent_stufe_setzen(self.kontingent_anzeige, stufe)
-
-            self.kontingent_sitzung_anzeige.setText(sitzung_anzeige or "Sitzung: –")
-            self.kontingent_sitzung_anzeige.setToolTip(satz)
-            self.kontingent_sitzung_anzeige.setAccessibleDescription(satz)
-            self._kontingent_stufe_setzen(
-                self.kontingent_sitzung_anzeige, stufe if sitzung_anzeige else "normal"
-            )
-        except Exception as fehler:  # noqa: BLE001
-            log.exception("Kontingent-Anzeige nicht gesetzt: %s", fehler)
-
-    # -- Block 82 (Punkt 3): Platzhalter fuer den Waechter-Farbknopf ---------
+        """Kompatibler Setter fuer die frueheren Kontingent-Chips."""
+        return
 
     def _waechter_platzhalter_geometrie(self) -> dict | None:
-        """Globale Bildschirmkoordinaten und Groesse des Platzhalters ganz
-        links in der Statusleiste - die Grundlage, auf die sich der
-        eigenstaendige Waechter-Prozess (core/waechter_anzeige.py) per
-        Fenstergeometrie legt. None, solange dieses Fenster minimiert, nicht
-        sichtbar oder der Platzhalter noch nicht ausgemessen ist (vor dem
-        ersten Layout) - der Waechter blendet sich dann aus (ausser bei
-        Haengt/Abgestuerzt, siehe dort)."""
-        platzhalter = getattr(self, "waechter_platzhalter", None)
-        if platzhalter is None or self.isMinimized() or not self.isVisible():
-            return None
-        if platzhalter.width() <= 0 or platzhalter.height() <= 0:
-            return None
-        ecke = platzhalter.mapToGlobal(QPoint(0, 0))
-        return {
-            "x": ecke.x(), "y": ecke.y(),
-            "breite": platzhalter.width(), "hoehe": platzhalter.height(),
-        }
-
-    def _kontingent_urteil_melden(self, urteil, bruecke_nummer, block_nummer,
-                                   eingang_datei) -> None:
-        """Ein Start ist freigegeben: Hinweis (veraltet, herabgesetzt, von Hand
-        freigegeben) in Verlauf und Protokoll, bei Ende der Sperre der Ton."""
-        if self._kontingent_tor.zustand_melden(False) == "weiter":
-            self._kontingent_sperre_uhr.stop()
-            log.info("Kontingentsperre aufgehoben, gehaltene Aufträge laufen weiter")
-            self.sprecher.ton("wartet")
-        for nummer in self._kontingent_nummern(bruecke_nummer, eingang_datei):
-            kontingentsperre.gehalten_loeschen(nummer)
-        if urteil is not None and urteil.hinweis:
-            log.info("Kontingentsperre: %s", urteil.hinweis)
-            self._verlauf_anhaengen(urteil.hinweis, "hinweis")
-
-    def _kontingent_nummern(self, bruecke_nummer, eingang_datei) -> list:
-        nummern = [bruecke_nummer] if bruecke_nummer is not None else []
-        if eingang_datei is not None:
-            nummer = _orch_nummern_von(self).get(eingang_datei.name)
-            if nummer is not None:
-                nummern.append(nummer)
-        return nummern
-
-    def _kontingent_gehalten_zeigen(self, urteil) -> None:
-        """Das Tor ist zu: Zustand, Statuszeile und Ton (nur beim Beginn),
-        Anzeigevermerk fuer bericht_holen, Zeitgeber laeuft weiter."""
-        if urteil is None:
-            self._kontingent_sperre_uhr.stop()
-            return
-        text = f"wartet auf Kontingent bis {kontingentsperre.uhrzeit_text(urteil.bis)}"
-        self._zustand_zeigen("wartet_kontingent")
-        self._taetigkeit_zeigen(text)
-        self._status_zeigen(text)
-        for eintrag in self._warteschlange:
-            for nummer in self._kontingent_nummern(eintrag[2], eintrag[4]):
-                kontingentsperre.gehalten_vermerken(nummer, urteil.bis)
-        if self._kontingent_tor.zustand_melden(True) == "beginn":
-            log.warning("Kontingentsperre: %d Auftrag/Aufträge gehalten, %s",
-                        len(self._warteschlange), text)
-            self._verlauf_anhaengen(f"Kontingent knapp: {text}.", "hinweis")
-            self.sprecher.ton("wartet")
-        if not self._kontingent_sperre_uhr.isActive():
-            self._kontingent_sperre_uhr.start()
-        self._statusleiste_aktualisieren()
-
-    @slot_geschuetzt
-    def _kontingent_sperre_pruefen(self) -> None:
-        """Zeitgeber (60 s): ist die Sperre gefallen, laeuft der naechste los.
-        Ein laufender Auftrag wird nie angefasst; sein Ende ruft ohnehin
-        _naechsten_starten."""
-        if not self._warteschlange:
-            self._kontingent_sperre_uhr.stop()
-            self._kontingent_tor.zustand_melden(False)
-            return
-        if self._code_laeuft() or self.wechselt:
-            return
-        urteil = self._kontingent_tor.pruefen(
-            kontingentsperre.modell_von(self._warteschlange[0]), verbrauchen=False)
-        if urteil.aktion != kontingentsperre.HALTEN:
-            self._naechsten_starten()
-        else:
-            self._kontingent_gehalten_zeigen(urteil)
-
-    @slot_geschuetzt
-    def _kontingent_freigeben(self) -> None:
-        """Strg+Umschalt+K: die Sperre gilt fuer den naechsten Start nicht, einmal."""
-        kontingentsperre.freigabe_geben()
-        text = "Kontingentsperre einmal aufgehoben, der nächste Auftrag startet."
-        log.info("Kontingentsperre per Taste einmal aufgehoben")
-        self._verlauf_anhaengen(text, "hinweis")
-        self._status_zeigen(text)
-        if self._warteschlange and not self._code_laeuft():
-            self._naechsten_starten()
+        """Der Wächter kann ohne Farbblock im Hauptfenster nicht andocken."""
+        return None
 
     def _naechsten_starten(self) -> None:
         """Holt den naechsten Auftrag aus der Warteschlange, sobald der
-        vorherige beendet ist. Ist sie leer, geschieht nichts. Waehrend eines
-        Projektwechsels/Neustarts startet nichts mehr."""
-        if self.wechselt:
-            return
+        vorherige beendet ist. Ist sie leer, geschieht nichts."""
         self._warteschlange_zeigen()
-        if not self._warteschlange:
+        if getattr(self, "_schliesst", False) is True or not self._warteschlange:
             return
-        eintrag, urteil = kontingentsperre.naechsten_holen(
-            self._warteschlange, self._kontingent_tor)
-        if eintrag is None:
-            self._kontingent_gehalten_zeigen(urteil)
-            return
-        eintrag = kontingentsperre.eintrag_herabsetzen(eintrag, urteil)
-        self._kontingent_urteil_melden(urteil, eintrag[2], eintrag[3], eintrag[4])
         text, bilder, bruecke_nummer, block_nummer, eingang_datei, modell_wunsch, \
-            modell_grund, quelle, zeit, modell_sticky, modell_hinweis = eintrag
+            modell_grund, quelle, zeit, modell_sticky, modell_hinweis = self._warteschlange.pop(0)
         self._warteschlange_zeigen()
         log.info("Nächster Auftrag aus der Warteschlange: %s", text[:120])
         rest = len(self._warteschlange)
@@ -5492,8 +5464,6 @@ class Werkbank(QMainWindow):
             if eingang_datei is not None:
                 verwerfen(eingang_datei, "Warteschlange geleert")
         self._warteschlange.clear()
-        self._kontingent_sperre_uhr.stop()
-        self._kontingent_tor.zustand_melden(False)
         self._warteschlange_zeigen()
         if anzahl == 0:
             satz = "Warteschlange ist schon leer."
@@ -5506,114 +5476,31 @@ class Werkbank(QMainWindow):
         self._status_zeigen(satz)
         self.sprecher.sprich(satz)
 
-    def _warteliste_sammeln(self) -> list:
-        """Die Posten der Warteschlangenliste: der laufende Auftrag zuerst
-        (nicht loeschbar), dann Warteschlange, Sparmodus-Rueckstellung und
-        die im Eingangsordner liegen gebliebenen Dateien (#RUN#/#ADMIN#/#BILD#)."""
-        posten = []
-        if self._laeuft():
-            art = self._laeuft_art().lower()
-            nummer = (self._bruecke_code_nummer if art == "code" else
-                      self._terminal_bruecke_nummer if art in ("run", "admin") else
-                      self._bild_bruecke_nummer if art == "bild" else None)
-            posten.append(warteliste.Posten(
-                quelle=warteliste.QUELLE_LAUFEND, projekt=self.projekt.name,
-                art=art or "code", nummer=nummer, block=self._laufender_block_nummer,
-                kennung=self._laeuft_kennung()))
-        for quelle, liste in ((warteliste.QUELLE_SCHLANGE, self._warteschlange),
-                              (warteliste.QUELLE_SPARMODUS, self._sparmodus_wartend)):
-            for eintrag in liste:
-                _text, _bilder, bruecke_nummer, block_nummer, eingang_datei, \
-                    _wunsch, _grund, eintrag_quelle, zeit, _sticky, _hinweis = eintrag
-                posten.append(warteliste.Posten(
-                    quelle=quelle, projekt=self.projekt.name, art="code",
-                    nummer=bruecke_nummer, block=block_nummer,
-                    kennung=auftrags_kennung(block_nummer, eintrag_quelle, zeit),
-                    datei=eingang_datei, ref=eintrag))
-        bekannt = {p.datei for p in posten if p.datei is not None}
-        try:
-            for pfad in wartende_dateien():
-                if pfad in bekannt:
-                    continue
-                try:
-                    auftrag = auftrag_lesen(pfad, markierung_erkennen)
-                except EingangsFehler:
-                    continue
-                block_nummer, _rest, _vollstaendig = block_erkennen(auftrag.art, auftrag.inhalt)
-                zeit = datetime.fromtimestamp(pfad.stat().st_mtime)
-                posten.append(warteliste.Posten(
-                    quelle=warteliste.QUELLE_EINGANG,
-                    projekt=auftrag.projekt or self.projekt.name,
-                    art=auftrag.art or "code", nummer=auftrag.auftrag_nummer,
-                    block=block_nummer, kennung=auftrags_kennung(block_nummer, "Eingang", zeit),
-                    datei=pfad))
-        except Exception as fehler:  # noqa: BLE001
-            log.exception("Eingangsdateien nicht in die Warteliste uebernommen: %s", fehler)
-        return warteliste.nummerieren(posten)
-
-    def _warteliste_loeschen(self, posten) -> str:
-        """Nimmt einen wartenden Auftrag heraus (Datei nach verworfen/, Zeile
-        im Journal) und liefert die Ansage danach."""
-        try:
-            if posten.quelle == warteliste.QUELLE_SCHLANGE:
-                liste = self._warteschlange
-            elif posten.quelle == warteliste.QUELLE_SPARMODUS:
-                liste = self._sparmodus_wartend
-            else:
-                liste = None
-            if liste is not None:
-                for index, eintrag in enumerate(liste):
-                    if eintrag is posten.ref:
-                        del liste[index]
-                        break
-                else:
-                    return "Dieser Auftrag wartet nicht mehr."
-            warteliste.verwerfen_datei(posten)
-            self._warteschlange_zeigen()
-            satz = f"{warteliste.kurzname(posten)} gelöscht, nach verworfen verschoben."
-            self._verlauf_anhaengen(satz, "hinweis")
-            self._status_zeigen(satz)
-            return satz
-        except Exception as fehler:  # noqa: BLE001
-            log.exception("Wartender Auftrag nicht geloescht: %s", fehler)
-            return "Löschen fehlgeschlagen."
-
-    def _warteliste_fragen(self, frage: str) -> bool:
-        try:
-            self.sprecher.sprich(frage, art="frage")
-            antwort = QMessageBox.question(
-                self, "CWB", frage, QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
-            return antwort == QMessageBox.Yes
-        except Exception as fehler:  # noqa: BLE001
-            log.exception("Rueckfrage zum Loeschen fehlgeschlagen: %s", fehler)
-            return False
-
-    def _warte_kachel_zeigen(self, zahl: int) -> None:
-        """Kachel "Warteschlange" mit der Zahl; ausgeblendet, wenn nichts wartet."""
-        try:
-            if zahl > 0:
-                self.kacheln.kachel_beschriften(
-                    WARTE_KENNUNG, f"Warteschlange ({zahl})",
-                    f"Warteschlange öffnen, {zahl} warten", WARTE_SYMBOL)
-            self.kacheln.kachel_zeigen(WARTE_KENNUNG, zahl > 0)
-        except Exception as fehler:  # noqa: BLE001
-            log.exception("Warteschlangen-Kachel nicht umgeschaltet: %s", fehler)
-
     @slot_geschuetzt
     def _warteschlange_verwalten(self) -> None:
-        """Umschalt+F4 / Kachel "Warteschlange": oeffnet die Liste aller
-        wartenden Auftraege (laufender zuerst), aus der einzelne geloescht
-        werden koennen - anders als F4, das alle verwirft."""
-        if not self._warteliste_sammeln():
-            satz = "Keine wartenden Aufträge."
+        """Umschalt+F4: oeffnet die Warteschlange als Liste, damit ein
+        einzelner wartender Auftrag entfernt werden kann - ohne wie F4 alle
+        auf einmal zu verwerfen. Man reiht z.B. versehentlich einen
+        zweiten Auftrag ein, waehrend ein anderer laeuft, und will nur
+        diesen einen wieder herausnehmen."""
+        if not self._warteschlange:
+            satz = "Warteschlange ist leer."
             self._status_zeigen(satz)
             self.sprecher.sprich(satz, art="fehler")
             return
-        dialog = WarteschlangenFenster(
-            self._warteliste_sammeln, self._warteliste_loeschen, self._warteliste_fragen,
-            lambda satz: self.sprecher.sprich(satz, art="immer"), self)
-        dialog.exec()
+        vorher = len(self._warteschlange)
+        dialog = WarteschlangenFenster(self._warteschlange, self)
+        with fokus_zurueck():
+            dialog.exec()
         self._warteschlange_zeigen()
+        entfernt = vorher - len(self._warteschlange)
+        if entfernt <= 0:
+            return
+        satz = ("Ein Auftrag aus der Warteschlange entfernt." if entfernt == 1
+                else f"{entfernt} Aufträge aus der Warteschlange entfernt.")
+        self._verlauf_anhaengen(satz, "hinweis")
+        self._status_zeigen(satz)
+        self.sprecher.sprich(satz)
 
     def _vormerkung_zeigen(self, sichtbar: bool) -> None:
         """Blendet die Kachel "Trotzdem hier ausführen" ein oder aus. Sie steht
@@ -5739,17 +5626,12 @@ class Werkbank(QMainWindow):
         #run#/#admin#-Terminalbefehl hart ab (Block 106) - frueher rief diese
         Methode nur self.faden.not_aus() (die Claude-Code-Sitzung), ein
         haengender Terminalbefehl lief dabei unbeeinflusst weiter."""
-        if _orch_im_vordergrund(self):
-            # F8 gilt nur der Sitzung, die gerade vorn ist: hier der
-            # Orchestrator. Claude Code, Terminal und Warteschlange bleiben.
-            auftragsjournal.schreibe("abgebrochen", "grund=Not-Aus F8 (Orchestrator)")
-            _orch_stopp(self)
-            self.sprecher.sprich("Orchestrator gestoppt.")
-            return
-        auftragsjournal.schreibe("abgebrochen", "grund=Not-Aus F8")
         if self._terminal_faden is not None and self._terminal_faden.isRunning():
             self._terminal_faden.not_aus()
             log.info("Not-Aus: laufender Terminalbefehl abgebrochen")
+        if self._bauer_faden is not None:
+            self._bauer_faden.not_aus()
+            log.info("Not-Aus: laufender externer Bauer abgebrochen")
         verworfen = len(self._warteschlange)
         for _text, _bilder, _bruecke_nummer, _block_nummer, eingang_datei, _modell_wunsch, \
                 _modell_grund, _quelle, _zeit, _modell_sticky, _modell_hinweis \
@@ -5759,109 +5641,45 @@ class Werkbank(QMainWindow):
         self._warteschlange.clear()
         self._warteschlange_zeigen()
         kontingent_verworfen = self._kontingent_info is not None
-        if kontingent_verworfen and self._kontingent_info.get("eingang_datei") is not None:
-            verwerfen(self._kontingent_info["eingang_datei"], "Not-Aus")
+        if kontingent_verworfen:
+            self.balken.auftrag_beendet("code", "abgebrochen")
+            info = self._kontingent_info
+            if info.get("eingang_datei") is not None:
+                verwerfen(info["eingang_datei"], "Not-Aus")
+            _fertigmeldung_starten(
+                self, info.get("block_nummer"), info.get("bruecke_nummer"),
+                "abgebrochen", "Abgebrochen (Not-Aus)",
+            )
         self._kontingent_uhr.stop()
         self._kontingent_info = None
-        teile = []
+        satz = "Not-Aus."
         if verworfen == 1:
-            teile.append("Ein wartender Auftrag verworfen.")
+            satz += " Ein wartender Auftrag verworfen."
         elif verworfen > 1:
-            teile.append(f"{verworfen} wartende Aufträge verworfen.")
+            satz += f" {verworfen} wartende Aufträge verworfen."
         if kontingent_verworfen:
-            teile.append("Kontingent-Pause beendet, wartender Auftrag verworfen.")
-        pause = self._notaus_pause_beginnen().strip()
-        if pause:
-            teile.append(pause)
-        zusatz = " ".join(teile)
+            satz += " Kontingent-Pause beendet, wartender Auftrag verworfen."
+        werte = einstellungen_lesen()
+        if bruecke_aktiv_lesen(werte):
+            werte["bruecke_aktiv"] = False
+            einstellungen_schreiben(werte)
+            # Bewusstes Ausschalten: keine Rueckfrage, keine Warnung "N warten",
+            # aber im Log und in der Kopfzeile als "Not-Aus" sichtbar.
+            self._bruecke_not_aus = True
+            self._bruecke_zustand_anwenden("Not-Aus")
+            satz += " Brücke aus."
+            log.info("Not-Aus: Brücke zusätzlich ausgeschaltet")
+        if bool(werte.get("leitstand_aktiv", False)):
+            werte["leitstand_aktiv"] = False
+            einstellungen_schreiben(werte)
+            self._leitstand_zustand_anwenden()
+            satz += " Leitstand aus."
+            log.info("Not-Aus: Leitstand zusätzlich ausgeschaltet")
         log.info("Not-Aus, wartende Auftraege verworfen: %d", verworfen)
-        # Art "hinweis": ohne Art galt der Satz als "beruehrt" und blieb
-        # stumm (ERLAUBTE_ARTEN). Laeuft ein Auftrag, sagt _fertig gleich
-        # "Abgebrochen." (mit Unterbrechen) und wuerde diesen Satz abschneiden:
-        # dann entfaellt "Not-Aus." und _fertig haengt den Zusatz an.
-        if getattr(self, "_auftrag_laeuft", False):
-            self._notaus_nachsatz = zusatz
-        else:
-            self._notaus_nachsatz = ""
-            self.sprecher.sprich(("Not-Aus. " + zusatz).strip(), art="hinweis")
+        # "Abgebrochen." kommt gleich ueber _fertig - diese Zwischenmeldung
+        # bleibt still, sonst spricht CWB zweimal fuer denselben Abbruch.
+        self.sprecher.sprich(satz)
         self.faden.not_aus()
-
-    def _notaus_pause_beginnen(self) -> str:
-        """Pausiert Bruecke und Leitstand fuer die eingestellte Zeit (nur im
-        Speicher, die Schalter in einstellungen.json bleiben unberuehrt).
-        Gibt den Zusatz fuer die Ansage zurueck, bei Dauer 0 oder wenn beide
-        ohnehin aus sind: leer."""
-        dauer = notaus_pause.minuten()
-        bruecke_an = bool(einstellungen_lesen().get("bruecke_aktiv", True))
-        leitstand_an = leitstand.aktiv()
-        self._notaus_uhr.stop()
-        notaus_pause.beenden()
-        ende = notaus_pause.starten(bruecke_an, leitstand_an, dauer)
-        if ende is None:
-            log.info("Not-Aus: keine Pause (Dauer %d, Brücke=%s, Leitstand=%s)",
-                     dauer, bruecke_an, leitstand_an)
-            return ""
-        self._notaus_uhr.start(max(1, int(dauer * 60_000)))
-        self._bruecke_zustand_anwenden()
-        self._leitstand_zustand_anwenden()
-        uhrzeit = ende.strftime("%H:%M")
-        was = "Brücke" if bruecke_an else "Leitstand"
-        if bruecke_an:
-            self._status_zeigen(f"Brücke pausiert bis {uhrzeit}")
-        else:
-            self._status_zeigen(f"Leitstand pausiert bis {uhrzeit}")
-        auftragsjournal.schreibe(
-            "notaus_pause", f"{was} pausiert {dauer} Min bis {uhrzeit}"
-            + (", Leitstand ebenso" if bruecke_an and leitstand_an else ""))
-        log.info("Not-Aus: %s pausiert bis %s", was, uhrzeit)
-        zahl = {1: "eine", 2: "zwei", 3: "drei", 4: "vier", 5: "fünf", 6: "sechs",
-                7: "sieben", 8: "acht", 9: "neun", 10: "zehn"}.get(dauer, str(dauer))
-        einheit = "Minute" if dauer == 1 else "Minuten"
-        return f" {was} pausiert {zahl} {einheit}."
-
-    def _notaus_pause_abbrechen(self) -> None:
-        """Beendet eine laufende Not-Aus-Pause still (Nutzer schaltet selbst)."""
-        self._notaus_uhr.stop()
-        notaus_pause.beenden()
-
-    def _abbruch_rueckfall_planen(self) -> None:
-        """Ohne Not-Aus-Pause faellt der graue Balken nach kurzer Zeit zurueck;
-        mit Pause tut das erst deren Ende (`_notaus_pause_ende`)."""
-        if not notaus_pause.aktiv():
-            self._abbruch_uhr.start(ABBRUCH_RUECKFALL_MS)
-
-    @slot_geschuetzt
-    def _abbruch_ruhe(self) -> None:
-        """Setzt den grauen Balken "abgebrochen" auf den Ruhezustand "bereit"
-        zurueck, aber nur wenn nichts laeuft und er noch grau steht; jeder
-        andere Zustand (laeuft, fertig, Fehler) bleibt unberuehrt."""
-        if self._letzter_zustand != "abgebrochen" or self._laeuft():
-            return
-        self._zustand_zeigen("bereit")
-        self._taetigkeit_zeigen("")
-        log.info("Balken von abgebrochen auf bereit zurueckgefallen")
-
-    @slot_geschuetzt
-    def _notaus_pause_ende(self) -> None:
-        """Zeit um: Bruecke und Leitstand laufen wieder, soweit ihre Schalter
-        an sind. Nur Statusmeldung, Verlauf und Abschlusston, kein Satz."""
-        if not notaus_pause.abgelaufen():
-            return
-        war_bruecke = notaus_pause.bruecke_eingetragen()
-        notaus_pause.beenden()
-        self._bruecke_zustand_anwenden()
-        self._leitstand_zustand_anwenden()
-        self._abbruch_ruhe()
-        if war_bruecke and bool(einstellungen_lesen().get("bruecke_aktiv", True)):
-            text = "Brücke ist wieder an"
-        else:
-            text = "Leitstand ist wieder an"
-        self._status_zeigen(text)
-        self._verlauf_anhaengen(text, "hinweis")
-        self.sprecher.ton("fertig")
-        self.sprecher.sprich(text + ".", unterbrechen=False, art="hinweis")
-        auftragsjournal.schreibe("notaus_pause", "Pause beendet")
-        log.info("Not-Aus-Pause abgelaufen: %s", text)
 
     def _zuruecknehmen(self) -> None:
         if not self.faden.sitzung:
@@ -5871,9 +5689,6 @@ class Werkbank(QMainWindow):
         self.sprecher.sprich(urteil.ansage())
 
     def _bild_waehlen(self) -> None:
-        if self._orch_sichtbar():
-            self._orch_ansicht.bild_waehlen()
-            return
         muster = "Bilder (" + " ".join(f"*{e}" for e in BILD_ENDUNGEN) + ")"
         pfade, _ = QFileDialog.getOpenFileNames(self, "Bild anhängen", "", muster)
         for pfad in pfade:
@@ -5885,24 +5700,18 @@ class Werkbank(QMainWindow):
             )
 
     def _projekt_wechseln(self) -> None:
-        """Faden sauber beenden, Projektwahl öffnen, dieses Fenster schließen.
-        Laeuft noch ein Auftrag, wird nicht still gewechselt (`_laeuft_beenden`)."""
-        if not self._laeuft_beenden("das Projekt wechseln"):
-            return
+        """Faden sauber beenden, Projektwahl öffnen, dieses Fenster schließen."""
         self.wechselt = True
         if self in OFFENE_FENSTER:
             OFFENE_FENSTER.remove(self)
-        auftragsjournal.schreibe("projektwechsel", f"von={self.projekt.name} per=F9",
-                                 ohne_kontext=True)
         self.sprecher.sprich("Projekt wechseln.")
-        _orch_beenden(self)
         try:
             self.faden.beenden()
             self.faden.wait(5000)
         except Exception as fehler:  # noqa: BLE001
             log.exception("Faden beim Projektwechsel nicht beendet: %s", fehler)
         self.start_fenster = Start(self.sprecher, Werkbank, automatisch=False)
-        self.start_fenster.resize(*darstellung.FENSTER_START)
+        self.start_fenster.resize(1200, 850)
         self.start_fenster.show()
         self.close()
 
@@ -5910,36 +5719,15 @@ class Werkbank(QMainWindow):
         """Beendet den laufenden Python-Prozess und startet ihn neu - wie ein
         Neuladen einer Seite. Anders als der Projektwechsel (F9) verwirft das
         auch jeden internen Zustand, der nicht in Dateien gesichert ist."""
-        # Laeuft nur der Orchestrator (oder wartet ein von ihm vergebener
-        # Auftrag), fragt _laeuft_beenden nicht - darum hier ja/nein. Laeuft
-        # Claude Code, fragt _laeuft_beenden schon, nicht doppelt.
-        if (_orch_beschaeftigt(self) and not self._arbeit_laeuft()
-                and not self._abbruch_bestaetigen(
-                    "Der Orchestrator oder ein von ihm vergebener Auftrag läuft noch. "
-                    "Trotzdem neu starten?")):
-            log.info("Neustart abgelehnt: Orchestrator laeuft noch")
-            return
-        if not self._laeuft_beenden("neu starten"):
-            return
         self.sprecher.sprich("Kompletter Neustart.")
         self.wechselt = True
         if self in OFFENE_FENSTER:
             OFFENE_FENSTER.remove(self)
-        _orch_beenden(self)
         try:
             self.faden.beenden()
             self.faden.wait(5000)
         except Exception as fehler:  # noqa: BLE001
             log.exception("Faden beim Neustart nicht beendet: %s", fehler)
-        if os.environ.get(absturzschutz.ENV_AUFPASSER):
-            # Der Aufpasser (core/aufpasser.py) beobachtet diesen Prozess:
-            # Exitcode 75 heisst "bitte neu starten". Ein eigener Kindprozess
-            # waere ihm entzogen und liefe ohne Schutz weiter.
-            global _NEUSTART_ANGEFORDERT
-            _NEUSTART_ANGEFORDERT = True
-            self.close()
-            QApplication.instance().quit()
-            return
         try:
             # os.execv wartet unter Windows intern auf das Prozessende des
             # neuen Prozesses, bevor der alte sich beendet - das alte Fenster
@@ -5974,11 +5762,12 @@ class Werkbank(QMainWindow):
         ablage = QGuiApplication.clipboard().image()
         if ablage.isNull():
             return False
-        ziel = CWB_WURZEL / ".ablage"
+        ziel = laufzeitordner() / ".ablage"
         try:
             ziel.mkdir(parents=True, exist_ok=True)
             datei = ziel / f"ablage_{len(self.bilder) + 1}.png"
-            ablage.save(str(datei), "PNG")
+            if not ablage.save(str(datei), "PNG") and sys.platform == "win32":
+                raise OSError("Qt konnte das Bild nicht speichern.")
         except OSError as fehler:
             log.error("Bild aus Zwischenablage nicht speicherbar: %s", fehler)
             return False
@@ -5987,9 +5776,11 @@ class Werkbank(QMainWindow):
         return True
 
     def eventFilter(self, gegenstand, ereignis) -> bool:
-        """Haelt Strg+Mausrad von den Textfeldern fern: Qt wuerde damit zoomen
-        und die Schriftgroesse aus stil.qss ueberschreiben."""
         art = ereignis.type()
+        if art == QEvent.LayoutRequest and gegenstand is self.ausgabekopf:
+            # Beide Chipreihen brauchen auch bei wenig Platz ihre volle Höhe.
+            gegenstand.setMinimumHeight(gegenstand.sizeHint().height())
+        # Strg+Mausrad würde die Schriftgröße aus stil.qss überschreiben.
         if art == QEvent.Wheel and (ereignis.modifiers() & Qt.ControlModifier):
             return True
         return super().eventFilter(gegenstand, ereignis)
@@ -6001,10 +5792,6 @@ class Werkbank(QMainWindow):
 
     def changeEvent(self, ereignis) -> None:
         super().changeEvent(ereignis)
-        # Zurueck im Vordergrund: ein waehrenddessen fertig gewordener Bericht
-        # wird jetzt nachgelegt, ohne fremdes Kopiergut zu ueberschreiben.
-        if ereignis.type() == QEvent.ActivationChange and self.isActiveWindow():
-            self._bericht_nachlegen()
         # Ein neues Stilblatt bringt eine neue Schriftgroesse mit: die eine
         # Zeile wird dann neu ausgemessen und der Text passend gekuerzt. Neu
         # gemessen wird nur bei echtem Schriftwechsel - sonst wuerde jede
@@ -6024,31 +5811,6 @@ class Werkbank(QMainWindow):
                 # resizeEvent aus, das die Skalierung erneut anstiess).
                 self.ausgabekopf.masse_festlegen()
             self.ausgabekopf.status_zeichnen()
-
-    def showEvent(self, ereignis) -> None:
-        super().showEvent(ereignis)
-        # Beim ersten Anzeigen ist das Stilblatt noch unskaliert, und die
-        # gemerkte Geometrie (fenster_geometrie_anwenden) wurde vor dem Anzeigen
-        # gesetzt: Kachelhoehen, Umbruch und Kopfzeilenmasse stammen dann aus
-        # der falschen Schrift. Einmal vollstaendig neu rechnen, sobald das
-        # Fenster seine endgueltige Groesse hat.
-        if not self._erste_anzeige_erledigt:
-            self._erste_anzeige_erledigt = True
-            QTimer.singleShot(0, self._layout_neu_berechnen)
-
-    def _layout_neu_berechnen(self) -> None:
-        """Stilblatt sofort fuer die tatsaechliche Fenstergroesse skalieren,
-        Kopfzeile neu ausmessen, Kachelreihe neu umbrechen, Layout neu setzen."""
-        try:
-            stil_erneuern(self.width(), self.height())
-            self.ausgabekopf.masse_festlegen()
-            self.ausgabekopf.status_zeichnen()
-            self.kacheln.neu_berechnen()
-            flaeche = self.centralWidget()
-            flaeche.layout().invalidate()
-            flaeche.layout().activate()
-        except Exception as fehler:  # noqa: BLE001
-            log.exception("Layout nicht neu berechnet: %s", fehler)
 
     def resizeEvent(self, ereignis) -> None:
         super().resizeEvent(ereignis)
@@ -6095,6 +5857,12 @@ class Werkbank(QMainWindow):
                     "Terminalbefehl liess sich beim Beenden nicht rechtzeitig abbrechen"
                 )
 
+        bauer = self._bauer_faden
+        if bauer is not None:
+            bauer.not_aus()
+            if bauer.isRunning() and not bauer.wait(8000):
+                log.error("Externer Bauer liess sich beim Beenden nicht rechtzeitig abbrechen")
+
         bild = self._bild_faden
         if bild is not None and bild.isRunning():
             if not bild.wait(BILD_ZEITLIMIT_S * 1000 + 5000):
@@ -6120,10 +5888,11 @@ class Werkbank(QMainWindow):
                 log.error("Bruecken-Hochladung liess sich beim Beenden nicht abwarten")
 
     def closeEvent(self, ereignis) -> None:
-        if not (self.wechselt or self._schliessen_erzwingen
-                or self._laeuft_beenden("schließen")):
-            ereignis.ignore()
-            return
+        _leser.stoppen()
+        self.ausgabekopf.lebenszeichen_stoppen()
+        self._schliesst = True
+        if self._auto_claude_wechsel is not None:
+            self.faden.not_aus()
         if self in OFFENE_FENSTER:
             OFFENE_FENSTER.remove(self)
         # Nicht die Maximiert-Geometrie merken, sondern die normale - sonst
@@ -6137,11 +5906,14 @@ class Werkbank(QMainWindow):
             if eingang_waechter is not None:
                 eingang_waechter.anhalten()
             self._bruecke_stoppen()
+            if self._bruecke_zaehl_uhr is not None:
+                self._bruecke_zaehl_uhr.stop()
+            if self._bruecke_zaehl_faden is not None:
+                self._bruecke_zaehl_faden.wait(ZEITLIMIT_ZAEHLEN_MS)
             pausetaste = getattr(self, "_pausetaste", None)
             if pausetaste is not None:
                 pausetaste.abmelden()
             self._hintergrundfaeden_beenden()
-            _orch_beenden(self)
             self.faden.beenden()
             self.faden.wait(5000)
             if not self.wechselt:
@@ -6164,12 +5936,8 @@ class Werkbank(QMainWindow):
 # Datei jede Sekunde neu; haengt der GUI-Faden, bleibt sie automatisch stehen
 # - das ist das Signal fuer den Waechter. "Arbeitet" gilt, sobald IRGENDEIN
 # offenes Fenster (OFFENE_FENSTER, mehrere Projekte moeglich) einen Auftrag
-# laufen hat (Werkbank._auftrag_aktiv, oben). Block 82 (Punkt 3): zusaetzlich
-# die globalen Bildschirmkoordinaten/Groesse des Waechter-Platzhalters in der
-# Statusleiste (Werkbank._waechter_platzhalter_geometrie) sowie "minimiert" -
-# der Waechter legt sich darauf und blendet sich bei minimiertem CWB aus
-# (ausser bei Haengt/Abgestuerzt). Bevorzugt die Geometrie desselben Fensters,
-# das gerade arbeitet; sonst das erste sichtbare, nicht minimierte Fenster.
+# laufen hat (Werkbank._auftrag_aktiv, oben). Der Waechter bekommt weiterhin
+# den Arbeitszustand und den Minimiert-Status fuer seine Haenge-/Absturzmeldung.
 
 def _herzschlag_schreiben() -> None:
     zustand = "bereit"
@@ -6247,11 +6015,14 @@ def _waechter_starten() -> None:
     """Stoesst core/waechter_anzeige.py als eigenen, konsolenlosen Prozess an
     - ueber denselben Startweg wie CWB selbst (_waechter_befehl). Scheitert
     das, laeuft CWB trotzdem normal weiter, nur ohne Zustandsanzeige."""
+    optionen = {}
+    if sys.platform == "win32":
+        optionen["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     try:
         subprocess.Popen(
             _waechter_befehl(),
             cwd=str(CWB_WURZEL),
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            **optionen,
         )
         log.info("Waechter-Anzeige gestartet")
     except OSError as fehler:
@@ -6283,11 +6054,11 @@ def _admin_worker_starten_und_beenden() -> None:
 
 _ABSTURZ_HANDHABUNG = None
 _EINZELINSTANZ_MUTEX = None
-_NEUSTART_ANGEFORDERT = False
+_EINZELINSTANZ_SPERRE = None
 
 
 def _faulthandler_einrichten() -> None:
-    """Block 424: haelt crash.log (Datenordner) offen und schaltet Pythons eigenen
+    """Block 424: haelt cwb_absturz.log offen und schaltet Pythons eigenen
     Absturz-Melder ein. logging erreicht einen harten Abbruch (Segfault,
     qFatal(), abort()) nie - dafuer braucht es den C-Stapel, den nur
     faulthandler mitschreibt. Die Datei muss fuer die gesamte Laufzeit offen
@@ -6295,64 +6066,57 @@ def _faulthandler_einrichten() -> None:
     Variable, die der Speicherbereiniger sonst wieder schliessen wuerde."""
     global _ABSTURZ_HANDHABUNG
     try:
-        _ABSTURZ_HANDHABUNG = absturzschutz.crash_datei_oeffnen()
+        _ABSTURZ_HANDHABUNG = open(ABSTURZ_DATEI, "a", encoding="utf-8")
         faulthandler.enable(file=_ABSTURZ_HANDHABUNG, all_threads=True)
     except OSError as fehler:
         log.error("faulthandler nicht einrichtbar: %s", fehler)
 
 
-def _einzelinstanz_sperre_linux() -> bool:
-    """Linux-Gegenstueck zum Named Mutex: eine flock-Sperre auf einer Datei
-    im Laufzeitordner. Auch sie gibt das Betriebssystem frei, sobald der
-    Prozess endet. Beim Neustart (Werkbank._neustart) laeuft die alte
-    Instanz noch kurz weiter - darum bis zu fuenf Sekunden Geduld."""
-    global _EINZELINSTANZ_MUTEX
-    import fcntl
-    import tempfile
-    ordner = Path(os.environ.get("XDG_RUNTIME_DIR") or tempfile.gettempdir())
-    try:
-        datei = open(ordner / f"cwb_hauptfenster_{os.getuid()}.lock", "a+")
-    except OSError as fehler:
-        log.error("Einzelinstanz-Sperrdatei nicht anlegbar: %s", fehler)
-        return True
-    ablauf = time.monotonic() + 5.0
-    while True:
-        try:
-            fcntl.flock(datei, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            break
-        except OSError:
-            if time.monotonic() > ablauf:
-                datei.close()
-                return False
-            time.sleep(0.1)
-    _EINZELINSTANZ_MUTEX = datei
-    return True
-
-
 def _einzelinstanz_sicherstellen() -> bool:
-    """Block 424: legt einen systemweiten Named Mutex an, einmal pro
-    Windows-Anmeldesitzung.
+    """Block 424: sperrt weitere Hauptfenster, unter Windows per Named
+    Mutex je Anmeldesitzung, sonst per QLockFile im Datenordner.
 
     Verhindert ein zweites Hauptfenster: am 08.10.2026 blockierte eine
     bereits laufende CWB-Instanz mit ihrem systemweiten Pause-Hotkey
     (core/pausetaste.py) jede weitere - Windows vergibt einen Hotkey nur
     einmal, jeder weitere Versuch scheitert mit Fehlercode 1409 - und am
     Ende liefen acht pythonw.exe-Prozesse gleichzeitig, weil nichts das
-    verhinderte. Ein Mutex statt einer Sperrdatei, weil Windows ihn
-    automatisch freigibt, sobald der haltende Prozess endet oder abstuerzt;
-    eine Sperrdatei bliebe nach einem Absturz liegen und muesste erst als
-    veraltet erkannt werden.
+    verhinderte. Windows gibt den Mutex beim Prozessende frei; QLockFile
+    erkennt unter Linux die Sperre eines nicht mehr laufenden Prozesses.
 
     Gilt nur fuer das Hauptfenster, nicht fuer den Admin-Worker oder die
     Waechter-Anzeige - die sind als Begleitprozesse gedacht und haben
     eigene, einfachere Abstimmungen (ADMIN_SPERR_DATEI, STATUS_DATEI).
 
     Gibt True zurueck, wenn dies die einzige Instanz ist (und haelt den
-    Mutex fuer die Lebenszeit des Prozesses offen); False, wenn schon eine
+    Mutex oder die Sperre fuer die Lebenszeit des Prozesses offen); False, wenn schon eine
     andere laeuft."""
-    global _EINZELINSTANZ_MUTEX
+    global _EINZELINSTANZ_MUTEX, _EINZELINSTANZ_SPERRE
     if sys.platform != "win32":
-        return _einzelinstanz_sperre_linux()
+        # Qt erkennt auch die Sperre eines abgestuerzten Prozesses. Die
+        # Referenz bleibt fuer die gesamte Lebenszeit des Hauptfensters erhalten.
+        if _EINZELINSTANZ_SPERRE is not None and _EINZELINSTANZ_SPERRE.isLocked():
+            return True
+        try:
+            from .datenordner import datenordner
+        except ImportError:
+            from datenordner import datenordner
+        try:
+            ordner = datenordner()
+            ordner.mkdir(parents=True, exist_ok=True)
+            sperre = QLockFile(str(ordner / "hauptfenster.sperre"))
+            # Eine lange laufende Instanz darf nicht wegen ihres Alters
+            # als veraltet gelten; Qt prueft weiterhin die Prozesskennung.
+            sperre.setStaleLockTime(0)
+            if sperre.tryLock(0):
+                _EINZELINSTANZ_SPERRE = sperre
+                return True
+            if sperre.error() == QLockFile.LockError.LockFailedError:
+                return False
+            log.error("Einzelinstanz-Sperre nicht anlegbar: %s", sperre.error())
+        except OSError as fehler:
+            log.error("Einzelinstanz-Sperre nicht anlegbar: %s", fehler)
+        return True  # wie unter Windows: bei Sperrfehlern bleibt CWB startbar
     ERROR_ALREADY_EXISTS = 183
     kernel32 = ctypes.windll.kernel32
     kernel32.SetLastError(0)
@@ -6370,19 +6134,21 @@ def _laeuft_bereits_ansagen() -> None:
     Direkt ueber SAPI (wie core/sprache.py im Netzausfall), weil das ohne
     Ereignisschleife funktioniert."""
     log.warning("Zweite CWB-Instanz erkannt, beendet sich ohne eigenes Fenster")
-    text = "CWB läuft schon. Dieses Fenster beendet sich wieder."
+    if sys.platform != "win32":
+        programm = shutil.which("espeak-ng")
+        if programm:
+            try:
+                subprocess.run(
+                    [programm, "-v", "de", "CWB läuft schon. Dieses Fenster beendet sich wieder."],
+                    check=True, timeout=10,
+                )
+            except (OSError, subprocess.SubprocessError) as fehler:
+                log.error("Ansage der zweiten Instanz fehlgeschlagen: %s", fehler)
+        return
     try:
-        if sys.platform != "win32":
-            import shutil
-            for programm in (["espeak-ng", "-v", "de", "--"], ["espeak", "-v", "de", "--"],
-                             ["spd-say", "-l", "de", "-w"]):
-                if shutil.which(programm[0]):
-                    subprocess.run([*programm, text], timeout=15)
-                    break
-            return
         import win32com.client
         stimme = win32com.client.Dispatch("SAPI.SpVoice")
-        stimme.Speak(text)
+        stimme.Speak("CWB läuft schon. Dieses Fenster beendet sich wieder.")
     except Exception as fehler:  # noqa: BLE001
         log.error("Ansage der zweiten Instanz fehlgeschlagen: %s", fehler)
 
@@ -6408,6 +6174,16 @@ def main() -> None:
     # welche Fassung lief.
     log.info("CWB startet, Version %s", VERSION)
 
+    if sys.platform == "win32":
+        from sysconfig import get_platform
+
+        if get_platform() != "win-amd64":
+            from PySide6.QtWidgets import QMessageBox
+
+            anwendung = QApplication(sys.argv)
+            QMessageBox.critical(None, "CWB", "CWB benötigt unter Windows eine x64-Python-Laufzeit.")
+            raise SystemExit(1)
+
     # Der erhoehte Admin-Worker ist derselbe Prozess, nur mit anderem
     # Kommandozeilenschalter neu gestartet (siehe
     # AdminWorkerVerwaltung._sicherstellen in core/terminal.py) - er braucht
@@ -6431,13 +6207,6 @@ def main() -> None:
         _laeuft_bereits_ansagen()
         return
 
-    # Lauf-Marker (core/absturzschutz.py): erst hier, nach den Begleitprozessen
-    # und der Einzelinstanz-Pruefung, damit nur das echte Hauptfenster ihn
-    # setzt und loescht. atexit laeuft bei sauberem Ende und beim gewollten
-    # Neustart, nicht bei Segfault oder SIGKILL.
-    absturzschutz.lauf_beginnen()
-    atexit.register(absturzschutz.lauf_beenden_sauber)
-
     ADMIN_WORKER.sperre_schreiben()
     atexit.register(ADMIN_WORKER.sperre_entfernen)
 
@@ -6446,12 +6215,22 @@ def main() -> None:
 
     sprecher = Sprecher()
 
-    # Frisch installierte Fassung mit leerem Datenordner: gibt es auf diesem
-    # Rechner eine aeltere Datenhaltung, wird sie genau einmal kopiert - vor
-    # der Ersteinrichtung, damit uebernommene Einstellungen sie ersparen.
-    uebernahme = erstuebernahme(EINSTELLUNGEN_DATEI)
-    if uebernahme is not None:
-        sprecher.sprich(uebernahme.ansage(), art="immer")
+    from PySide6.QtWidgets import QMessageBox
+    from memory_hub import memory_db
+
+    memory_db.init_db()
+    if not EINSTELLUNGEN_DATEI.exists():
+        vorlage = Path(__file__).resolve().parents[1] / "einstellungen.beispiel.json"
+        (Path.home() / "CWB-Projekte").mkdir(exist_ok=True)
+        import json
+        if not einstellungen_schreiben(json.loads(vorlage.read_text(encoding="utf-8"))):
+            raise OSError("CWB konnte seine Einstellungsvorlage nicht speichern.")
+        QMessageBox.information(
+            None, "Willkommen bei CWB",
+            "CWB verwendet dein eigenes Claude-Code-Abo oder deinen API-Zugang. "
+            "Melde dich in Claude Code an. Codex ist optional. "
+            "Die Einstellungen liegen unter " + str(EINSTELLUNGEN_DATEI),
+        )
 
     # Beim allerersten Start ist noch kein Projektordner gemerkt. Ohne ihn
     # bliebe die Projektwahl leer, deshalb wird vorher gefragt.
@@ -6460,18 +6239,8 @@ def main() -> None:
         Ersteinrichtung(sprecher).exec()
 
     fenster = Start(sprecher, Werkbank)
-    fenster.resize(*darstellung.FENSTER_START)
+    fenster.resize(1200, 850)
     fenster.show()
-
-    # Nach einem Absturz-Neustart durch den Aufpasser: Warnton aus der Gruppe
-    # "warnung" (kein gesprochener Satz). Der Hinweis im Verlauf kommt, sobald
-    # die Werkbank offen ist (Werkbank.__init__, unterbrochene Auftraege).
-    if os.environ.get(absturzschutz.ENV_NACH_ABSTURZ):
-        log.warning("CWB wurde nach einem Absturz vom Aufpasser neu gestartet")
-        try:
-            sprecher.ton("fehler")
-        except Exception as fehler:  # noqa: BLE001
-            log.error("Warnton nach Absturz nicht spielbar: %s", fehler)
 
     threading.Thread(
         target=sprecher.vorwaermen,
@@ -6479,32 +6248,21 @@ def main() -> None:
         daemon=True,
     ).start()
 
-    # Diktat-Modell im Hintergrund laden, damit der erste Druck auf den
-    # Diktat-Knopf nicht auf das Laden wartet (eigener Faden, blockiert nie).
-    try:
-        try:
-            from . import diktat
-        except ImportError:
-            import diktat
-        diktat.beim_start_vorladen()
-    except Exception as fehler:  # noqa: BLE001
-        log.error("Diktat-Vorladen nicht gestartet: %s", type(fehler).__name__)
-
     # Herzschlag fuer den Waechter: ab sofort jede Sekunde, damit die Datei
     # von Anfang an frisch ist, statt die ersten Sekunden als "kein
     # Herzschlag" zu zeigen. atexit sorgt beim regulaeren Ende dafuer, dass
     # der Waechter das von einem Absturz unterscheiden kann (siehe
     # _herzschlag_beenden) - bei einem echten Absturz laeuft atexit nicht.
-    _herzschlag_schreiben()
-    herzschlag_uhr = QTimer(anwendung)
-    herzschlag_uhr.setInterval(1000)
-    herzschlag_uhr.timeout.connect(_herzschlag_schreiben)
-    herzschlag_uhr.start()
-    atexit.register(_herzschlag_beenden)
-    _waechter_starten()
+    if einstellungen_lesen().get("waechter_aktiv", False):
+        _herzschlag_schreiben()
+        herzschlag_uhr = QTimer(anwendung)
+        herzschlag_uhr.setInterval(1000)
+        herzschlag_uhr.timeout.connect(_herzschlag_schreiben)
+        herzschlag_uhr.start()
+        atexit.register(_herzschlag_beenden)
+        _waechter_starten()
 
-    ergebnis = anwendung.exec()
-    sys.exit(absturzschutz.EXIT_NEUSTART if _NEUSTART_ANGEFORDERT else ergebnis)
+    sys.exit(anwendung.exec())
 
 
 if __name__ == "__main__":

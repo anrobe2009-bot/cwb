@@ -29,9 +29,7 @@ aus der Zugangsdatei - beide mit demselben Pfad, denn der geheime Pfadteil
 steckt in der Connector-Adresse selbst, nicht im Hostnamen.
 """
 
-import datetime
 import logging
-import re
 import time
 from dataclasses import dataclass
 from urllib.parse import urlsplit
@@ -40,10 +38,9 @@ import requests
 from PySide6.QtCore import QThread, Signal
 
 try:
-    from . import auftragsjournal, eingangsordner
+    from . import eingangsordner
     from .pfade import BRUECKE_ZUGANG_DATEI, log_einrichten
 except ImportError:
-    import auftragsjournal
     import eingangsordner
     from pfade import BRUECKE_ZUGANG_DATEI, log_einrichten
 
@@ -62,32 +59,11 @@ ABFRAGE_ABSTAND_MS = 5000
 # (wissen/plan_bruecke.md, Stufe B3).
 AUSFALL_SCHWELLE_SEKUNDEN = 300
 
-# Muss zum Server passen (bruecke\server.py im Projekt mein-projekt,
+# Muss zum Server passen (bruecke/server.py des Connector-Projekts,
 # QUITTUNG_SCHWELLE_SEKUNDEN): liefert er einen Auftrag erneut aus, wenn
 # innerhalb dieser Zeit keine Quittung ankam - nur zur Begruendung der
 # Logzeilen hier, keine eigene Fristpruefung auf dieser Seite.
 QUITTUNG_SCHWELLE_SEKUNDEN = 60
-
-# Berichts-Upload: ein Versuch plus eine Wiederholung nach einigen Sekunden.
-BERICHT_VERSUCHE = 2
-WIEDERHOLUNG_PAUSE_SEKUNDEN = 5
-
-# Kennzeile als allererste Zeile jedes hochgeladenen Berichts. Muss zum Muster
-# in bruecke/server.py (_KENN_MUSTER) passen: dort wird nichts davorgesetzt,
-# wenn die erste Zeile schon so aussieht.
-KENNZEILE_MUSTER = re.compile(r"^Auftrag \d+ \| Block (?:\d+|-) \| Zeit \S.*$")
-
-
-def mit_kennzeile(auftrag_nummer, block, text: str, zeit: str | None = None) -> str:
-    """Setzt "Auftrag N | Block B | Zeit T" als erste Zeile vor den Bericht.
-    Steht dort schon eine passende Kennzeile, bleibt der Text unveraendert.
-    B ist "-", wenn die Blocknummer unbekannt ist."""
-    erste = (text or "").split("\n", 1)[0].rstrip("\r")
-    if KENNZEILE_MUSTER.match(erste):
-        return text
-    if zeit is None:
-        zeit = datetime.datetime.now().astimezone().isoformat(timespec="seconds")
-    return f"Auftrag {auftrag_nummer} | Block {block if block else '-'} | Zeit {zeit}\n{text}"
 
 
 class BrueckenFehler(Exception):
@@ -208,24 +184,6 @@ def nachtbericht_hochladen(zugang: Zugangsdaten, projekt: str, text: str) -> Non
     _anfrage("POST", "/nachtbericht", zugang, json={"projekt": projekt, "text": text})
 
 
-def protokoll_ablegen(zugang: Zugangsdaten, text: str, art: str = "hinweis",
-                      projekt: str | None = None, auftrag_nummer=None,
-                      titel: str | None = None) -> int | None:
-    """POST .../protokoll: legt einen Eintrag ins Ablagefach der Bruecke
-    (bruecke/server.py, protokoll_hochladen). Dort wird nie ueberschrieben, die
-    KI im Chat liest ihn ueber protokolle_liste/protokoll_lesen nach. Gibt die
-    Protokollnummer zurueck, die der Server vergibt (None, wenn die Antwort
-    keine nennt). Wirft BrueckenFehler bei Netzfehlern; der Aufrufer loggt nur."""
-    antwort = _anfrage("POST", "/protokoll", zugang, json={
-        "text": text, "art": art, "projekt": projekt,
-        "auftrag_nummer": auftrag_nummer, "titel": titel})
-    try:
-        nummer = antwort.json().get("nummer")
-    except (ValueError, AttributeError):
-        return None
-    return nummer if isinstance(nummer, int) else None
-
-
 def quittieren(zugang: Zugangsdaten, auftrag_nummer) -> None:
     """POST .../quittung mit {auftrag_nummer}. Erst danach gilt ein Auftrag
     beim Server endgueltig als abgeholt (server.py, cwb_quittung) - ohne
@@ -313,15 +271,11 @@ class BrueckenFaden(QThread):
         projekt = str(auftrag.get("projekt", ""))
         log.info("Brücke: Auftrag abgeholt (Nummer %s)", nummer)
         if nummer in self._abgelegt:
-            auftragsjournal.angenommen("bruecke", nummer=nummer,
-                                       detail="erneut zugestellt, nicht erneut abgelegt")
             log.info("Brücke: Auftrag %s erneut zugestellt (Quittung wohl verloren) - "
                       "nicht erneut abgelegt, nur erneut quittiert", nummer)
             self._quittieren_versuchen(zugang, nummer)
             return
         art, _ = self._markierung_erkennen(text)
-        auftragsjournal.angenommen("bruecke", nummer=nummer, art=art or "code",
-                                   detail=f"projekt={projekt or 'egal'}")
         if art == "admin":
             log.warning("Brücke: #ADMIN#-Auftrag abgelehnt (Auftrag %s)", nummer)
             try:
@@ -367,45 +321,108 @@ class BrueckenFaden(QThread):
         log.info("Brücke: Auftrag quittiert (Nummer %s)", nummer)
 
 
-class ProtokollFaden(QThread):
-    """Legt einen CWB-Hinweis, Fehler oder ein Buildergebnis ins Ablagefach
-    (protokoll_ablegen) - eigener Thread, ein Netzfehler blockiert die
-    Oberflaeche nie. Ein Versuch plus eine Wiederholung; scheitert auch die,
-    bleibt es bei einer Logzeile (der Chat-Weg laeuft unabhaengig davon)."""
+# ---------------------------------------------------------------------------
+# Zaehlen bei ausgeschalteter Bruecke: nichts abholen, nichts ausfuehren.
+# ---------------------------------------------------------------------------
 
-    fertig_da = Signal(bool)
+# Wie oft bei "aus" gezaehlt wird und wie oft die Warnung gesprochen wird.
+ZAEHL_ABSTAND_SEKUNDEN = 20
+ANSAGE_ABSTAND_SEKUNDEN = 120
+# Der Server liefert einen Auftrag ohne Quittung nach QUITTUNG_SCHWELLE_SEKUNDEN
+# erneut aus; dazwischen taucht er bei der naechsten Abfrage nicht auf. Ein
+# gesehener Auftrag zaehlt deshalb so lange als wartend.
+ZAEHL_GEDAECHTNIS_SEKUNDEN = QUITTUNG_SCHWELLE_SEKUNDEN + 15
 
-    def __init__(self, text: str, art: str = "hinweis", projekt: str | None = None,
-                 auftrag_nummer=None, titel: str | None = None, eltern=None):
-        super().__init__(eltern)
-        self._eintrag = dict(text=text, art=art, projekt=projekt,
-                             auftrag_nummer=auftrag_nummer, titel=titel)
-        self.nummer: int | None = None   # Protokollnummer nach dem Ablegen
-        self.danach = None               # Rueckruf(nummer oder None), siehe fenster.py
+
+def zaehl_abfrage(zugang: Zugangsdaten):
+    """Dieselbe Abfrage wie sonst (GET /abholen), aber der Auftrag wird NICHT
+    quittiert, NICHT abgelegt und NICHT ausgefuehrt: der Server liefert ihn
+    spaeter erneut aus, nichts geht verloren. Gibt die Auftragsnummer zurueck
+    (oder "?", wenn der Server keine nennt), `None` wenn nichts wartet.
+    Wirft BrueckenFehler bei Netzfehlern."""
+    auftrag = abholen(zugang)
+    if auftrag is None:
+        return None
+    nummer = auftrag.get("nummer")
+    return nummer if nummer is not None else "?"
+
+
+class WarteZaehler:
+    """Merkt sich die zuletzt gesehenen Auftragsnummern mit Zeitpunkt. Die
+    Zahl der wartenden ist die Zahl der Nummern, die innerhalb des
+    Gedaechtnisses gesehen wurden (untere Schranke: der Server nennt nur den
+    jeweils naechsten Auftrag)."""
+
+    def __init__(self, gedaechtnis: float = ZAEHL_GEDAECHTNIS_SEKUNDEN):
+        self._gedaechtnis = gedaechtnis
+        self._gesehen: dict = {}
+
+    def melden(self, nummer, jetzt: float) -> None:
+        if nummer is not None:
+            self._gesehen[nummer] = jetzt
+
+    def anzahl(self, jetzt: float) -> int:
+        self._gesehen = {n: t for n, t in self._gesehen.items()
+                         if jetzt - t <= self._gedaechtnis}
+        return len(self._gesehen)
+
+    def leeren(self) -> None:
+        self._gesehen.clear()
+
+
+def warnsatz(anzahl: int) -> str:
+    """Der gesprochene Warnsatz."""
+    if anzahl == 1:
+        return "Die Brücke ist aus, ein Auftrag wartet."
+    return f"Die Brücke ist aus, {anzahl} Aufträge warten."
+
+
+class BrueckenWarnung:
+    """Entscheidet, wann die Warnung "Brücke aus, N warten" gesprochen wird:
+    nur bei ausgeschalteter Brücke, nicht bei Not-Aus, nur bei N > 0, sofort
+    beim ersten Mal und dann alle ANSAGE_ABSTAND_SEKUNDEN. Reine Logik ohne
+    Qt, `jetzt` kommt von aussen."""
+
+    def __init__(self, abstand: float = ANSAGE_ABSTAND_SEKUNDEN):
+        self._abstand = abstand
+        self._letzte = None
+
+    def zuruecksetzen(self) -> None:
+        self._letzte = None
+
+    def pruefen(self, an: bool, not_aus: bool, wartende: int, jetzt: float) -> str | None:
+        if an or not_aus or wartende <= 0:
+            self._letzte = None
+            return None
+        if self._letzte is not None and jetzt - self._letzte < self._abstand:
+            return None
+        self._letzte = jetzt
+        return warnsatz(wartende)
+
+
+class ZaehlFaden(QThread):
+    """Eine einzelne Zaehl-Abfrage im eigenen Thread (blockiert die
+    Oberflaeche nie). `gesehen` liefert die Nummer oder None, `fehler` meldet
+    einen Netzfehler."""
+
+    gesehen = Signal(object)
+    fehler = Signal()
 
     def run(self) -> None:
         zugang = zugangsdaten_lesen()
         if zugang is None:
-            log.info("Protokoll nicht abgelegt (%s): keine Zugangsdaten", self._eintrag["art"])
-            self.fertig_da.emit(False)
+            self.fehler.emit()
             return
-        for versuch in range(1, BERICHT_VERSUCHE + 1):
-            try:
-                self.nummer = protokoll_ablegen(zugang, **self._eintrag)
-            except BrueckenFehler:
-                log.info("Protokoll nicht abgelegt (%s, Versuch %d): Brücke nicht erreichbar",
-                         self._eintrag["art"], versuch)
-            except Exception:  # noqa: BLE001
-                log.exception("Protokoll nicht abgelegt (%s, Versuch %d)",
-                              self._eintrag["art"], versuch)
-            else:
-                log.info("Protokoll abgelegt (%s, Auftrag %s)", self._eintrag["art"],
-                         self._eintrag["auftrag_nummer"])
-                self.fertig_da.emit(True)
-                return
-            if versuch < BERICHT_VERSUCHE:
-                self.msleep(WIEDERHOLUNG_PAUSE_SEKUNDEN * 1000)
-        self.fertig_da.emit(False)
+        try:
+            nummer = zaehl_abfrage(zugang)
+        except BrueckenFehler:
+            self.fehler.emit()
+            return
+        except Exception:  # noqa: BLE001
+            log.exception("Brücke: Zählen der wartenden Aufträge fehlgeschlagen")
+            self.fehler.emit()
+            return
+        self.gesehen.emit(nummer)
 
 
 class NachtberichtFaden(QThread):
@@ -452,70 +469,28 @@ class BerichtFaden(QThread):
 
     fertig_da = Signal(bool)
 
-    def __init__(self, auftrag_nummer, text: str, eltern=None, block=None):
+    def __init__(self, auftrag_nummer, text: str, eltern=None):
         super().__init__(eltern)
         self._auftrag_nummer = auftrag_nummer
-        # Kennzeile einmal hier setzen: eine Wiederholung schickt denselben
-        # Text mit derselben Zeit.
-        self._text = (mit_kennzeile(auftrag_nummer, block, text)
-                      if auftrag_nummer is not None else text)
+        self._text = text
 
     def run(self) -> None:
-        if self._auftrag_nummer is None:
-            # Ohne Nummer wuerde der Bericht auf der Bruecke keinem Auftrag
-            # zugeordnet und von bericht_holen nie geliefert.
-            log.error("Bericht ohne Auftragsnummer nicht hochgeladen")
-            auftragsjournal.schreibe("bericht_upload_fehler", "keine Auftragsnummer",
-                                     nummer=None, art="code")
-            self.fertig_da.emit(False)
-            return
         zugang = zugangsdaten_lesen()
         if zugang is None:
-            auftragsjournal.schreibe("bericht_upload_fehler", "keine Zugangsdaten",
-                                     nummer=self._auftrag_nummer, art="code")
             log.warning("Bericht nicht hochgeladen (Auftrag %s): keine Zugangsdaten",
                         self._auftrag_nummer)
             self.fertig_da.emit(False)
             return
-        # Ein Versuch plus eine Wiederholung nach WIEDERHOLUNG_PAUSE_SEKUNDEN:
-        # ein kurzer Netzaussetzer soll den Bericht nicht endgueltig verlieren
-        # (die KI fragt sonst dauerhaft "noch nicht fertig" ab). Erst der
-        # zweite Fehlschlag ist ein ERROR.
-        for versuch in range(1, BERICHT_VERSUCHE + 1):
-            letzter = versuch == BERICHT_VERSUCHE
-            try:
-                bericht_hochladen(zugang, self._auftrag_nummer, self._text)
-            except BrueckenFehler:
-                auftragsjournal.schreibe("bericht_upload_fehler",
-                                         f"versuch={versuch} bruecke nicht erreichbar",
-                                         nummer=self._auftrag_nummer, art="code")
-                if letzter:
-                    log.error("Bericht nicht hochgeladen (Auftrag %s): Brücke nicht "
-                              "erreichbar, %d Versuche", self._auftrag_nummer, versuch)
-                    self.fertig_da.emit(False)
-                    return
-                log.warning("Bericht nicht hochgeladen (Auftrag %s, Versuch %d): "
-                            "Brücke nicht erreichbar, neuer Versuch in %d s",
-                            self._auftrag_nummer, versuch, WIEDERHOLUNG_PAUSE_SEKUNDEN)
-                self._pausieren()
-                continue
-            except Exception:  # noqa: BLE001
-                auftragsjournal.schreibe("bericht_upload_fehler",
-                                         f"versuch={versuch} unerwarteter fehler",
-                                         nummer=self._auftrag_nummer, art="code")
-                log.exception("Bericht nicht hochgeladen (Auftrag %s, Versuch %d)",
-                              self._auftrag_nummer, versuch)
-                if letzter:
-                    self.fertig_da.emit(False)
-                    return
-                self._pausieren()
-                continue
-            auftragsjournal.bericht_hochgeladen(versuch, nummer=self._auftrag_nummer,
-                                                art="code")
-            log.info("Bericht hochgeladen (Auftrag %s, Versuch %d)",
-                     self._auftrag_nummer, versuch)
-            self.fertig_da.emit(True)
+        try:
+            bericht_hochladen(zugang, self._auftrag_nummer, self._text)
+        except BrueckenFehler:
+            log.info("Bericht nicht hochgeladen (Auftrag %s): Brücke nicht erreichbar",
+                      self._auftrag_nummer)
+            self.fertig_da.emit(False)
             return
-
-    def _pausieren(self) -> None:
-        self.msleep(WIEDERHOLUNG_PAUSE_SEKUNDEN * 1000)
+        except Exception:  # noqa: BLE001
+            log.exception("Bericht nicht hochgeladen (Auftrag %s)", self._auftrag_nummer)
+            self.fertig_da.emit(False)
+            return
+        log.info("Bericht hochgeladen (Auftrag %s)", self._auftrag_nummer)
+        self.fertig_da.emit(True)

@@ -36,16 +36,21 @@ Zwischenablage per Strg+V einfuegen. Das trifft in den allermeisten Chat- und
 Editor-Fenstern den zuletzt benutzten Fokus.
 """
 
-import ctypes
 import logging
 import os
+import shutil
+import subprocess
 import sys
 import threading
 import time
-from ctypes import wintypes
+from concurrent.futures import Future
 
-from PySide6.QtCore import QMimeData, QUrl
-from PySide6.QtGui import QGuiApplication, QImage
+if sys.platform == "win32":
+    import ctypes
+    from ctypes import wintypes
+
+from PySide6.QtCore import QMimeData, QTimer, QUrl
+from PySide6.QtGui import QGuiApplication
 
 try:
     from .pfade import log_einrichten
@@ -55,18 +60,14 @@ except ImportError:
 log_einrichten()
 log = logging.getLogger("cwb.zielfenster")
 
-# Fenster nach vorn holen und Strg+V senden geht nur ueber die Win32-
-# Schnittstelle. Unter Linux bleiben `_u32`/`_k32` leer: der Beobachter
-# startet nicht, `einfuegen()` legt den Text nur in die Zwischenablage.
-UNTER_WINDOWS = sys.platform == "win32"
-_u32 = ctypes.windll.user32 if UNTER_WINDOWS else None
-_k32 = ctypes.windll.kernel32 if UNTER_WINDOWS else None
+if sys.platform == "win32":
+    _u32 = ctypes.windll.user32
+    _k32 = ctypes.windll.kernel32
 
-# Ohne ausdrueckliche Signaturen behandelt ctypes Rueckgaben als 32-Bit-int.
-# Auf 64-Bit-Windows kann eine Fensternummer dabei beschnitten werden - das
-# Ergebnis zeigt dann auf nichts, und das Einfuegen scheitert scheinbar
-# grundlos. Darum sind alle benutzten Aufrufe hier festgelegt.
-if UNTER_WINDOWS:
+    # Ohne ausdrueckliche Signaturen behandelt ctypes Rueckgaben als 32-Bit-int.
+    # Auf 64-Bit-Windows kann eine Fensternummer dabei beschnitten werden - das
+    # Ergebnis zeigt dann auf nichts, und das Einfuegen scheitert scheinbar
+    # grundlos. Darum sind alle benutzten Aufrufe hier festgelegt.
     _u32.GetForegroundWindow.restype = wintypes.HWND
     _u32.GetForegroundWindow.argtypes = []
     _u32.IsWindow.argtypes = [wintypes.HWND]
@@ -91,6 +92,7 @@ if UNTER_WINDOWS:
     _u32.MapVirtualKeyW.argtypes = [ctypes.c_uint, ctypes.c_uint]
     _u32.MapVirtualKeyW.restype = ctypes.c_uint
     _k32.GetCurrentThreadId.restype = wintypes.DWORD
+
 
 VK_STRG = 0x11
 VK_V = 0x56
@@ -147,6 +149,41 @@ _eigene_pid: int | None = None
 _letztes_fremd: tuple | None = None
 _ziel: tuple | None = None
 _beobachter_laeuft = False
+_linux_hinweis_gemeldet = False
+
+
+def _linux_nicht_verfuegbar() -> None:
+    global _linux_hinweis_gemeldet
+    if not _linux_hinweis_gemeldet:
+        _linux_hinweis_gemeldet = True
+        log.info("Zielfenster unter Linux nicht verfügbar")
+
+
+def _xdotool(*argumente) -> str | None:
+    """X11-Aufruf mit Zeitlimit; fehlende Werkzeuge und Fenster sind harmlos."""
+    try:
+        werkzeug = shutil.which("xdotool") if sys.platform.startswith("linux") else None
+        if not werkzeug:
+            _linux_nicht_verfuegbar()
+            return None
+        ergebnis = subprocess.run(
+            [werkzeug, *map(str, argumente)], capture_output=True,
+            text=True, timeout=FOKUS_ZEITLIMIT_S, check=False,
+        )
+        if ergebnis.returncode != 0:
+            _linux_nicht_verfuegbar()
+            return None
+        return ergebnis.stdout.strip()
+    except Exception:  # noqa: BLE001
+        _linux_nicht_verfuegbar()
+        return None
+
+
+def _vorderes_fenster():
+    if sys.platform == "win32":
+        return _u32.GetForegroundWindow()
+    wert = _xdotool("getactivewindow")
+    return int(wert) if wert and wert.isdecimal() else 0
 
 
 def _eigener_prozess(hwnd) -> bool:
@@ -167,6 +204,9 @@ def _pid_von(hwnd) -> int:
     diesem Aufruf schon wieder verschwunden ist (haeufig bei einem Fenster,
     dessen Prozess gerade erst erscheint oder gerade per Stop-Process beendet
     wird)."""
+    if sys.platform != "win32":
+        wert = _xdotool("getwindowpid", hwnd) if hwnd else None
+        return int(wert) if wert and wert.isdecimal() else 0
     pid = wintypes.DWORD(0)
     try:
         _u32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
@@ -176,6 +216,8 @@ def _pid_von(hwnd) -> int:
 
 
 def _titel_von(hwnd) -> str:
+    if sys.platform != "win32":
+        return (_xdotool("getwindowname", hwnd) or "") if hwnd else ""
     puffer = ctypes.create_unicode_buffer(TITEL_PUFFERGROESSE)
     ergebnis = ctypes.c_size_t(0)
     try:
@@ -191,6 +233,8 @@ def _titel_von(hwnd) -> str:
 
 
 def _klasse_von(hwnd) -> str:
+    if sys.platform != "win32":
+        return ""
     try:
         puffer = ctypes.create_unicode_buffer(256)
         _u32.GetClassNameW(hwnd, puffer, 256)
@@ -207,6 +251,9 @@ def _taugt_als_ziel(hwnd) -> bool:
     Stop-Process beendet), darf das nicht crashen - nur False zaehlen."""
     if not hwnd:
         return False
+    if sys.platform != "win32":
+        pid = _pid_von(hwnd)
+        return bool(pid and pid != _eigene_pid_holen() and _titel_von(hwnd))
     try:
         if not _u32.IsWindowVisible(hwnd):
             return False
@@ -226,7 +273,7 @@ def _blick() -> tuple | None:
     ins Leere greift."""
     global _letztes_fremd
     try:
-        hwnd = _u32.GetForegroundWindow()
+        hwnd = _vorderes_fenster()
         if _taugt_als_ziel(hwnd):
             _letztes_fremd = (hwnd, _titel_von(hwnd), _pid_von(hwnd))
     except Exception as fehler:  # noqa: BLE001
@@ -253,8 +300,7 @@ def beobachter_starten() -> None:
     global _beobachter_laeuft
     if _beobachter_laeuft:
         return
-    if not UNTER_WINDOWS:
-        log.info("Kein Fensterbeobachter unter Linux - Ergebnisse gehen in die Zwischenablage")
+    if sys.platform != "win32" and _xdotool("getactivewindow") is None:
         return
     _beobachter_laeuft = True
     threading.Thread(target=_beobachten, daemon=True).start()
@@ -297,6 +343,18 @@ def _fenster_wiederfinden(pid: int, titel: str):
     wenn die gemerkte Fensternummer nicht mehr gilt - etwa weil das
     Zielprogramm sein Fenster neu aufgebaut hat."""
     treffer = []
+    if sys.platform != "win32":
+        nummern = _xdotool("search", "--onlyvisible", "--name", ".") or ""
+        for nummer in nummern.splitlines():
+            if not nummer.isdecimal():
+                continue
+            hwnd = int(nummer)
+            if _taugt_als_ziel(hwnd):
+                eintrag = (hwnd, _titel_von(hwnd), _pid_von(hwnd))
+                if eintrag[2] == pid or _gleicher_titel(eintrag[1], titel):
+                    treffer.append(eintrag)
+        return next((eintrag for eintrag in treffer if eintrag[2] == pid),
+                    treffer[0] if treffer else None)
 
     @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
     def _sammeln(hwnd, _lparam):
@@ -331,6 +389,15 @@ def _gueltiges_ziel(ziel: tuple | None) -> tuple | None:
     Nummer nicht mehr, wird ueber Prozess und Titel neu gesucht."""
     if not ziel:
         return None
+    if sys.platform != "win32":
+        if not isinstance(ziel, tuple) or len(ziel) != 3:
+            return None
+        hwnd, titel, pid = ziel
+        if not hwnd or not isinstance(pid, int) or pid <= 0 or not isinstance(titel, str):
+            return None
+        if _taugt_als_ziel(hwnd) and _pid_von(hwnd) == pid:
+            return (hwnd, _titel_von(hwnd) or titel, pid)
+        return _fenster_wiederfinden(pid, titel)
     hwnd, titel, pid = ziel
     try:
         if _u32.IsWindow(hwnd) and _u32.IsWindowVisible(hwnd) and _pid_von(hwnd) == pid:
@@ -347,6 +414,10 @@ def _fokus_setzen(hwnd) -> None:
     """Nimmt Windows die Fokussperre: nur der Vordergrundprozess darf den
     Fokus vergeben. Durch das voruebergehende Anhaengen an dessen
     Eingabewarteschlange zaehlt CWB fuer diesen Moment dazu."""
+    if sys.platform != "win32":
+        if hwnd:
+            _xdotool("windowactivate", "--sync", hwnd)
+        return
     eigener = _k32.GetCurrentThreadId()
     vorne = _u32.GetForegroundWindow()
     fremder = _u32.GetWindowThreadProcessId(vorne, None) if vorne else 0
@@ -371,6 +442,9 @@ def _in_vordergrund(hwnd) -> bool:
     wirklich vollzogen hat. Ein einzelner Versuch reicht nicht: je nach
     Fokuslage lehnt Windows den ersten Anlauf stillschweigend ab - genau
     daher ruehrt das sprunghafte Verhalten."""
+    if sys.platform != "win32":
+        return bool(hwnd and _xdotool("windowactivate", "--sync", hwnd) is not None
+                    and _vorderes_fenster() == hwnd)
     for versuch in range(1, VORDERGRUND_VERSUCHE + 1):
         try:
             _fokus_setzen(hwnd)
@@ -425,30 +499,32 @@ def _in_vordergrund_mit_zeitlimit(hwnd) -> bool:
     return bool(ergebnis.get("erfolg", False))
 
 
-class _TASTATUR(ctypes.Structure):
-    _fields_ = [
-        ("wVk", wintypes.WORD),
-        ("wScan", wintypes.WORD),
-        ("dwFlags", wintypes.DWORD),
-        ("time", wintypes.DWORD),
-        ("dwExtraInfo", ctypes.POINTER(ctypes.c_ulong)),
-    ]
+if sys.platform == "win32":
+    class _TASTATUR(ctypes.Structure):
+        _fields_ = [
+            ("wVk", wintypes.WORD),
+            ("wScan", wintypes.WORD),
+            ("dwFlags", wintypes.DWORD),
+            ("time", wintypes.DWORD),
+            ("dwExtraInfo", ctypes.POINTER(ctypes.c_ulong)),
+        ]
 
 
-class _EINGABE_INHALT(ctypes.Union):
-    _fields_ = [("ki", _TASTATUR), ("polster", ctypes.c_ubyte * 32)]
+    class _EINGABE_INHALT(ctypes.Union):
+        _fields_ = [("ki", _TASTATUR), ("polster", ctypes.c_ubyte * 32)]
 
 
-class _EINGABE(ctypes.Structure):
-    _fields_ = [("art", wintypes.DWORD), ("inhalt", _EINGABE_INHALT)]
+    class _EINGABE(ctypes.Structure):
+        _fields_ = [("art", wintypes.DWORD), ("inhalt", _EINGABE_INHALT)]
 
 
-if UNTER_WINDOWS:
     _u32.SendInput.argtypes = [wintypes.UINT, ctypes.POINTER(_EINGABE), ctypes.c_int]
     _u32.SendInput.restype = wintypes.UINT
 
 
-def _taste(vk: int, los: bool) -> _EINGABE:
+def _taste(vk: int, los: bool):
+    if sys.platform != "win32":
+        return None
     scan = _u32.MapVirtualKeyW(vk, 0)
     flaggen = TASTE_LOS if los else 0
     return _EINGABE(
@@ -458,6 +534,8 @@ def _taste(vk: int, los: bool) -> _EINGABE:
 
 
 def _senden(tasten: list) -> bool:
+    if sys.platform != "win32":
+        return False
     feld = (_EINGABE * len(tasten))(*tasten)
     gesendet = _u32.SendInput(len(tasten), feld, ctypes.sizeof(_EINGABE))
     if gesendet != len(tasten):
@@ -477,6 +555,8 @@ def _zusatztasten_loesen() -> None:
     """Haengt noch eine Zusatztaste vom Bedienen per Tastenkuerzel fest,
     wuerde aus Strg+V ein Strg+Umschalt+V - in vielen Programmen etwas ganz
     anderes. Darum vorher alles loslassen, was gedrueckt gemeldet wird."""
+    if sys.platform != "win32":
+        return
     los = [
         _taste(vk, True)
         for vk in (VK_UMSCHALT, VK_ALT, VK_FENSTER_LINKS, VK_FENSTER_RECHTS, VK_STRG)
@@ -490,6 +570,8 @@ def _zusatztasten_loesen() -> None:
 def _strg_v() -> bool:
     """Sendet Strg+V ueber SendInput. keybd_event gilt als veraltet und wird
     von Programmen mit eigener Eingabeverarbeitung mitunter uebergangen."""
+    if sys.platform != "win32":
+        return _xdotool("key", "--clearmodifiers", "ctrl+v") is not None
     _zusatztasten_loesen()
     return _senden(
         [
@@ -509,9 +591,6 @@ def _strg_v() -> bool:
 # Wartezeit erneut versucht.
 ZWISCHENABLAGE_VERSUCHE = 5
 ZWISCHENABLAGE_WARTE_BASIS_S = 0.15
-
-
-_BILD_VERBOTENE_FORMATE = frozenset({"text/uri-list", "text/x-moz-url", "x-special/gnome-copied-files"})
 
 
 def _in_zwischenablage_legen(text: str) -> bool:
@@ -555,6 +634,8 @@ def datei_in_zwischenablage_legen(pfad: str) -> bool:
     sonst einen zweiten Prozess - muss auf dem GUI-Thread laufen, wie
     _in_zwischenablage_legen auch. Gleiches Schreiben-zurücklesen-Muster:
     bei Abweichung mit steigender Wartezeit erneut versucht."""
+    if not isinstance(pfad, str) or not pfad:
+        return False
     url = QUrl.fromLocalFile(pfad)
     for versuch in range(1, ZWISCHENABLAGE_VERSUCHE + 1):
         try:
@@ -582,70 +663,6 @@ def datei_in_zwischenablage_legen(pfad: str) -> bool:
     return False
 
 
-def _bild_ablage_pruefen(daten_laenge: int) -> tuple[bool, str]:
-    """Prueft die Zwischenablage nach dem Ablegen eines Bildes: hasImage(),
-    image/png in voller Laenge und KEIN URL-/Text-Format - Chrome nimmt sonst
-    den Dateipfad statt des Bildes und meldet "scheint leer zu sein"."""
-    gelesen = QGuiApplication.clipboard().mimeData()
-    if gelesen is None:
-        return False, "Zwischenablage ist leer"
-    if not gelesen.hasImage():
-        return False, "kein Bild in der Zwischenablage"
-    if gelesen.data("image/png").size() != daten_laenge:
-        return False, "image/png fehlt oder ist unvollstaendig"
-    verboten = [f for f in gelesen.formats()
-                if f in _BILD_VERBOTENE_FORMATE or f.startswith("text/")]
-    if verboten or gelesen.hasUrls() or gelesen.hasText():
-        return False, "zusaetzliche Formate: %s" % ", ".join(verboten or ["URL/Text"])
-    return True, ""
-
-
-def bild_in_zwischenablage_legen(pfad: str) -> bool:
-    """Legt ein PNG-Bild in die Zwischenablage. Unter Windows unveraendert
-    der Dateiverweis (datei_in_zwischenablage_legen). Unter Linux liegen
-    ausschliesslich Bilddaten drin (image/png und was Qt dafuer ergaenzt),
-    wie xclip -t image/png: kein setUrls, kein setText, kein text/uri-list,
-    kein text/x-moz-url - sonst nimmt Chrome den Dateipfad statt des Bildes.
-    Danach wird mit _bild_ablage_pruefen kontrolliert; sonst Wiederholung mit
-    steigender Wartezeit und am Ende False. Muss auf dem GUI-Thread laufen."""
-    if UNTER_WINDOWS:
-        return datei_in_zwischenablage_legen(pfad)
-    try:
-        with open(pfad, "rb") as datei:
-            daten = datei.read()
-    except OSError as fehler:
-        log.error("Bilddatei nicht lesbar (%s): %s", pfad, fehler)
-        return False
-    if not daten.startswith(b"\x89PNG"):
-        log.error("Bilddatei ist kein PNG: %s", pfad)
-        return False
-    bild = QImage()
-    if not bild.loadFromData(daten, "PNG"):
-        log.error("Bilddatei laesst sich nicht als PNG laden: %s", pfad)
-        return False
-    for versuch in range(1, ZWISCHENABLAGE_VERSUCHE + 1):
-        try:
-            mime = QMimeData()
-            mime.setImageData(bild)
-            mime.setData("image/png", daten)
-            QGuiApplication.clipboard().setMimeData(mime)
-            drin, grund = _bild_ablage_pruefen(len(daten))
-        except Exception as fehler:  # noqa: BLE001
-            log.exception("Zwischenablage-Versuch %d (Bilddaten) fehlgeschlagen: %s", versuch, fehler)
-            drin, grund = False, str(fehler)
-        if drin:
-            if versuch > 1:
-                log.info("Bilddaten erst im %d. Versuch in der Zwischenablage angekommen", versuch)
-            return True
-        if versuch < ZWISCHENABLAGE_VERSUCHE:
-            wartezeit = ZWISCHENABLAGE_WARTE_BASIS_S * versuch
-            log.warning("Zwischenablage-Versuch %d (Bilddaten): %s, warte %.2fs",
-                        versuch, grund, wartezeit)
-            time.sleep(wartezeit)
-    log.error("Bilddaten nach %d Versuchen nicht in die Zwischenablage gelegt", ZWISCHENABLAGE_VERSUCHE)
-    return False
-
-
 def einfuegen(ziel: tuple | None, text: str) -> bool:
     """Legt `text` in die Zwischenablage und fuegt ihn per Strg+V in das
     gemerkte Fenster `ziel` (aus fenster_merken()) ein. Ist kein Ziel
@@ -658,9 +675,6 @@ def einfuegen(ziel: tuple | None, text: str) -> bool:
         return False
     if not _in_zwischenablage_legen(text):
         return False
-    if not UNTER_WINDOWS:
-        log.info("Einfuegen ins Zielfenster nur unter Windows - Ergebnis bleibt in der Zwischenablage")
-        return False
     ziel = _gueltiges_ziel(ziel or letztes_ziel())
     if not ziel:
         log.info("Kein ansprechbares Zielfenster - Ergebnis bleibt in der Zwischenablage")
@@ -672,7 +686,7 @@ def einfuegen(ziel: tuple | None, text: str) -> bool:
     time.sleep(EINFUEGE_RUHE_S)
     # Letzte Sicherung: nur einfuegen, wenn das Ziel in diesem Augenblick
     # wirklich noch vorn ist - sonst ginge der Text an ein fremdes Fenster.
-    if _u32.GetForegroundWindow() != hwnd:
+    if _vorderes_fenster() != hwnd:
         log.warning("Fokus vor dem Einfuegen wieder verloren: %s", titel[:60])
         return False
     if not _strg_v():
@@ -680,3 +694,197 @@ def einfuegen(ziel: tuple | None, text: str) -> bool:
         return False
     log.info("Ergebnis eingefuegt in: %s", titel[:60])
     return True
+
+
+_chat_sperre = threading.Lock()
+
+
+def _chat_werkzeug() -> str:
+    if os.environ.get("XDG_SESSION_TYPE", "").lower() == "wayland" or (
+        os.environ.get("WAYLAND_DISPLAY") and os.environ.get("XDG_SESSION_TYPE") != "x11"
+    ):
+        raise RuntimeError("Wayland")
+    if not sys.platform.startswith("linux"):
+        raise RuntimeError("X11 unter Linux erforderlich")
+    werkzeug = shutil.which("xdotool")
+    if not werkzeug:
+        raise RuntimeError("xdotool fehlt")
+    return werkzeug
+
+
+def _chat_aufruf(werkzeug, *argumente, kein_treffer_ok=False) -> str:
+    ergebnis = subprocess.run(
+        [werkzeug, *map(str, argumente)], capture_output=True, text=True,
+        timeout=FOKUS_ZEITLIMIT_S, check=False,
+    )
+    if kein_treffer_ok and ergebnis.returncode == 1 and not ergebnis.stderr.strip():
+        return ""
+    ergebnis.check_returncode()
+    return ergebnis.stdout.strip()
+
+
+def _chat_ziel(werkzeug: str, aktiv: int) -> int | None:
+    if __package__:
+        from .pfade import einstellungen_lesen
+    else:
+        from pfade import einstellungen_lesen
+
+    muster = (os.environ.get("CWB_CHAT_FENSTER")
+              or einstellungen_lesen().get("chat_fenster_titel") or "Claude")
+    ausgabe = _chat_aufruf(werkzeug, "search", "--name", muster, kein_treffer_ok=True)
+    treffer = []
+    for nummer in dict.fromkeys(ausgabe.split()):
+        if not nummer.isdecimal():
+            continue
+        try:
+            pid = int(_chat_aufruf(werkzeug, "getwindowpid", nummer))
+        except (subprocess.CalledProcessError, ValueError):
+            # Fenster ohne verifizierbare PID koennen zu CWB gehoeren.
+            continue
+        if pid > 0 and pid != _eigene_pid_holen():
+            treffer.append(int(nummer))
+
+    if aktiv in treffer:
+        return aktiv
+    letztes = _letztes_fremd
+    if letztes and letztes[0] in treffer:
+        return letztes[0]
+    if len(treffer) > 1:
+        xprop = shutil.which("xprop")
+        if xprop:
+            try:
+                stapel = _chat_aufruf(xprop, "-root", "_NET_CLIENT_LIST_STACKING")
+                # EWMH liefert die Fenster von unten nach oben. Bei einem
+                # WM, der beim Aktivieren anhebt, entspricht das der Fokusfolge.
+                for nummer in reversed(stapel.partition("#")[2].split(",")):
+                    hwnd = int(nummer.strip(), 16)
+                    if hwnd in treffer:
+                        return hwnd
+            except (OSError, subprocess.SubprocessError, ValueError):
+                pass
+    return treffer[0] if treffer else None
+
+
+def chat_fenster_finden() -> int | None:
+    """Sucht das Chat-Fenster per Titel. Aus einem eigenen Faden aufrufen."""
+    try:
+        werkzeug = _chat_werkzeug()
+        aktiv = int(_chat_aufruf(werkzeug, "getactivewindow"))
+        return _chat_ziel(werkzeug, aktiv)
+    except Exception:
+        return None
+
+
+def _chat_zwischenablage(aktion):
+    """Fuehrt einen kurzen Clipboard-Zugriff im Qt-Hauptfaden aus."""
+    app = QGuiApplication.instance()
+    if app is None:
+        raise RuntimeError("Qt-Zwischenablage fehlt")
+    ergebnis = Future()
+
+    def ausfuehren():
+        if ergebnis.set_running_or_notify_cancel():
+            try:
+                ergebnis.set_result(aktion(app.clipboard()))
+            except Exception as fehler:
+                ergebnis.set_exception(fehler)
+
+    QTimer.singleShot(0, app, ausfuehren)
+    try:
+        return ergebnis.result(timeout=FOKUS_ZEITLIMIT_S)
+    finally:
+        ergebnis.cancel()
+
+
+def _chat_ablage_sichern(ablage):
+    quelle = ablage.mimeData()
+    if quelle is None:
+        return {}
+    return {formatname: quelle.data(formatname) for formatname in quelle.formats()}
+
+
+def _chat_ablage_wiederherstellen(ablage, inhalt):
+    if inhalt:
+        mime = QMimeData()
+        for formatname, daten in inhalt.items():
+            mime.setData(formatname, daten)
+        ablage.setMimeData(mime)
+    else:
+        ablage.clear()
+
+
+def chat_einfuegen(text: str, mit_enter: bool = True) -> bool:
+    """Fuegt Text im Chat ein und stellt Fokus und Zwischenablage wieder her.
+
+    Aus einem eigenen Faden aufrufen. Die laufende Qt-Ereignisschleife muss
+    im Hauptfaden Clipboard-Zugriffe bearbeiten koennen. Fehlergruende
+    stehen im Debug-Log.
+    """
+    if not _chat_sperre.acquire(blocking=False):
+        log.debug("Chat-Einfuegen laeuft bereits")
+        return False
+    grund = "xdotool oder X11 nicht verfuegbar"
+    try:
+        try:
+            werkzeug = _chat_werkzeug()
+        except RuntimeError as fehler:
+            log.debug("Chat-Einfuegen: %s", fehler)
+            return False
+        grund = "Aktives Fenster nicht lesbar"
+        vorher = int(_chat_aufruf(werkzeug, "getactivewindow"))
+        if vorher <= 0:
+            raise RuntimeError(grund)
+        grund = "kein Chat-Fenster gefunden"
+        ziel = _chat_ziel(werkzeug, vorher)
+        if ziel is None:
+            raise RuntimeError(grund)
+        grund = "Zwischenablage nicht lesbar"
+        inhalt = _chat_zwischenablage(_chat_ablage_sichern)
+
+        def fokus_pruefen():
+            if int(_chat_aufruf(werkzeug, "getactivewindow")) != ziel:
+                raise RuntimeError("Chat-Fokus verloren")
+
+        def text_setzen(ablage):
+            ablage.setText(text)
+            if ablage.text() != text:
+                raise RuntimeError("Zwischenablage nicht beschreibbar")
+
+        ablage_geaendert = False
+        abschlussfehler = False
+        try:
+            grund = "Chat-Fenster nicht aktivierbar"
+            if ziel != vorher:
+                _chat_aufruf(werkzeug, "windowactivate", "--sync", ziel)
+            grund = "Zwischenablage nicht beschreibbar"
+            ablage_geaendert = True
+            _chat_zwischenablage(text_setzen)
+            grund = "Strg+V fehlgeschlagen oder Chat-Fokus verloren"
+            fokus_pruefen()
+            _chat_aufruf(werkzeug, "key", "--clearmodifiers", "ctrl+v")
+            # X11 stellt die Tasten asynchron zu. Der Browser braucht Zeit,
+            # um die Zwischenablage anzufordern und den Text einzusetzen.
+            time.sleep(EINFUEGE_RUHE_S)
+            if mit_enter:
+                grund = "Enter fehlgeschlagen oder Chat-Fokus verloren"
+                fokus_pruefen()
+                _chat_aufruf(werkzeug, "key", "--clearmodifiers", "Return")
+        finally:
+            try:
+                if ziel != vorher or int(_chat_aufruf(werkzeug, "getactivewindow")) != vorher:
+                    _chat_aufruf(werkzeug, "windowactivate", "--sync", vorher)
+            except Exception:
+                log.debug("Chat-Einfuegen: Vorheriges Fenster nicht aktivierbar")
+                abschlussfehler = True
+            try:
+                if ablage_geaendert:
+                    _chat_zwischenablage(lambda ablage: _chat_ablage_wiederherstellen(ablage, inhalt))
+            except Exception:
+                log.debug("Chat-Einfuegen: Zwischenablage nicht wiederherstellbar")
+                abschlussfehler = True
+        return not abschlussfehler
+    except Exception:
+        log.debug("Chat-Einfuegen: %s", grund)
+        return False
+    finally:
+        _chat_sperre.release()

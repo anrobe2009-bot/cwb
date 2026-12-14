@@ -17,16 +17,20 @@ Projektordner und Skill-Ordner werden beim ersten Start gefragt
 
     "pfade": {
       "projektwurzel": "D:/Arbeit",
-      "skills":        "C:/Users/Name/.claude/skills"
+      "skills":        "~/.claude/skills"
     }
 
 Fehlt ein Schluessel ganz, gilt der Vorschlag.
 """
 
+import copy
 import json
 import logging
+import os
+import shutil
 import sys
 import tempfile
+import threading
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
@@ -36,15 +40,18 @@ except ImportError:
     import datenordner as _datenordner
 
 CWB_WURZEL = Path(__file__).resolve().parent.parent
-EINSTELLUNGEN_DATEI = CWB_WURZEL / "einstellungen.json"
-LOG_DATEI = CWB_WURZEL / "cwb_fehler.log"
-# Der C-Stapel harter Abbrueche (faulthandler) liegt seit der Absturzsicherheit
-# als crash.log im Datenordner (core/absturzschutz.py, CRASH_DATEI).
+EINSTELLUNGEN_DATEI = _datenordner.einstellungsordner() / "einstellungen.json"
+LOG_DATEI = _datenordner.datenordner() / "cwb_fehler.log"
+# Block 424: faulthandler (core/fenster.py main()) schreibt hier den
+# C-Stapel eines harten Abbruchs hinein, den logging nie erreicht - etwa
+# ein Qt-qFatal() oder ein Segfault. Eigene Datei statt cwb_fehler.log,
+# weil faulthandler ohne Formatierung roh in das offene Handle schreibt.
+ABSTURZ_DATEI = _datenordner.datenordner() / "cwb_absturz.log"
 
 # Einzige Stelle, an der die Versionsnummer steht - Fenstertitel, Einstellungen,
 # Hilfe (F1) und der Start-Logeintrag lesen sie von hier. Wie sie kuenftig
 # steigt, steht in CLAUDE.md unter "Versionsnummer".
-VERSION = "1.27.0"
+VERSION = "1.11.3"
 
 # Das Log waechst sonst unbegrenzt. Ist die Datei voll, wandert sie nach
 # cwb_fehler.log.1, die aelteren rutschen nach; alles jenseits der dritten
@@ -103,6 +110,7 @@ def log_einrichten() -> None:
     for vorhanden in wurzel.handlers:
         if getattr(vorhanden, "_cwb_log", False):
             return
+    LOG_DATEI.parent.mkdir(parents=True, exist_ok=True)
     schreiber = _SicheresRotierendesLog(
         str(LOG_DATEI),
         maxBytes=LOG_GROESSE,
@@ -130,25 +138,126 @@ FREIGABEN_SCHLUESSEL = "freigaben"
 # Module ohne Oberflaeche sie lesen koennen.
 # ---------------------------------------------------------------------------
 
-def einstellungen_lesen() -> dict:
-    """Liest einstellungen.json. Fehlt sie oder ist sie kaputt: leer."""
-    try:
-        werte = json.loads(EINSTELLUNGEN_DATEI.read_text(encoding="utf-8"))
-    except (OSError, ValueError) as fehler:
-        log.info("einstellungen.json nicht lesbar: %s", fehler)
-        return {}
-    return werte if isinstance(werte, dict) else {}
+class _Einstellungen(dict):
+    """Was `einstellungen_lesen` liefert: ein normales Wörterbuch, das sich
+    merkt, wie die Datei beim Lesen aussah (`_basis`). Daran erkennt
+    `einstellungen_schreiben`, welche Schlüssel der Aufrufer wirklich
+    geändert hat, und schreibt nur diese - nie den ganzen alten Stand."""
+
+    _basis: dict | None = None
+    _lesefehler: bool = False
 
 
-def einstellungen_schreiben(werte: dict) -> None:
-    """Schreibt einstellungen.json. Scheitert das, läuft CWB trotzdem weiter."""
+_SCHREIBSPERRE = threading.Lock()
+
+
+def _datei_frisch_lesen() -> tuple[dict | None, str]:
+    """(Inhalt, Fehler). Fehlende oder leere Datei: ({}, ""). Kaputte oder
+    unlesbare Datei: (None, Grund) - dann darf nichts geschrieben werden."""
     try:
-        EINSTELLUNGEN_DATEI.write_text(
-            json.dumps(werte, ensure_ascii=False, indent=2) + chr(10),
-            encoding="utf-8",
-        )
+        text = EINSTELLUNGEN_DATEI.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return {}, ""
     except OSError as fehler:
-        log.error("einstellungen.json nicht schreibbar: %s", fehler)
+        return None, f"nicht lesbar ({type(fehler).__name__})"
+    if not text.strip():
+        return {}, ""
+    try:
+        inhalt = json.loads(text)
+    except ValueError as fehler:
+        return None, f"kein gültiges JSON ({fehler})"
+    if not isinstance(inhalt, dict):
+        return None, "kein Wörterbuch"
+    return inhalt, ""
+
+
+def einstellungen_lesen() -> dict:
+    """Liest einstellungen.json. Fehlt sie oder ist sie kaputt: leer (dann
+    gelten die Standardwerte; geschrieben wird in diesem Fall nie, siehe
+    `einstellungen_schreiben`)."""
+    ergebnis = _Einstellungen()
+    inhalt, fehler = _datei_frisch_lesen()
+    if inhalt is None:
+        log.warning("einstellungen.json nicht lesbar: %s", fehler)
+        ergebnis._lesefehler = True
+        ergebnis._basis = {}
+        return ergebnis
+    ergebnis.update(inhalt)
+    ergebnis._basis = copy.deepcopy(inhalt)
+    return ergebnis
+
+
+def einstellungen_schreiben(werte: dict) -> bool:
+    """Schreibt einstellungen.json und liefert, ob es gelang. Scheitert das,
+    läuft CWB trotzdem weiter.
+
+    Vor jedem Schreiben wird die Datei frisch gelesen; gesetzt werden nur die
+    Schlüssel, die sich gegenüber dem Stand beim Lesen geändert haben, alle
+    anderen behalten den Wert aus der Datei (Läufe überschreiben sich nicht
+    mehr gegenseitig). `werte` ohne Merkstand (ein selbst gebautes
+    Wörterbuch) wird Schlüssel für Schlüssel über die Datei gelegt, nichts
+    wird gelöscht. Ist die Datei kaputt, wird NICHT geschrieben, denn sonst
+    gingen alle Werte verloren. Geschrieben wird über eine Temp-Datei und
+    Umbenennen."""
+    with _SCHREIBSPERRE:
+        aktuell, fehler = _datei_frisch_lesen()
+        if aktuell is None:
+            log.error("einstellungen.json NICHT geschrieben, Datei %s", fehler)
+            return False
+        basis = getattr(werte, "_basis", None)
+        neu = copy.deepcopy(aktuell)
+        if basis is None:
+            neu.update(copy.deepcopy(dict(werte)))
+        else:
+            for schluessel, wert in werte.items():
+                if schluessel not in basis or basis[schluessel] != wert:
+                    neu[schluessel] = copy.deepcopy(wert)
+            for schluessel in basis:
+                if schluessel not in werte:
+                    neu.pop(schluessel, None)
+        temp = None
+        try:
+            EINSTELLUNGEN_DATEI.parent.mkdir(parents=True, exist_ok=True)
+            kennung, temp = tempfile.mkstemp(
+                prefix=EINSTELLUNGEN_DATEI.name + ".", suffix=".tmp",
+                dir=str(EINSTELLUNGEN_DATEI.parent))
+            with os.fdopen(kennung, "w", encoding="utf-8") as datei:
+                datei.write(json.dumps(neu, ensure_ascii=False, indent=2) + chr(10))
+                datei.flush()
+                os.fsync(datei.fileno())
+            try:
+                shutil.copymode(EINSTELLUNGEN_DATEI, temp)
+            except OSError:
+                pass
+            os.replace(temp, EINSTELLUNGEN_DATEI)
+            temp = None
+        except OSError as fehler:
+            log.error("einstellungen.json nicht schreibbar: %s", fehler)
+            return False
+        finally:
+            if temp is not None:
+                try:
+                    os.unlink(temp)
+                except OSError:
+                    pass
+        if isinstance(werte, _Einstellungen):
+            werte.clear()
+            werte.update(copy.deepcopy(neu))
+            werte._basis = copy.deepcopy(neu)
+        return True
+
+
+# Die Brücke muss ausdrücklich aktiviert werden.
+BRUECKE_SCHLUESSEL = "bruecke_aktiv"
+BRUECKE_STANDARD = False
+
+
+def bruecke_aktiv_lesen(werte: dict | None = None) -> bool:
+    """Ob die Brücke laufen soll. Ohne `werte` wird die Datei frisch gelesen."""
+    if werte is None:
+        werte = einstellungen_lesen()
+    wert = werte.get(BRUECKE_SCHLUESSEL, BRUECKE_STANDARD)
+    return BRUECKE_STANDARD if wert is None else bool(wert)
 
 
 # ---------------------------------------------------------------------------
@@ -186,7 +295,7 @@ def pfad_merken(schluessel: str, pfad: Path | str | None) -> None:
 def projektwurzel_vorschlag() -> Path:
     """Der Ordner über dem CWB-Ordner. Dort liegen die Projekte üblicherweise
     nebeneinander, CWB selbst ist eines davon."""
-    return CWB_WURZEL.parent
+    return Path.home() / "CWB-Projekte"
 
 
 def projektwurzel() -> Path | None:
@@ -194,7 +303,7 @@ def projektwurzel() -> Path | None:
     Projektliste aufbauen - dann wird beim Start danach gefragt."""
     gemerkt = _pfad_gemerkt(PROJEKTWURZEL)
     if gemerkt:
-        return Path(gemerkt)
+        return Path(gemerkt).expanduser()
     return None
 
 
@@ -214,7 +323,7 @@ def skill_ordner() -> Path:
     bleibt die Skill-Liste leer - gebrochen wird nichts."""
     gemerkt = _pfad_gemerkt(SKILLS)
     if gemerkt:
-        return Path(gemerkt)
+        return Path(gemerkt).expanduser()
     return skill_ordner_vorschlag()
 
 
@@ -297,7 +406,7 @@ WAECHTER_SPERR_DATEI = DATENORDNER / "waechter.pid"
 
 # -- Leitstand -----------------------------------------------------------------
 # Block 72 (siehe wissen/plan_leitstand.md, core/leitstand.py): nachts oder wenn
-# der Nutzer nicht da ist, uebernimmt Gemini die Rolle der KI im Chat, die nicht
+# niemand da ist, uebernimmt Gemini die Rolle der KI im Chat, die nicht
 # selbststaendig auf Berichte reagieren darf. Der Schluessel liegt wie beim
 # PC-Token der Bruecke im Datenordner, nie in Git, nie geloggt. Der
 # Zustand (Zaehler der Nacht, Wiederholungen je Schritt, Haltepunkte) liegt
@@ -319,7 +428,7 @@ LEITSTAND_ZUSTAND_DATEI = DATENORDNER / "leitstand_zustand.json"
 #
 # Optional ein Feld "aliase" (Liste von Zeichenketten), z.B.
 #
-#   {"name": "Mein und Projekt", "pfad": "C:/Projekte/MeinProjekt",
+#   {"name": "Mein grosses Projekt", "pfad": "C:/Beispielprojekt",
 #    "aliase": ["mein-projekt", "Mein & Projekt"]}
 #
 # core/eingangsordner.py (Block 70, Teil C, projekt_gleichwertig) nutzt das,
@@ -385,7 +494,7 @@ def zusatzprojekt_entfernen(name: str) -> None:
 # Freigabe unveraendert weiter (core/sicherheit.py).
 #
 #   "freigaben": [
-#     {"name": "Skill-Ordner", "pfad": "C:/Users/Name/.claude/skills"}
+#     {"name": "Skill-Ordner", "pfad": "~/.claude/skills"}
 #   ]
 #
 # Fehlt der Schluessel ganz - beim allerersten Aufruf - wird er mit den drei
@@ -399,74 +508,21 @@ def freigaben_vorgaben() -> list[dict]:
         {"name": "Skill-Ordner", "pfad": str(Path.home() / ".claude" / "skills")},
         {"name": "Claude-Temp-Ordner", "pfad": str(Path(tempfile.gettempdir()) / "claude")},
         {"name": "cwb-werkzeuge", "pfad": str(Path.home() / ".cwb-werkzeuge")},
-    ] + linux_freigaben()
-
-
-# Schluessel in einstellungen.json: die Linux-Freigaben wurden einmal in die
-# bestehende Liste uebernommen. Danach laesst sich jeder Eintrag in F12 wieder
-# entfernen, ohne dass er von selbst zurueckkommt.
-LINUX_FREIGABEN_MARKE = "freigaben_linux_stand"
-
-
-def linux_freigaben() -> list[dict]:
-    """Home des Benutzers, /tmp, /media/<Benutzer> und /mnt - nur unter Linux.
-    Nichts ist fest eingetragen, alles wird aus der Umgebung gebildet. Die
-    Sperrliste fuer Zugangsdaten und die harten Ordnersperren in
-    core/sicherheit.py gelten in diesen Ordnern unveraendert weiter."""
-    if sys.platform == "win32":
-        return []
-    home = Path.home()
-    return [
-        {"name": "Home", "pfad": str(home)},
-        {"name": "tmp", "pfad": "/tmp"},
-        {"name": "media", "pfad": str(Path("/media") / (home.name or "root"))},
-        {"name": "mnt", "pfad": "/mnt"},
     ]
-
-
-def freigaben_linux_ergaenzen(liste: list[dict]) -> list[dict]:
-    """Haengt die Linux-Freigaben an, die noch fehlen (Vergleich ueber den
-    aufgeloesten Pfad, ohne Duplikate), und legt ~/.cwb-werkzeuge an, falls
-    es fehlt. Gibt die ergaenzte Liste zurueck."""
-    vorhanden = {_freigabe_vereinheitlicht(e["pfad"]) for e in liste}
-    ergebnis = list(liste)
-    for eintrag in linux_freigaben():
-        schluessel = _freigabe_vereinheitlicht(eintrag["pfad"])
-        if schluessel not in vorhanden:
-            vorhanden.add(schluessel)
-            ergebnis.append(eintrag)
-    if sys.platform != "win32":
-        try:
-            (Path.home() / ".cwb-werkzeuge").mkdir(exist_ok=True)
-        except OSError as fehler:
-            log.error("~/.cwb-werkzeuge nicht anlegbar: %s", fehler)
-    return ergebnis
 
 
 def freigaben_lesen() -> list[dict]:
     """Die gepflegte Freigabenliste. Fehlt der Schluessel ganz, wird er mit
     den Voreintraegen gefuellt; ungueltige Eintraege (ohne Pfad) werden
-    stillschweigend uebergangen. Einmalig (Marke LINUX_FREIGABEN_MARKE) werden
-    die Linux-Freigaben in eine bestehende Liste uebernommen."""
+    stillschweigend uebergangen."""
     werte = einstellungen_lesen()
     liste = werte.get(FREIGABEN_SCHLUESSEL)
     if liste is None:
-        vorgaben = freigaben_linux_ergaenzen(freigaben_vorgaben())
-        werte[FREIGABEN_SCHLUESSEL] = vorgaben
-        werte[LINUX_FREIGABEN_MARKE] = 1
-        einstellungen_schreiben(werte)
+        vorgaben = freigaben_vorgaben()
+        freigaben_schreiben(vorgaben)
         return vorgaben
     if not isinstance(liste, list):
         return []
-    if sys.platform != "win32" and not werte.get(LINUX_FREIGABEN_MARKE):
-        gueltig = [e for e in liste if isinstance(e, dict) and str(e.get("pfad", "")).strip()]
-        neu = freigaben_linux_ergaenzen(gueltig)[len(gueltig):]
-        if neu:
-            log.info("Linux-Freigaben ergaenzt: %d neu", len(neu))
-        liste = liste + neu
-        werte[FREIGABEN_SCHLUESSEL] = liste
-        werte[LINUX_FREIGABEN_MARKE] = 1
-        einstellungen_schreiben(werte)
     ergebnis = []
     for eintrag in liste:
         if not isinstance(eintrag, dict):

@@ -11,6 +11,7 @@ CWB. Deshalb darf hier nichts von core/ abhaengen.
 
 Die Daten liegen nicht mehr im Programmordner, sondern unter
 %LOCALAPPDATA%\\CWB (also C:\\Users\\Name\\AppData\\Local\\CWB):
+Unter Linux: $XDG_DATA_HOME/cwb, sonst ~/.local/share/cwb.
 
     CWB/
       memory_hub/memory.db      Gedaechtnis ueber alle Projekte
@@ -59,16 +60,79 @@ UMGEZOGEN_ENDUNG = ".umgezogen"
 
 
 def datenordner() -> Path:
-    """%LOCALAPPDATA%\\CWB. Fehlt die Umgebungsvariable (fremde Shell,
-    Dienstkonto), wird der uebliche Ort im Benutzerordner genommen."""
-    if sys.platform != "win32":
-        # Linux: XDG-Datenordner (~/.local/share/CWB)
-        xdg = os.environ.get("XDG_DATA_HOME", "").strip()
-        return (Path(xdg) if xdg else Path.home() / ".local" / "share") / PROGRAMM_NAME
+    """Plattformgerechter Datenordner; unter Linux bei Bedarf angelegt.
+
+    Leere oder relative XDG-Pfade gelten nicht als Datenbasis.
+    Unter Windows bleibt der bisherige LOCALAPPDATA-Rueckfall erhalten.
+    """
+    if sys.platform.startswith("linux"):
+        basis = os.environ.get("XDG_DATA_HOME", "").strip()
+        wurzel = Path(basis) if basis and Path(basis).is_absolute() else (
+            Path.home() / ".local" / "share"
+        )
+        ordner = wurzel / "cwb-public"
+        try:
+            ordner.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            log.exception("Datenordner konnte nicht angelegt werden: %s", ordner)
+            raise
+        return ordner
     basis = os.environ.get("LOCALAPPDATA", "").strip()
     if basis:
         return Path(basis) / PROGRAMM_NAME
     return Path.home() / "AppData" / "Local" / PROGRAMM_NAME
+
+
+def einstellungsordner() -> Path:
+    """Linux-Konfiguration nach XDG, Windows-Konfiguration im Datenordner."""
+    if sys.platform == "win32":
+        return datenordner()
+    if not sys.platform.startswith("linux"):
+        return CWB_WURZEL
+    basis = os.environ.get("XDG_CONFIG_HOME", "").strip()
+    wurzel = Path(basis) if basis and Path(basis).is_absolute() else (
+        Path.home() / ".config"
+    )
+    ordner = wurzel / "cwb"
+    try:
+        ordner.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        log.exception("Einstellungsordner konnte nicht angelegt werden: %s", ordner)
+        raise
+    return ordner
+
+
+def laufzeitordner() -> Path:
+    """Ablage für lokale CWB-Dateien neben den gebündelten Ressourcen."""
+    return datenordner() if sys.platform == "win32" else CWB_WURZEL
+
+
+def _datei_uebernehmen(quelle: Path, ziel: Path) -> None:
+    try:
+        if ziel.exists() or not quelle.is_file():
+            return
+        inhalt = quelle.read_bytes()
+        ziel.parent.mkdir(parents=True, exist_ok=True)
+        with ziel.open("xb") as datei:
+            datei.write(inhalt)
+    except FileExistsError:
+        pass
+    except OSError as fehler:
+        log.warning("Datei nicht übernommen: %s (%s)", quelle, fehler)
+
+
+def windows_dateien_uebernehmen() -> None:
+    """Übernimmt Einstellungen und Audio aus der Programmauslieferung."""
+    ziel = datenordner()
+    _datei_uebernehmen(CWB_WURZEL / "einstellungen.json", ziel / "einstellungen.json")
+    roaming = os.environ.get("APPDATA", "").strip()
+    if roaming:
+        _datei_uebernehmen(
+            Path(roaming) / PROGRAMM_NAME / "einstellungen.json", ziel / "einstellungen.json"
+        )
+    for ordner, muster in ((".stimmen", "*.mp3"), (".toene", "*.wav")):
+        for quelle in (CWB_WURZEL / ordner).glob(muster):
+            _datei_uebernehmen(quelle, ziel / ordner / quelle.name)
 
 
 def hub_datenbank() -> Path:
@@ -240,17 +304,35 @@ def _als_umgezogen_markieren(datei: Path) -> None:
 
 
 def daten_umziehen() -> None:
-    """Holt alte Bestaende aus dem Programmordner nach %LOCALAPPDATA%\\CWB.
+    """Holt alte Bestaende aus dem Programmordner in den Datenordner.
     Mehrfacher Aufruf ist harmlos. Ein Fehler wird gemeldet, bricht aber
     den Aufrufer nicht ab - lieber laeuft CWB mit leerem Gedaechtnis, als
     gar nicht."""
     try:
         datenordner().mkdir(parents=True, exist_ok=True)
+        if sys.platform == "win32":
+            windows_dateien_uebernehmen()
+            return
+        if sys.platform.startswith("linux"):
+            # Linux uebernimmt nur Kopien. Vorhandene Projektbestände bleiben.
+            for name in (".toene", ".stimmen", "CWB"):
+                alt = CWB_WURZEL / name
+                if alt.exists():
+                    log.warning("Alter Bestand bleibt unveraendert im Projektordner: %s", alt)
+            ziel = hub_datenbank()
+            if ALT_HUB_DATENBANK.is_file() and not ziel.exists():
+                _gedaechtnis_kopieren(ALT_HUB_DATENBANK, ziel)
+            _index_kopieren(ALT_INDEX_ORDNER, index_datenordner())
+            alt = CWB_WURZEL / "einstellungen.json"
+            neu = einstellungsordner() / "einstellungen.json"
+            if alt.is_file() and not neu.exists():
+                shutil.copy2(alt, neu)
+            return
         _datenbank_umziehen(ALT_HUB_DATENBANK, hub_datenbank())
         for name in INDEX_UNTERORDNER:
             _ordner_umziehen(ALT_INDEX_ORDNER / name, index_datenordner() / name)
     except Exception as fehler:  # noqa: BLE001
-        log.error("Datenumzug nach %s fehlgeschlagen: %s", datenordner(), fehler, exc_info=True)
+        log.error("Datenumzug fehlgeschlagen: %s", fehler, exc_info=True)
 
 
 # ---------------------------------------------------------------------------
@@ -322,8 +404,13 @@ def _uebernahme_kandidaten() -> list[Path]:
     """Ordner, die nach der bekannten CWB-Aufteilung durchsucht werden
     (memory_hub/, index/, einstellungen.json). Bewusst kurz: die Suche darf
     den Start nicht spuerbar verzoegern."""
+    if sys.platform.startswith("linux"):
+        # Programmordner wird bereits durch daten_umziehen uebernommen.
+        # Keine Windows-Rechnersuche und kein Zugriff auf Zugangskonfiguration.
+        return []
     kandidaten = _kandidaten_aus_claude_konfig()
-    roaming = os.environ.get("APPDATA", "").strip()
+    # Roaming ist ausschliesslich ein alter Windows-Ablageort.
+    roaming = "" if sys.platform.startswith("linux") else os.environ.get("APPDATA", "").strip()
     if roaming:
         kandidaten.append(Path(roaming) / PROGRAMM_NAME)
     eigener = CWB_WURZEL.resolve()
@@ -403,6 +490,8 @@ def erstuebernahme(einstellungen_datei: Path) -> Uebernahme | None:
     nicht der erste Start, Datenordner schon gefuellt, oder nichts gefunden.
     Alles davon ist kein Fehler; ein fremder Empfaenger landet immer hier.
     Ein Fehler beim Kopieren wird geloggt und bricht den Start nicht ab."""
+    if sys.platform == "win32":
+        return None  # Einstellungen wurden bereits in daten_umziehen übernommen.
     marker = datenordner() / UEBERNAHME_MARKER_NAME
     if marker.exists():
         return None

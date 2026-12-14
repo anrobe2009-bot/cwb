@@ -16,14 +16,15 @@ os.environ.setdefault("MKL_NUM_THREADS", "1")
 os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
 os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
 
-try:
-    import chromadb
-    from chromadb.utils.embedding_functions import SentenceTransformerEmbeddingFunction
-except ImportError:
-    raise SystemExit("chromadb nicht installiert. Bitte: pip install -r requirements.txt")
 
 WURZEL = Path(__file__).resolve().parent
-LOG_DATEI = WURZEL / "index_fehler.log"
+sys.path.insert(0, str(WURZEL.parent))
+from core import datenordner as _datenordner  # noqa: E402
+
+
+LOG_DATEI = (
+    _datenordner.index_datenordner() if sys.platform == "win32" else WURZEL
+) / "index_fehler.log"
 LOG_GROESSE = 500 * 1024
 LOG_SICHERUNGEN = 3
 LOG_FORM = "%(asctime)s | %(levelname)-8s | %(name)s | %(message)s"
@@ -36,6 +37,8 @@ def log_einrichten() -> None:
     for vorhanden in wurzel.handlers:
         if getattr(vorhanden, "_ci_log", False):
             return
+    if sys.platform == "win32":
+        LOG_DATEI.parent.mkdir(parents=True, exist_ok=True)
     schreiber = RotatingFileHandler(
         str(LOG_DATEI),
         maxBytes=LOG_GROESSE,
@@ -79,6 +82,7 @@ SKIP_DIRS = {
     "target", ".idea", ".vs", ".vscode", ".gradle", "gradle", ".kotlin",
     "graphify-out", ".codegraph",
     ".cwb", ".ablage", ".stimmen", ".toene", ".git_alt", "_backup", "sicherung",
+    ".cwb_sicherung", "_hoerprobe", "Berichte",
 }
 
 # JSON-Unterordner, die erfahrungsgemaess Daten statt Code enthalten (z.B.
@@ -93,12 +97,21 @@ DATEN_DATEI_MUSTER = re.compile(r"(rezept|fibel)", re.IGNORECASE)
 # ueberlebt. Den Ort kennt core/datenordner.py (frei von Qt und Log-
 # Einrichtung, damit auch der MCP-Server es aus jeder Sitzung laden kann).
 # Alte Bestaende aus index/ holt daten_umziehen() einmalig herueber.
-sys.path.insert(0, str(WURZEL.parent))
-from core import datenordner as _datenordner  # noqa: E402
-
 _datenordner.daten_umziehen()
 _DATEN = _datenordner.index_datenordner()
-_CHROMA_DIR = _DATEN / "chroma_db"
+
+
+def _chroma_ordner() -> Path:
+    vorgabe = os.environ.get("CWB_INDEX_ORDNER")
+    if vorgabe is not None:
+        pfad, quelle = Path(vorgabe), "CWB_INDEX_ORDNER"
+    else:
+        pfad, quelle = _DATEN / "chroma_db", "Standard-Datenordner"
+    log.info("Chroma-Datenbank (%s): %s", quelle, pfad)
+    return pfad
+
+
+_CHROMA_DIR = _chroma_ordner()
 _MANIFEST_DIR = _DATEN / "manifeste"
 _LOCK_DATEI = _DATEN / ".sperre"
 
@@ -177,6 +190,8 @@ def _schreibsperre():
 
 
 def _embedding_fn():
+    from chromadb.utils.embedding_functions import SentenceTransformerEmbeddingFunction
+
     return SentenceTransformerEmbeddingFunction(
         model_name=EMBEDDING_MODEL,
         trust_remote_code=False,
@@ -194,11 +209,20 @@ def _safe_name(project_path: str) -> str:
 
 
 def get_collection(project_path: str):
-    _CHROMA_DIR.mkdir(parents=True, exist_ok=True)
-    client = chromadb.PersistentClient(path=str(_CHROMA_DIR))
+    if sys.platform == "win32":
+        raise RuntimeError("Unter Windows ist der Code-Index ausgeschaltet.")
+    try:
+        import chromadb
+
+        _CHROMA_DIR.mkdir(parents=True, exist_ok=True)
+        client = chromadb.PersistentClient(path=str(_CHROMA_DIR))
+        embedding = _embedding_fn()
+    except ImportError as fehler:
+        log.warning("Optionale Pakete für den Code-Index fehlen: %s", fehler)
+        raise
     return client.get_or_create_collection(
         name=_safe_name(project_path),
-        embedding_function=_embedding_fn(),
+        embedding_function=embedding,
         metadata={"hnsw:space": "cosine"},
     )
 
@@ -213,6 +237,9 @@ def should_index(path: Path, projekt_wurzel: Path | None = None) -> bool:
     if name.startswith("backup_") or name.startswith("fix_"):
         return False
     if re.match(r"^bak\d*$", path.suffix.lstrip(".").lower()):
+        return False
+    # Sicherungsdateien wie Foo.kt.bak_20261102_1810, Foo.bak_x oder Foo.kt.bak
+    if re.search(r"\.bak", name.lower()):
         return False
     if re.search(r"_backup_\d{6,}", name.lower()):
         return False

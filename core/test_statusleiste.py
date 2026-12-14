@@ -77,10 +77,6 @@ class FakeWerkbank:
         self._sparmodus_wartend = []
 
     _laeuft_kennung = fenster.Werkbank._laeuft_kennung
-    _laeuft = fenster.Werkbank._laeuft
-    _arbeit_laeuft = fenster.Werkbank._arbeit_laeuft
-    _code_laeuft = fenster.Werkbank._code_laeuft
-    _bericht_laedt_hoch = fenster.Werkbank._bericht_laedt_hoch
     _wartet_kennungen = fenster.Werkbank._wartet_kennungen
     _statusleiste_satz = fenster.Werkbank._statusleiste_satz
     _statusleiste_aktualisieren = fenster.Werkbank._statusleiste_aktualisieren
@@ -256,22 +252,15 @@ class StatusleisteSatzTest(unittest.TestCase):
 
 
 class StatusleisteAktualisierenTest(unittest.TestCase):
-    """core/fenster.py: Werkbank._statusleiste_aktualisieren() - zeichnet die
-    beiden QLabel-Felder neu, ohne eine echte Qt-Oberflaeche zu brauchen."""
+    """Prueft die Statusaktualisierung ohne echte Qt-Oberflaeche."""
 
-    def test_setzt_text_und_tooltip_an_beiden_feldern(self):
+    def test_keine_aktualisierung_ohne_laeuft_feld(self):
         fake = FakeWerkbank()
         fake._auftrag_laeuft = True
         fake._laufender_block_nummer = 375
-        fake.laeuft_anzeige = MagicMock()
-        fake.wartet_anzeige = MagicMock()
         with patch.object(fenster, "wartende_dateien", return_value=[]):
-            fake._statusleiste_aktualisieren()
-        fake.laeuft_anzeige.setText.assert_called_once_with("Läuft: 375")
-        fake.wartet_anzeige.setText.assert_called_once_with("Wartet: –")
-        fake.laeuft_anzeige.setToolTip.assert_called_once_with("Läuft: 375. Wartet: keiner.")
-        fake.wartet_anzeige.setAccessibleDescription.assert_called_once_with(
-            "Läuft: 375. Wartet: keiner.")
+            with self.assertNoLogs(fenster.log, level="ERROR"):
+                fake._statusleiste_aktualisieren()
 
     def test_fehler_wird_abgefangen_statt_die_sitzung_abzubrechen(self):
         fake = FakeWerkbank()

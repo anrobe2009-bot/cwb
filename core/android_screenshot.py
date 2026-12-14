@@ -1,22 +1,22 @@
 """
 CWB - Code Workbench
 Android-Screenshot vom verbundenen Geraet holen. `adb exec-out screencap -p`
-liefert die rohen PNG-Bytes - das laeuft beim Nutzer seit Stunden
+liefert die rohen PNG-Bytes - das laeuft hier seit Stunden
 zuverlaessig und ist in jeder Variante gleich (_screenshot_holen).
 
-Zwei Wege, das fertige Bild danach zum Nutzer zu bringen:
+Zwei Wege, das fertige Bild danach zu dir zu bringen:
 
 VARIANTE A - fester Platz im Downloads-Ordner (Standard). Die Datei landet
 immer unter demselben Namen im Downloads-Ordner des Nutzers und wird jedes
 Mal ueberschrieben - der Datei-Dialog jedes Chat-Programms schaut dort
-ohnehin zuerst nach, der Nutzer muss nie suchen. Kein Zwischenablage-Zugriff,
+ohnehin zuerst nach, man muss nie suchen. Kein Zwischenablage-Zugriff,
 also auch keine Blockade moeglich.
 
 VARIANTE B - Zwischenablage, mit angehaltenem Waechter. Legt nicht die
 Bilddaten selbst ab, sondern einen DATEIVERWEIS (CF_HDROP) auf die Datei im
 Downloads-Ordner - genau das, was der Windows-Explorer beim Kopieren einer
 Datei per Strg+C in die Zwischenablage legt. Das war der entscheidende
-Unterschied: der Nutzer hat eine PNG-Datei im Explorer kopiert und per Strg+V
+Unterschied: Wer CWB benutzt, hat eine PNG-Datei im Explorer kopiert und per Strg+V
 sofort im Chatfenster einfuegen koennen, waehrend dasselbe Chatfenster
 Bilddaten (CF_BITMAP/CF_DIB) aus einem frueheren Anlauf dieses Skripts nicht
 annahm. Die Datei muss dafuer dauerhaft auf der Platte liegen, nicht nur
@@ -61,7 +61,7 @@ offenen Projektordner, in dem diese Datei nicht liegt) ueber das
 Startskript mit absolutem Pfad in .cwb-werkzeuge, unabhaengig vom offenen
 Projekt:
 
-    #run# python %USERPROFILE%\\.cwb-werkzeuge\\android_screenshot.py
+    #run# python ~/.cwb-werkzeuge/android_screenshot.py
 
 Fuer die Zwischenablage-Variante zusaetzlich "--zwischenablage" anhaengen.
 
@@ -110,14 +110,16 @@ WAECHTER_SCHLUESSEL = "ablage_waechter"
 def _screenshot_holen() -> bytes:
     """Holt den rohen PNG-Bildinhalt vom verbundenen Android-Geraet ueber
     adb. subprocess liefert stdout als Bytes ohne jede Textumwandlung."""
-    if shutil.which("adb") is None:
+    programm = str(Path(einstellungen_lesen().get("android_adb") or "adb").expanduser())
+    adb = shutil.which(programm)
+    if adb is None:
         raise RuntimeError(
             "adb wurde nicht gefunden. Android-Platform-Tools installieren "
             "und dem PATH hinzufuegen."
         )
     try:
         ergebnis = subprocess.run(
-            ["adb", "exec-out", "screencap", "-p"],
+            [adb, "exec-out", "screencap", "-p"],
             capture_output=True,
             timeout=ZEITLIMIT_S,
             check=False,
@@ -140,7 +142,7 @@ def _screenshot_holen() -> bytes:
 
 def _png_masse(png_daten: bytes) -> tuple[int, int]:
     """Liest Breite und Hoehe direkt aus dem IHDR-Chunk am Dateianfang -
-    ohne Bildbibliothek, nur fuer die Meldung an den Nutzer."""
+    ohne Bildbibliothek, nur fuer die Meldung an dich."""
     try:
         breite, hoehe = struct.unpack(">II", png_daten[16:24])
         return breite, hoehe
@@ -174,14 +176,8 @@ def _downloads_ordner() -> Path:
     """Ermittelt den echten Downloads-Ordner ueber SHGetKnownFolderPath -
     anders als HOME/Downloads bleibt das auch richtig, wenn Windows den
     Ordner auf einen anderen Platz umgeleitet hat."""
-    if sys.platform != "win32":
-        try:
-            ausgabe = subprocess.run(
-                ["xdg-user-dir", "DOWNLOAD"], capture_output=True, text=True, timeout=5
-            ).stdout.strip()
-        except (OSError, subprocess.SubprocessError):
-            ausgabe = ""
-        return Path(ausgabe) if ausgabe else Path.home() / "Downloads"
+    if sys.platform.startswith("linux"):
+        return Path.home() / "Downloads"
     pfad_zeiger = ctypes.c_wchar_p()
     rueckgabe = ctypes.windll.shell32.SHGetKnownFolderPath(
         ctypes.byref(_FOLDERID_DOWNLOADS), 0, None, ctypes.byref(pfad_zeiger)
@@ -196,9 +192,12 @@ def _downloads_ordner() -> Path:
 
 def _in_downloads_ablegen(png_daten: bytes) -> Path:
     """Schreibt die PNG-Bytes unter immer demselben Namen in den
-    Downloads-Ordner - vorhandene Datei wird ueberschrieben, der Nutzer muss
+    Downloads-Ordner - vorhandene Datei wird ueberschrieben, man muss
     nie suchen."""
-    ziel = _downloads_ordner() / DOWNLOADS_DATEINAME
+    benutzerordner = einstellungen_lesen().get("android_downloads")
+    ordner = Path(benutzerordner).expanduser() if benutzerordner else _downloads_ordner()
+    ordner.mkdir(parents=True, exist_ok=True)
+    ziel = ordner / DOWNLOADS_DATEINAME
     ziel.write_bytes(png_daten)
     return ziel
 
@@ -269,29 +268,6 @@ def _waechter_pausiert():
         log.info("Zwischenablage-Wächter-Schalter zurückgesetzt (%s)", vorher)
 
 
-def _bild_per_xclip_ablegen(pfad: str) -> bool:
-    """Linux: legt die PNG-Datei als image/png in die Zwischenablage und
-    liest die Formatliste zur Probe zurueck. xclip bleibt als Besitzer im
-    Hintergrund; deshalb keine Pipes, die auf sein Ende warten."""
-    try:
-        ergebnis = subprocess.run(
-            ["xclip", "-selection", "clipboard", "-t", "image/png", "-i", pfad],
-            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL, timeout=15, check=False,
-        )
-        if ergebnis.returncode != 0:
-            log.error("xclip meldet Fehlercode %s", ergebnis.returncode)
-            return False
-        formate = subprocess.run(
-            ["xclip", "-selection", "clipboard", "-t", "TARGETS", "-o"],
-            capture_output=True, text=True, timeout=15, check=False,
-        ).stdout
-    except (subprocess.TimeoutExpired, OSError) as fehler:
-        log.error("Zwischenablage per xclip fehlgeschlagen: %s", fehler)
-        return False
-    return "image/png" in formate
-
-
 def _datei_in_zwischenablage(pfad: str) -> bool:
     """Legt einen DATEIVERWEIS auf die fertige Bilddatei in die Windows-
     Zwischenablage - per eigenstaendigem PowerShell-Prozess, unabhaengig von
@@ -300,10 +276,7 @@ def _datei_in_zwischenablage(pfad: str) -> bool:
     (CF_BITMAP/CF_DIB) per Clipboard.SetImage(). SetFileDropList erwartet
     eine StringCollection, ruft intern ebenfalls SetDataObject(copy: true)
     auf - der Verweis bleibt daher auch nach Prozessende in der
-    Zwischenablage, solange die Datei selbst auf der Platte liegen bleibt.
-    Unter Linux liegt stattdessen das Bild (image/png) per xclip darin."""
-    if sys.platform != "win32":
-        return _bild_per_xclip_ablegen(pfad)
+    Zwischenablage, solange die Datei selbst auf der Platte liegen bleibt."""
     befehl = (
         "Add-Type -AssemblyName System.Windows.Forms; "
         "$dateien = New-Object System.Collections.Specialized.StringCollection; "

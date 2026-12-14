@@ -1,7 +1,6 @@
 """
 CWB - Code Workbench
-Leitstand (Block 72/73, siehe wissen/plan_leitstand.md): nachts oder wenn
-der Nutzer nicht da ist, uebernimmt dieses Modul die Rolle der KI im Chat, die
+Leitstand (Block 72/73, siehe wissen/plan_leitstand.md): nachts oder wenn niemand da ist, uebernimmt dieses Modul die Rolle der KI im Chat, die
 nicht selbststaendig auf Berichte reagieren darf - Chat und Claude Code
 bleiben unveraendert im Max-Abo.
 
@@ -69,9 +68,7 @@ try:
         einstellungen_lesen,
         log_einrichten,
     )
-    from . import notaus_pause
 except ImportError:
-    import notaus_pause
     from pfade import (
         LEITSTAND_ZUGANG_DATEI,
         LEITSTAND_ZUSTAND_DATEI,
@@ -152,18 +149,7 @@ aussichtsreich ist.
 
 
 def aktiv() -> bool:
-    """Ab Werk an, aber nur mit eingetragenem Schluessel; ohne Schluessel
-    bleibt Leitstand still aus, ohne Fehlermeldung. Waehrend der
-    Not-Aus-Pause (core/notaus_pause.py) gilt er als aus."""
-    if notaus_pause.leitstand_pausiert():
-        return False
-    if not bool(einstellungen_lesen().get("leitstand_aktiv", True)):
-        return False
-    try:
-        return wirksamer_anbieter().api_schluessel is not None
-    except Exception as fehler:  # noqa: BLE001
-        log.exception("Leitstand-Schluessel nicht pruefbar: %s", fehler)
-        return False
+    return bool(einstellungen_lesen().get("leitstand_aktiv", False))
 
 
 def anbieter() -> str:

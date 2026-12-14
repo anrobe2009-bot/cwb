@@ -56,6 +56,8 @@ HINWEIS_GEDAECHTNIS = (
     "gefragt wird.\n"
 )
 HINWEIS_WERKZEUGE = (
+    "\nNutze die Textsuche für Codesuche und sichere Erkenntnisse mit memory_add.\n"
+    if sys.platform == "win32" else
     "\ncode_suchen ist bei jeder Codesuche der erste Schritt, nicht nur eine "
     "Möglichkeit neben Grep - Grep erst, wenn code_suchen nichts Brauchbares "
     "findet. Erkenntnisse und Entscheidungen sofort mit memory_add sichern, "
@@ -187,7 +189,7 @@ def _ohne_dopplungen(basis: str, neu: str) -> str:
 # Eine py-spy-Aufzeichnung (haenger/haenger_2026-10-07_15-30-28.txt) zeigte
 # den Arbeitsfaden genau dort stehen; 45s spaeter verzeichnete die Windows-
 # Ereignisanzeige einen nativen Absturz von pythonw.exe in pyarrow\arrow.dll
-# (0xc0000005) - dieselbe Signatur mehrfach zeitgleich mit den Abstuerzen des Nutzers
+# (0xc0000005) - dieselbe Signatur mehrfach zeitgleich mit den hier beobachteten Abstuerzen
 # vom 06./07.10. Ein nativer Absturz in einer fremden DLL geht an jedem
 # Python-Fehlernetz (try/except, Qt-Handler) vorbei und beendet den ganzen
 # CWB-Prozess, nicht nur die Suche.
@@ -206,6 +208,10 @@ def _code_index_suchen(projekt_pfad: Path, frage: str, anzahl: int) -> tuple[lis
     --suche), gedeckelt auf CODE_SUCHE_ZEITLIMIT Sekunden. Rueckgabe: (Zeilen,
     ob diese Suche verwertbar war - fuer Protokoll/Selbsttest, nicht
     sicherheitsrelevant)."""
+    from importlib.util import find_spec
+
+    if sys.platform == "win32" or find_spec("chromadb") is None:
+        return [], False
     cli = INDEX_ORDNER / "cli.py"
     if not cli.is_file():
         return [], False
@@ -292,10 +298,7 @@ NACHTRAG_ANWEISUNG = (
     "Fasse den gerade erledigten Auftrag in ein bis drei kurzen Zeilen für das "
     "Projekttagebuch zusammen. Nur Entscheidungen, Änderungen und offene Punkte. "
     "Keine Aufzählung jedes Arbeitsschritts, keine Vorrede. "
-    "Schreibe [OFFEN] nur vor Zeilen, die eine echte noch zu erledigende Aufgabe, "
-    "einen bekannten Mangel oder eine ausstehende Entscheidung des Nutzers benennen. "
-    "Vermerke wie nicht live geprueft, nur per Test geprueft oder Strg+F4 noetig "
-    "sind KEINE offenen Punkte: schreibe sie ohne [OFFEN] oder lasse sie weg."
+    "Steht etwas offen, schreibe die Zeile mit [OFFEN] davor."
 )
 
 

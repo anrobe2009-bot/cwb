@@ -9,15 +9,15 @@ Reines Python, keine Oberflaeche. Direkt testbar ueber __main__.
 import logging
 import os
 import re
+import shlex
 import shutil
 import subprocess
-import sys
 import time
 from dataclasses import dataclass, field
 from datetime import datetime
 from enum import Enum
 from pathlib import Path
-from typing import Iterable
+from typing import Callable, Iterable
 
 try:
     from .pfade import (
@@ -41,6 +41,61 @@ LOG_DATEI = CWB_WURZEL / "cwb_fehler.log"
 
 log_einrichten()
 log = logging.getLogger("cwb.sicherheit")
+
+
+# ---------------------------------------------------------------------------
+# Schutzschalter mit sicheren Rueckfallwerten
+# ---------------------------------------------------------------------------
+
+# Fehlt ein Schluessel, hat er keinen Wahrheitswert oder ist einstellungen.json
+# nicht lesbar, gilt der sichere Wert - nie lautlos der unsichere.
+SICHERE_STANDARDS = {
+    "rueckfrage_bei_befehl": True,
+    "auto_push_bei_sicherung": False,
+    "ordnergrenze_streng": True,
+    "sperrliste_auch_bei_befehlen": True,
+    "internet_ohne_rueckfrage": False,
+    "loeschen_ohne_rueckfrage": False,
+    "installieren_ohne_rueckfrage": False,
+}
+
+# Wird von der Sitzung gesetzt und sagt einen Satz laut an.
+LESEFEHLER_MELDER: Callable[[str], None] | None = None
+_lesefehler_gemeldet = False
+
+
+def schutz_werte() -> dict:
+    """Liest einstellungen.json und liefert das Woerterbuch. Ist die Datei
+    unlesbar oder kaputt, wird einmal laut angesagt und ins Log geschrieben."""
+    global _lesefehler_gemeldet
+    werte = einstellungen_lesen()
+    if getattr(werte, "_lesefehler", False):
+        if not _lesefehler_gemeldet:
+            _lesefehler_gemeldet = True
+            satz = ("Die Einstellungsdatei ist nicht lesbar. "
+                    "Es gelten die sicheren Standardwerte.")
+            log.error("einstellungen.json nicht lesbar - sichere Standardwerte gelten")
+            melder = LESEFEHLER_MELDER
+            if melder is not None:
+                try:
+                    melder(satz)
+                except Exception as fehler:  # noqa: BLE001
+                    log.error("Ansage zum Lesefehler gescheitert: %s", fehler)
+    else:
+        _lesefehler_gemeldet = False
+    return werte
+
+
+def schutzwert(name: str, werte: dict | None = None) -> bool:
+    """Wert eines Schutzschalters; fehlt er oder ist er kein Wahrheitswert,
+    gilt SICHERE_STANDARDS."""
+    if werte is None:
+        werte = schutz_werte()
+    wert = werte.get(name)
+    if isinstance(wert, bool):
+        return wert
+    return SICHERE_STANDARDS[name]
+
 
 
 # ---------------------------------------------------------------------------
@@ -68,7 +123,6 @@ GEHEIMNIS_MUSTER = [
     r"(^|[\\/])id_(rsa|ed25519|ecdsa)($|\.)",
     r"(^|[\\/])\.ssh([\\/]|$)",
     r"(^|[\\/])\.aws([\\/]|$)",
-    r"(^|[\\/])\.gnupg([\\/]|$)",
     r"(^|[\\/])[^\\/]*token[^\\/]*\.(json|txt|ini|cfg)$",
     r"(^|[\\/])[^\\/]*passwo?r?t?[^\\/]*\.(json|txt|ini|cfg)$",
     r"\.(pem|key|pfx|p12|keystore|jks)$",
@@ -92,7 +146,7 @@ ERZEUGTE_ORDNER = {".stimmen", ".toene", ".ablage", ".cwb", "__pycache__"}
 #   mit_unterordnern=True   der Ordner samt allem darunter (Windows, Programme)
 #   mit_unterordnern=False  nur der Ordner selbst und die Dateien direkt darin;
 #                           seine Unterordner bleiben erlaubt.
-# Der Ordner ueber dem CWB-Programmordner (z.B. ein gemeinsamer Ordner fuer alle Projekte)
+# Der Ordner ueber dem CWB-Programmordner (unter Windows z.B. C:\Users\...\Desktop\start)
 # ist von der zweiten Art: dort liegen die Projekte nebeneinander, die erlaubt
 # bleiben muessen - gesperrt sind nur seine eigenen Dateien und sein eigenes
 # Git-Repository (.git), denn der Ordner ist selbst ein Repository. Nichts ist
@@ -151,13 +205,6 @@ def gesperrte_ordner() -> list[Ordnersperre]:
         pfad = _umgebungsordner(variable)
         if pfad is not None:
             sperren.append(Ordnersperre(name, pfad, True))
-    if sys.platform != "win32":
-        for name in ("etc", "boot", "usr", "bin", "sbin", "lib", "lib64", "proc", "sys",
-                     "dev", "root"):
-            try:
-                sperren.append(Ordnersperre(f"/{name}", Path("/" + name).resolve(), True))
-            except OSError:
-                continue
     ueber_cwb = CWB_WURZEL.parent
     sperren.append(Ordnersperre(ueber_cwb.name or str(ueber_cwb), ueber_cwb, False))
     return sperren
@@ -214,9 +261,6 @@ BEFEHL_VERBOTEN = [
     (r"\brm\s+-rf\s+/", "Rekursives Loeschen ab Wurzel"),
     (r"\breg\s+delete\b", "Loeschen in der Registrierung"),
     (r"\bcipher\s+/w", "Ueberschreiben freien Speicherplatzes"),
-    # Linux
-    (r"\brm\s+-[a-z]*r[a-z]*f?[a-z]*\s+(~|\$home)(/?\s|/?$)", "Loeschen des ganzen Benutzerordners"),
-    (r"\bdd\b[^\n]*\bof=/dev/", "Schreiben auf ein Geraet"),
 ]
 
 # Befehle, die Dateien schreiben, aendern oder loeschen. Nur im Nur-Lesen-Modus
@@ -234,19 +278,10 @@ BEFEHL_SCHREIBT = [
      "Schreibender Git-Befehl"),
     (r"\bpip3?\s+(install|uninstall)\b", "Python-Paket installieren oder entfernen"),
     (r"\bnpm\s+(install|uninstall|update|ci)\b|\byarn\b|\bpnpm\b", "Node-Paket installieren"),
-    (r"\bwinget\b|\bchoco\b|\bscoop\b|\bapt(-get)?\s+(install|remove|purge)\b|\bdpkg\s+-[ir]\b|\bsnap\s+install\b",
-     "Programminstallation"),
+    (r"\bwinget\b|\bchoco\b|\bscoop\b", "Programminstallation"),
     (r"\bnew-itemproperty\b|\bset-itemproperty\b|\breg\s+add\b", "Aenderung in der Registrierung"),
     (r"\bcompress-archive\b|\bexpand-archive\b|\btar\s+[^\n]*-[a-z]*[xc]", "Archiv schreiben oder entpacken"),
 ]
-
-# Umleitungen, die nichts auf die Platte schreiben: Dateideskriptor-Umleitung
-# (2>&1, >&2) und Umleitung nach /dev/null (>/dev/null, 2>/dev/null,
-# &>/dev/null, >>/dev/null). Nur wenn danach Wortende kommt, damit
-# "/dev/null/x" oder "/dev/nullx" weiter als Datei-Umleitung zaehlen.
-HARMLOSE_UMLEITUNG = re.compile(
-    r"(?:\d*>&-?\d+|(?:&|\d*)>>?\s*/dev/null(?=$|[\s;|&)]))"
-)
 
 # Werkzeuge, die im Nur-Lesen-Modus nie laufen duerfen.
 SCHREIB_WERKZEUGE = {"Write", "Edit", "MultiEdit", "NotebookEdit"}
@@ -273,15 +308,13 @@ GRUENDE_INSTALLIEREN = {
 BEFEHL_RUECKFRAGE = [
     (r"\bremove-item\b|\bdel\b|\berase\b|\brmdir\b|\brd\b|\brm\b", GRUND_LOESCHEN),
     (r"\bmove-item\b|\bmove\b|\bmv\b|\brename-item\b|\bren\b", "Verschieben oder Umbenennen"),
-    (r"\bgit\s+push\b", "Hochladen zu GitHub"),
+    (r"\bgit\b(?:\s+(?:-c\s+\S+|-C\s+\S+|-\S+))*\s+push\b", "Hochladen zu GitHub"),
+    (r"(^|[\s;|&(])(scp|rsync|ssh|sftp)\b", "Datei- oder Fernzugriff übers Netz"),
     (r"\bgit\s+reset\s+--hard\b|\bgit\s+clean\b", "Verwerfen lokaler Aenderungen"),
     (r"\bgit\s+checkout\b|\bgit\s+switch\b", "Wechsel des Git-Standes"),
     (r"\bpip\s+(install|uninstall)\b|\bpip3\s+(install|uninstall)\b", GRUND_INSTALLIEREN_PIP),
     (r"\bnpm\s+(install|uninstall|update)\b|\bnpx\b|\byarn\b|\bpnpm\b", GRUND_INSTALLIEREN_NODE),
-    (r"\bwinget\b|\bchoco\b|\bscoop\b|\bapt(-get)?\s+(install|remove|purge)\b|\bdpkg\s+-[ir]\b|\bsnap\s+install\b|\bflatpak\s+install\b",
-     GRUND_INSTALLIEREN_PROGRAMM),
-    (r"(^|[\s;|&(])sudo\b|(^|[\s;|&(])su\s", "Ausfuehren mit Administratorrechten"),
-    (r"\bsystemctl\b|\bcrontab\b", "Systemdienst oder Zeitplan aendern"),
+    (r"\bwinget\b|\bchoco\b|\bscoop\b", GRUND_INSTALLIEREN_PROGRAMM),
     (r"\bcurl\b|\bwget\b|\binvoke-webrequest\b|\biwr\b|\binvoke-restmethod\b", GRUND_INTERNET),
     (r"\bstart-process\b|\bstart\b\s+\S+\.(exe|msi|bat|cmd)", "Starten eines fremden Programms"),
     (r"\bset-executionpolicy\b", "Aenderung der Ausfuehrungsrichtlinie"),
@@ -396,6 +429,19 @@ class Ordnergrenze:
             ordner = kandidat if kandidat.is_dir() else kandidat.parent
             name = ordner.name or str(ordner)
             hinweis = ""
+            if schutzwert("ordnergrenze_streng"):
+                # Strenge Grenze: nur ein Ordner, den der Nutzer in diesem
+                # Auftrag schon bestaetigt hat (ordner_erlauben), ist frei;
+                # sonst wird VOR dem Zugriff zurueckgefragt.
+                if ordner in self._fremde_ordner:
+                    return Urteil(Stufe.FREI,
+                                  f"Ordner {name} ist in diesem Auftrag bestätigt",
+                                  str(kandidat))
+                return Urteil(
+                    Stufe.RUECKFRAGE,
+                    f"Zugriff außerhalb des Projekts auf Ordner {name}",
+                    str(kandidat),
+                )
             if ordner not in self._fremde_ordner:
                 self._fremde_ordner.add(ordner)
                 hinweis = (
@@ -416,6 +462,136 @@ class Ordnergrenze:
             )
 
         return Urteil(Stufe.FREI, "Pfad liegt im Projekt", str(kandidat))
+
+    def ordner_erlauben(self, pfad: str | Path) -> None:
+        """Merkt den Ordner dieses Pfads fuer den laufenden Auftrag, nachdem
+        der Nutzer die Rueckfrage bejaht hat. Wird nie gespeichert."""
+        try:
+            kandidat = Path(pfad).resolve()
+        except (OSError, ValueError):
+            return
+        self._fremde_ordner.add(kandidat if kandidat.is_dir() else kandidat.parent)
+
+    # -- Befehle: Geheimnisse und harmlose Liste ----------------------------
+
+    @staticmethod
+    def _tokens(befehl: str) -> list[str] | None:
+        """Zerlegt einen Befehl in Woerter; Operatoren bleiben eigene Woerter.
+        None, wenn er sich nicht sauber zerlegen laesst."""
+        try:
+            lexer = shlex.shlex(befehl, posix=True, punctuation_chars=True)
+            lexer.whitespace_split = True
+            return list(lexer)
+        except ValueError:
+            return None
+
+    def befehl_nennt_geheimnis(self, befehl: str) -> str | None:
+        """Nennt das erste Wort des Befehls, das auf der Sperrliste fuer
+        Zugangsdaten steht (auch hinter Zuweisungen wie --datei=.env)."""
+        woerter = self._tokens(befehl)
+        if woerter is None:
+            woerter = befehl.split()
+        kandidaten: list[str] = []
+        for wort in woerter:
+            kandidaten.append(wort)
+            # Zuweisungen und Zusaetze wie --datei=.env, @.env, host:.env
+            kandidaten.extend(t for t in re.split(r"[=@:,]", wort) if t)
+        for wort in kandidaten:
+            wort = wort.strip("\"'")
+            if wort and self._ist_geheimnis(Path("/" + wort)):
+                return wort
+        return None
+
+    def _pfadwort_im_projekt(self, wort: str) -> bool:
+        """Wahr, wenn ein Wort als Pfad gelesen im Projekt liegt (und kein
+        Geheimnis ist). Relative Woerter gelten ab dem Projektordner."""
+        if "$" in wort or "`" in wort:
+            return False
+        try:
+            kandidat = Path(wort).expanduser()
+            if not kandidat.is_absolute():
+                kandidat = self.projekt / kandidat
+            kandidat = kandidat.resolve()
+            kandidat.relative_to(self.projekt)
+        except (OSError, ValueError, RuntimeError):
+            return False
+        return not self._ist_geheimnis(kandidat) and self._sperre_treffer(kandidat) is None
+
+    def ist_harmlos(self, befehl: str) -> bool:
+        """Wahr, wenn der ganze Befehl aus der kurzen Liste harmloser Befehle
+        besteht. Im Zweifel falsch (dann wird zurueckgefragt)."""
+        if not befehl.strip() or "\n" in befehl or "\r" in befehl:
+            return False
+        woerter = self._tokens(befehl)
+        if not woerter:
+            return False
+        teile: list[list[str]] = [[]]
+        for wort in woerter:
+            if set(wort) <= set("();<>|&"):
+                if wort in ("|", "&&", "||", ";"):
+                    teile.append([])
+                    continue
+                return False  # Umleitung, Hintergrund, Unterschale ...
+            if "$" in wort or "`" in wort:
+                return False
+            teile[-1].append(wort)
+        return all(teil and self._teil_harmlos(teil) for teil in teile)
+
+    def _pfadworte_ok(self, args: list[str]) -> bool:
+        # Worte ohne Pfadcharakter (Muster, Optionen) bleiben unberuehrt;
+        # alles mit Schraegstrich, Tilde oder Aufstieg muss im Projekt liegen.
+        for wort in args:
+            if wort.startswith("-") and "/" not in wort:
+                continue
+            if wort.startswith(("/", "~")) or ".." in wort or "/" in wort:
+                if not self._pfadwort_im_projekt(wort):
+                    return False
+            elif self._ist_geheimnis(Path("/" + wort)):
+                return False
+        return True
+
+    def _teil_harmlos(self, w: list[str]) -> bool:
+        name = Path(w[0]).name.lower()
+        args = w[1:]
+        if name in ("pwd", "date", "which", "echo"):
+            if name == "date" and any(a in ("-s", "--set") or a.startswith("--set=") for a in args):
+                return False
+            return self._pfadworte_ok(args) if name == "which" else not any(
+                self._ist_geheimnis(Path("/" + a)) for a in args)
+        if name in ("ls", "tree", "wc", "head", "tail", "cat", "grep", "sort", "uniq"):
+            if any(a in ("-o", "--output") or a.startswith("--output=") for a in args):
+                return False
+            if name == "tree" and "-o" in args:
+                return False
+            if name in ("grep", "head", "tail", "wc", "cat", "ls", "tree") and \
+                    any(a.startswith("--") and a.split("=")[0] in ("--pre", "--exclude-from") for a in args):
+                return False
+            return self._pfadworte_ok(args)
+        if name == "find":
+            if any(a in ("-delete", "-exec", "-execdir", "-ok", "-okdir")
+                   or a.startswith(("-fprint", "-fls")) for a in args):
+                return False
+            if not args or args[0].startswith("-"):
+                return self._pfadworte_ok(args)
+            return self._pfadworte_ok(args)
+        if name == "sed":
+            if "-n" not in args or any(a.startswith("-i") or a.startswith("--in-place") for a in args):
+                return False
+            rest = [a for a in args if not a.startswith("-")]
+            if not rest or not re.fullmatch(r"\$?\d*(,\$?\d+)?p", rest[0]):
+                return False
+            return self._pfadworte_ok(rest[1:])
+        if name == "git":
+            if not args or args[0] not in ("status", "diff", "log", "show", "branch"):
+                return False
+            sub, opts = args[0], args[1:]
+            if any(o.split("=")[0] in ("--output", "--ext-diff", "--textconv") for o in opts):
+                return False
+            if sub == "branch":
+                erlaubt = {"-a", "-r", "-v", "-vv", "--list", "--show-current", "--all", "--remotes"}
+                return all(o in erlaubt for o in opts)
+            return self._pfadworte_ok(opts)
+        return False
 
     def loeschziel_im_projekt(self, befehl: str) -> bool:
         """Wahr, nur wenn jedes erkennbare Ziel eines Loeschbefehls sicher
@@ -459,7 +635,6 @@ def befehl_schreibt(befehl: str) -> str | None:
     """Nennt den Grund, wenn ein Befehl Dateien schreibt, aendert oder loescht.
     Sonst None. Wird nur im Nur-Lesen-Modus ausgewertet."""
     text = " ".join(befehl.lower().split())
-    text = HARMLOSE_UMLEITUNG.sub(" ", text)
     for muster, grund in BEFEHL_SCHREIBT:
         if re.search(muster, text):
             return grund
@@ -477,10 +652,12 @@ class Sicherungspunkt:
     zeitpunkt: datetime
     auftrag: str
     war_sauber: bool = False
+    archiv: Path | None = None  # Rueckfall ohne git: tar.zst-Kopie des Projekts
 
     def ansage(self) -> str:
         uhr = self.zeitpunkt.strftime("%H:%M")
-        return f"Sicherungspunkt {uhr}, Auftrag: {self.auftrag}"
+        art = " (Archivkopie)" if self.archiv else ""
+        return f"Sicherungspunkt {uhr}{art}, Auftrag: {self.auftrag}"
 
 
 class GitNetz:
@@ -490,6 +667,8 @@ class GitNetz:
         self.projekt = Path(projekt).resolve()
         self.autor = autor
         self.verfuegbar = shutil.which("git") is not None
+        # Genauer Grund und Abhilfe des letzten Misserfolgs - fuer den Bericht.
+        self.letzter_grund = ""
         if not self.verfuegbar:
             log.error("Git nicht gefunden - Sicherungspunkte nicht moeglich")
 
@@ -515,8 +694,13 @@ class GitNetz:
         log.warning("Verwaiste index.lock entfernt: %s", sperre)
         return True
 
-    def _git(self, *argumente: str, pruefen: bool = True) -> subprocess.CompletedProcess:
-        befehl = ["git", "-C", str(self.projekt), *argumente]
+    def _git(self, *argumente: str, pruefen: bool = True,
+             zeitgrenze: int = 30) -> subprocess.CompletedProcess:
+        # Feste Kennung per -c: Repos ohne user.name/user.email (und ohne
+        # globale Einstellung) konnten sonst nie einen Sicherungspunkt anlegen.
+        befehl = ["git", "-C", str(self.projekt),
+                  "-c", "user.name=CWB", "-c", "user.email=cwb@lokal",
+                  *argumente]
 
         def lauf() -> subprocess.CompletedProcess:
             try:
@@ -526,7 +710,7 @@ class GitNetz:
                     text=True,
                     encoding="utf-8",
                     errors="replace",
-                    timeout=30,
+                    timeout=zeitgrenze,
                     creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
                 )
             except (OSError, subprocess.SubprocessError) as fehler:
@@ -629,26 +813,91 @@ class GitNetz:
             return False
         return bool(ergebnis.stdout.strip())
 
+    # Grosse Projekte (Medien, Sicherungskopien) brauchen fuer add/commit weit
+    # mehr als die 30 Sekunden normaler Git-Aufrufe.
+    LANGE_ZEITGRENZE = 900
+
     def sicherungspunkt(self, auftrag: str) -> Sicherungspunkt | None:
-        """Vor jedem Auftrag aufrufen. Gibt den Punkt zum Zurueckrollen zurueck."""
-        if not self.ist_repository() and not self.einrichten():
-            return None
+        """Vor jedem Auftrag aufrufen. Gibt den Punkt zum Zurueckrollen zurueck.
 
+        Scheitert git, greift eine tar.zst-Kopie des Projektordners als
+        Rueckfall; `letzter_grund` nennt dann Grund und Abhilfe."""
+        self.letzter_grund = ""
         kurz = " ".join(auftrag.split())[:120] or "ohne Beschreibung"
-        try:
-            war_sauber = not self.hat_aenderungen()
-            if not war_sauber:
-                self._git("add", "-A")
-                self._git("commit", "-m", f"CWB Sicherungspunkt: {kurz}")
-                self._push_versuchen()
-            kennung = self._git("rev-parse", "HEAD").stdout.strip()
-        except RuntimeError as fehler:
-            log.error("Sicherungspunkt gescheitert: %s", fehler)
-            return None
+        grund = ""
+        if not self.verfuegbar:
+            grund = "git ist nicht installiert (Abhilfe: sudo apt install git)"
+        elif not self.ist_repository() and not self.einrichten():
+            grund = ("Repository liess sich nicht anlegen, Einzelheiten in "
+                     "cwb_fehler.log (Abhilfe: im Projektordner 'git init' von Hand pruefen)")
+        else:
+            try:
+                war_sauber = not self.hat_aenderungen()
+                if not war_sauber:
+                    self._git("add", "-A", zeitgrenze=self.LANGE_ZEITGRENZE)
+                    self._git("commit", "-m", f"CWB Sicherungspunkt: {kurz}",
+                              zeitgrenze=self.LANGE_ZEITGRENZE)
+                    if schutzwert("auto_push_bei_sicherung"):
+                        self._push_im_hintergrund()
+                    else:
+                        log.info("Kein Push: auto_push_bei_sicherung ist aus")
+                kennung = self._git("rev-parse", "HEAD").stdout.strip()
+                punkt = Sicherungspunkt(kennung, datetime.now(), kurz, war_sauber)
+                log.info("Sicherungspunkt %s | %s", kennung[:8], kurz)
+                return punkt
+            except RuntimeError as fehler:
+                log.error("Sicherungspunkt gescheitert: %s", fehler)
+                grund = f"git meldet: {fehler}"
+                if "index.lock" in str(fehler):
+                    grund += " (Abhilfe: laeuft noch ein git-Prozess? Sonst .git/index.lock loeschen)"
+                elif "Zeit" in str(fehler) or "timed out" in str(fehler):
+                    grund += " (Abhilfe: Projekt ist sehr gross, grosse Dateien in .gitignore aufnehmen)"
+        return self._archiv_sicherung(kurz, grund)
 
-        punkt = Sicherungspunkt(kennung, datetime.now(), kurz, war_sauber)
-        log.info("Sicherungspunkt %s | %s", kennung[:8], kurz)
-        return punkt
+    def _archiv_sicherung(self, kurz: str, git_grund: str) -> Sicherungspunkt | None:
+        """Rueckfall ohne git: tar.zst des Projektordners nach ~/sicherungen."""
+        ziel_ordner = Path.home() / "sicherungen" / self.projekt.name
+        zeit = datetime.now()
+        ziel = ziel_ordner / f"{zeit:%Y-%m-%d_%H-%M-%S}.tar.zst"
+        if shutil.which("tar") is None or shutil.which("zstd") is None:
+            self.letzter_grund = (f"{git_grund}; Rueckfall unmoeglich, tar oder zstd fehlt "
+                                  "(Abhilfe: sudo apt install tar zstd)")
+            log.error("Sicherungspunkt unmoeglich: %s", self.letzter_grund)
+            return None
+        try:
+            ziel_ordner.mkdir(parents=True, exist_ok=True)
+            ausschluss = [f"--exclude={n}" for n in
+                          (".git", "node_modules", "__pycache__", "venv", ".venv")]
+            ergebnis = subprocess.run(
+                ["tar", "--zstd", "-cf", str(ziel), *ausschluss,
+                 "-C", str(self.projekt.parent), self.projekt.name],
+                capture_output=True, text=True, errors="replace",
+                timeout=self.LANGE_ZEITGRENZE)
+        except (OSError, subprocess.SubprocessError) as fehler:
+            ergebnis = None
+            meldung = str(fehler)
+        else:
+            meldung = (ergebnis.stderr or "").strip()
+        # tar-Rueckgabe 1 = "Datei beim Lesen geaendert": Archiv ist brauchbar.
+        if ergebnis is None or ergebnis.returncode > 1 or not ziel.is_file():
+            self.letzter_grund = (f"{git_grund}; auch die Archivkopie scheiterte: {meldung} "
+                                  f"(Abhilfe: Platz in {ziel_ordner} pruefen, df -h)")
+            log.error("Sicherungspunkt unmoeglich: %s", self.letzter_grund)
+            return None
+        log.warning("Sicherungspunkt ohne git als Archiv: %s (%s)", ziel, git_grund)
+        return Sicherungspunkt(f"archiv:{ziel}", zeit, kurz, False, archiv=ziel)
+
+    @staticmethod
+    def archiv_wiederherstellen(archiv: Path, ziel: Path) -> None:
+        """Entpackt eine Archivkopie in einen leeren Ordner (Test, Notfall)."""
+        Path(ziel).mkdir(parents=True, exist_ok=True)
+        subprocess.run(["tar", "--zstd", "-xf", str(archiv), "-C", str(ziel)],
+                       check=True, capture_output=True, timeout=GitNetz.LANGE_ZEITGRENZE)
+
+    def _push_im_hintergrund(self) -> None:
+        """Push darf den Auftrag nicht aufhalten (Netz kann 30 s haengen)."""
+        import threading
+        threading.Thread(target=self._push_versuchen, daemon=True).start()
 
     def _push_versuchen(self) -> None:
         """Nach einem Sicherungspunkt-Commit: still zum konfigurierten Remote pushen.
@@ -656,6 +905,8 @@ class GitNetz:
         Kein Remote, kein Netzwerk oder ein Konflikt duerfen den Auftrag nicht
         unterbrechen - jeder Fehlschlag landet nur im Log.
         """
+        if not schutzwert("auto_push_bei_sicherung"):
+            return
         try:
             fern = self._git("remote", pruefen=False)
         except RuntimeError as fehler:
@@ -692,6 +943,33 @@ class GitNetz:
         teile = pfad.replace("\\", "/").split("/")
         return any(t in ERZEUGTE_ORDNER for t in teile)
 
+    def _auftragsaenderungen(self, punkt: Sicherungspunkt) -> list[str]:
+        # Index und Arbeitsbaum getrennt prüfen, auch wenn ihre Änderungen
+        # einander im kombinierten Diff aufheben.
+        index = self._git("diff", "--cached", "--no-renames", "--name-only",
+                          "-z", punkt.kennung, "--").stdout
+        arbeitsbaum = self._git("diff", "--no-renames", "--name-only", "-z", "--").stdout
+        neu = self._git("ls-files", "--others", "--exclude-standard", "-z").stdout
+        pfade = set(index.split("\0") + arbeitsbaum.split("\0") + neu.split("\0"))
+        return sorted(pfad for pfad in pfade if pfad and pfad != "wissen/landkarte.md")
+
+    def auftrag_zurueckbauen(self, punkt: Sicherungspunkt) -> bool:
+        """Stellt nur Änderungen seit dem Sicherungspunkt pfadweise wieder her."""
+        if self._git("rev-parse", "HEAD").stdout.strip() != punkt.kennung:
+            log.error("Rückbau angehalten: HEAD hat sich seit dem Sicherungspunkt geändert")
+            return False
+        for pfad in self._auftragsaenderungen(punkt):
+            pfadangabe = f":(top,literal){pfad}"
+            im_punkt = self._git("--literal-pathspecs", "ls-tree", "--full-tree", "-z", punkt.kennung,
+                                 "--", pfad).stdout
+            im_index = self._git("ls-files", "-z", "--", pfadangabe).stdout
+            if im_punkt or im_index:
+                self._git("restore", f"--source={punkt.kennung}", "--staged",
+                          "--worktree", "--", pfadangabe)
+            else:
+                self._git("clean", "-f", "--", pfadangabe)
+        return not self._auftragsaenderungen(punkt)
+
     def zuruecksetzen(self, punkt: Sicherungspunkt) -> Urteil:
         """Stellt den Stand des Sicherungspunkts wieder her.
 
@@ -700,6 +978,11 @@ class GitNetz:
         einem einzelnen Pfad (z.B. gesperrt von einem anderen Prozess), war
         der Rollback selbst trotzdem erfolgreich - das darf nicht als
         gescheitert gemeldet werden, nur der betroffene Pfad wird genannt."""
+        if punkt.archiv:
+            return Urteil(Stufe.VERBOTEN,
+                          f"Nur eine Archivkopie vorhanden: {punkt.archiv}. "
+                          "Zum Zurueckholen in einen leeren Ordner entpacken: "
+                          "tar --zstd -xf <Datei> -C <Ordner>")
         if not self.ist_repository():
             return Urteil(Stufe.VERBOTEN, "Kein Repository vorhanden")
         try:
@@ -737,56 +1020,57 @@ class Projekt:
 def projekte_finden(wurzel: Path | None = None) -> list[Projekt]:
     """Liest die Auswahlliste fuer den Startdialog.
 
-    Ist mindestens ein Zusatzprojekt eingetragen (Reiter "Projekte" der
-    Einstellungen), erscheinen ausschliesslich diese - der Projektordner wird
-    dann nicht durchsucht. Nur bei leerer Zusatzliste schlaegt CWB stattdessen
-    alle Unterordner der Projektwurzel vor - ebenso, wenn keiner der
-    Zusatzeintraege auf diesem Rechner existiert (z. B. Windows-Pfade unter Linux)."""
+    Ergebnis: alle Unterordner der Projektwurzel plus alle Zusatzprojekte
+    (Reiter "Projekte" der Einstellungen). Zusatzprojekte ergaenzen die
+    Ordner nur, sie ersetzen sie nicht. Ohne Dubletten: gleicher Name (ohne
+    Beachtung der Gross-/Kleinschreibung) oder gleicher Pfad erscheint einmal;
+    ein Zusatzprojekt mit dem Namen eines Ordners behaelt seinen Pfad."""
     gefunden: list[Projekt] = []
-    vorhandene_pfade: set[Path] = set()
-
-    zusatzprojekte = zusatzprojekte_lesen()
-    if zusatzprojekte:
-        for zusatz in zusatzprojekte:
-            pfad = Path(zusatz["pfad"])
-            if not pfad.is_dir():
-                log.warning("Zusatzprojekt nicht gefunden: %s (%s)", zusatz["name"], pfad)
-                continue
-            pfad = pfad.resolve()
-            if pfad in vorhandene_pfade:
-                continue
-            gefunden.append(Projekt(zusatz["name"], pfad, (pfad / ".git").is_dir()))
-            vorhandene_pfade.add(pfad)
-        if gefunden:
-            log.info("%d Zusatzprojekte gefunden, Projektordner wird nicht durchsucht", len(gefunden))
-            return gefunden
-        log.warning("Kein Zusatzprojekt existiert auf diesem Rechner, suche in der Projektwurzel")
 
     if wurzel is None:
         wurzel = projektwurzel()
 
     if wurzel is None:
-        log.info("Keine Projektwurzel eingestellt und keine Zusatzprojekte")
-        return gefunden
-
-    wurzel = Path(wurzel)
-    if not wurzel.is_dir():
+        log.info("Keine Projektwurzel eingestellt")
+    elif not Path(wurzel).is_dir():
         log.error("Projektwurzel nicht gefunden: %s", wurzel)
-        return gefunden
+    else:
+        wurzel = Path(wurzel)
+        try:
+            for eintrag in sorted(wurzel.iterdir(), key=lambda p: p.name.lower()):
+                if not eintrag.is_dir():
+                    continue
+                if eintrag.name in ORDNER_AUSSCHLUSS or eintrag.name.startswith("."):
+                    continue
+                gefunden.append(
+                    Projekt(eintrag.name, eintrag.resolve(), (eintrag / ".git").is_dir())
+                )
+        except OSError as fehler:
+            log.error("Projektliste nicht lesbar: %s", fehler)
 
-    try:
-        for eintrag in sorted(wurzel.iterdir(), key=lambda p: p.name.lower()):
-            if not eintrag.is_dir():
-                continue
-            if eintrag.name in ORDNER_AUSSCHLUSS or eintrag.name.startswith("."):
-                continue
-            pfad = eintrag.resolve()
-            gefunden.append(Projekt(eintrag.name, pfad, (eintrag / ".git").is_dir()))
-            vorhandene_pfade.add(pfad)
-    except OSError as fehler:
-        log.error("Projektliste nicht lesbar: %s", fehler)
+    anzahl_ordner = len(gefunden)
+    anzahl_zusatz = 0
+    for zusatz in zusatzprojekte_lesen():
+        pfad = Path(zusatz["pfad"])
+        if not pfad.is_dir():
+            log.warning("Zusatzprojekt nicht gefunden: %s (%s)", zusatz["name"], pfad)
+            continue
+        pfad = pfad.resolve()
+        neu = Projekt(zusatz["name"], pfad, (pfad / ".git").is_dir())
+        gleicher_name = next(
+            (i for i, p in enumerate(gefunden) if p.name.casefold() == neu.name.casefold()),
+            None,
+        )
+        if gleicher_name is not None:
+            gefunden[gleicher_name] = neu
+        elif any(p.pfad == pfad for p in gefunden):
+            continue
+        else:
+            gefunden.append(neu)
+        anzahl_zusatz += 1
 
-    log.info("%d Projekte gefunden (Wurzel: %s)", len(gefunden), wurzel)
+    log.info("%d Projektordner, %d Zusatzprojekte (Wurzel: %s)",
+             anzahl_ordner, anzahl_zusatz, wurzel)
     return gefunden
 
 
@@ -863,29 +1147,45 @@ class Wache:
                 return Urteil(Stufe.VERBOTEN, f"Nur lesen ist an, {grund} ist gesperrt", befehl)
 
         urteil = self.grenze.pruefe_befehl(befehl)
-        if urteil.stufe is not Stufe.RUECKFRAGE:
+        if urteil.verboten:
             return urteil
 
-        werte = einstellungen_lesen()
-        # Schalter "rueckfrage_bei_befehl" (Standard: aus): steht er auf aus,
-        # entfaellt die Rueckfrage fuer JEDEN rueckfragepflichtigen Befehl -
-        # die BEFEHL_VERBOTEN-Sperre weiter oben ist davon unberuehrt, die
-        # greift immer. Steht der Schalter an, gilt der bisherige Ablauf
-        # samt den drei Einzelausnahmen darunter unveraendert.
-        if not werte.get("rueckfrage_bei_befehl", False):
-            log.info(
-                "Rueckfrage bei Befehlen ausgeschaltet, direkt ausgefuehrt (%s): %s",
-                urteil.begruendung, befehl,
-            )
-            return Urteil(Stufe.FREI, "Rueckfrage bei Befehlen ausgeschaltet", befehl)
+        werte = schutz_werte()
 
-        if urteil.begruendung == GRUND_INTERNET and werte.get("internet_ohne_rueckfrage", False):
+        # Zugangsdaten in Befehlen: immer verboten, auch bei #RUN#.
+        if schutzwert("sperrliste_auch_bei_befehlen", werte):
+            wort = self.grenze.befehl_nennt_geheimnis(befehl)
+            if wort:
+                log.warning("Befehl nennt Zugangsdaten (%s), abgelehnt: %s", wort, befehl)
+                return Urteil(Stufe.VERBOTEN,
+                              "Befehl nennt eine Datei mit Zugangsdaten", befehl)
+
+        # Schalter "rueckfrage_bei_befehl" (ab Werk an): steht er auf aus,
+        # entfaellt die Rueckfrage fuer JEDEN rueckfragepflichtigen Befehl -
+        # BEFEHL_VERBOTEN und die Sperrliste oben bleiben davon unberuehrt.
+        if not schutzwert("rueckfrage_bei_befehl", werte):
+            if urteil.stufe is Stufe.RUECKFRAGE:
+                log.info(
+                    "Rueckfrage bei Befehlen ausgeschaltet, direkt ausgefuehrt (%s): %s",
+                    urteil.begruendung, befehl,
+                )
+                return Urteil(Stufe.FREI, "Rueckfrage bei Befehlen ausgeschaltet", befehl)
+            return urteil
+
+        if urteil.stufe is Stufe.FREI:
+            if self.grenze.ist_harmlos(befehl):
+                return Urteil(Stufe.FREI, "Befehl steht auf der Liste harmloser Befehle", befehl)
+            log.info("Befehl nicht auf der harmlosen Liste, Rueckfrage: %s", befehl)
+            return Urteil(Stufe.RUECKFRAGE, "Befehl steht nicht auf der Liste harmloser Befehle", befehl)
+
+        # Einzelausnahmen; Push und Fernzugriff fragen immer.
+        if urteil.begruendung == GRUND_INTERNET and schutzwert("internet_ohne_rueckfrage", werte):
             log.info("Internetzugriff ohne Rueckfrage erlaubt: %s", befehl)
             return Urteil(Stufe.FREI, "Internetzugriff ohne Rueckfrage erlaubt", befehl)
 
         if (
             urteil.begruendung == GRUND_LOESCHEN
-            and werte.get("loeschen_ohne_rueckfrage", False)
+            and schutzwert("loeschen_ohne_rueckfrage", werte)
             and self.grenze.loeschziel_im_projekt(befehl)
         ):
             log.info("Loeschen ohne Rueckfrage erlaubt (Projektordner): %s", befehl)
@@ -893,7 +1193,7 @@ class Wache:
 
         if (
             urteil.begruendung in GRUENDE_INSTALLIEREN
-            and werte.get("installieren_ohne_rueckfrage", False)
+            and schutzwert("installieren_ohne_rueckfrage", werte)
         ):
             log.info("Installation ohne Rueckfrage erlaubt: %s", befehl)
             return Urteil(Stufe.FREI, "Installation ohne Rueckfrage erlaubt", befehl)
@@ -904,7 +1204,7 @@ class Wache:
         """Wahr, wenn der Schalter 'Internetzugriff ohne Rueckfrage erlauben'
         an ist (Einstellungen, Reiter Verhalten). Fuer Werkzeuge wie
         WebFetch und WebSearch, die keinen Shell-Befehl durchlaufen."""
-        return bool(einstellungen_lesen().get("internet_ohne_rueckfrage", False))
+        return schutzwert("internet_ohne_rueckfrage")
 
 
 # ---------------------------------------------------------------------------

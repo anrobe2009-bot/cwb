@@ -13,6 +13,7 @@ Liefert:
 
 import asyncio
 import base64
+import importlib.util
 import logging
 import mimetypes
 import re
@@ -51,11 +52,13 @@ from claude_agent_sdk import (
 )
 
 try:
+    from . import claude_limits, claude_windows, modellwechsel, revolver
     from .grundlagen import suche_auftrag_anhaengen, such_effizienz_prozent
     from .landkarte import landkarte_erzeugen
     from .modelle import STANDARD as MODELL_STANDARD
     from .modelle import aufbereiten as modelle_aufbereiten
     from .pfade import HUB_ORDNER, INDEX_ORDNER, einstellungen_lesen, freigaben_lesen
+    from . import sicherheit as sicherheit_modul
     from .sicherheit import SCHREIB_WERKZEUGE, Stufe, Urteil, Wache, befehl_schreibt
     from .wissen import (
         HINWEIS_GEDAECHTNIS,
@@ -64,11 +67,16 @@ try:
         _ohne_dopplungen,
     )
 except ImportError:
+    import claude_limits
+    import claude_windows
+    import modellwechsel
+    import revolver
     from grundlagen import suche_auftrag_anhaengen, such_effizienz_prozent
     from landkarte import landkarte_erzeugen
     from modelle import STANDARD as MODELL_STANDARD
     from modelle import aufbereiten as modelle_aufbereiten
     from pfade import HUB_ORDNER, INDEX_ORDNER, einstellungen_lesen, freigaben_lesen
+    import sicherheit as sicherheit_modul
     from sicherheit import SCHREIB_WERKZEUGE, Stufe, Urteil, Wache, befehl_schreibt
     from wissen import (
         HINWEIS_GEDAECHTNIS,
@@ -78,6 +86,7 @@ except ImportError:
     )
 
 log = logging.getLogger("cwb.sitzung")
+_code_index_fehlend_gemeldet = False
 
 # Block 83 (07.10.2026): Kein Vorladen des Embedding-Modells im CWB-Prozess
 # mehr - core/wissen.py._code_index_suchen lagert die Suche jetzt in einen
@@ -115,6 +124,25 @@ def _unterdruecke_konsolenfenster() -> None:
 
 
 _unterdruecke_konsolenfenster()
+
+
+def _cli_startoptionen() -> dict[str, str]:
+    """Nutzt die lokal installierte CLI aus PATH oder den üblichen Ordnern."""
+    if sys.platform == "win32":
+        return {"cli_path": claude_windows.cli_pfad()}
+    if not sys.platform.startswith("linux"):
+        return {}
+    try:
+        pfad = shutil.which("claude") or shutil.which(
+            str(Path.home() / ".local" / "bin" / "claude")
+        )
+    except OSError:
+        log.exception("Claude-CLI-Pfadsuche gescheitert; SDK sucht selbst")
+        return {}
+    if not pfad:
+        log.warning("Claude-CLI nicht gefunden; SDK sucht selbst")
+        return {}
+    return {"cli_path": pfad}
 
 
 def _memory_hub_server() -> McpSdkServerConfig | None:
@@ -203,6 +231,21 @@ NACHRICHT_MAX_BYTES = 32 * 1024 * 1024
 # So lange wird nach einem Not-Aus auf den Rest der alten Antwort gewartet,
 # damit er nicht in den naechsten Auftrag hineinlaeuft.
 STROM_LEEREN_SEKUNDEN = 15
+# Kurze Wartezeit der Vorab-Pruefung vor jedem query(): kommt in dieser Zeit
+# keine Nachricht, ist der Strom leer.
+STROM_VORAB_SEKUNDEN = 0.3
+# Zwischenstand (Hintergrundaufgabe laeuft, Claude Code beendet den Turn mit
+# "ich lese gleich"): so lange wartet auftrag() auf die Folgeantwort, danach
+# wird der Auftrag mit Hinweis abgeschlossen - nie endlos haengen.
+ZWISCHENSTAND_GRENZE_SEKUNDEN = 30 * 60
+# Takt, in dem das Warten auf Folgeantwort Frist und Not-Aus prueft.
+ZWISCHENSTAND_TAKT_SEKUNDEN = 1.0
+ZWISCHENSTAND_HINWEIS = "Zwischenstand, Hintergrund nicht beendet"
+_ZWISCHENSTAND_TEXT = re.compile(
+    r"\bl(?:ä|ae)uft?\s+(?:noch\s+)?im\s+hintergrund|"
+    r"\blaufen\s+(?:noch\s+)?im\s+hintergrund",
+    re.IGNORECASE,
+)
 # Hoechstlaufzeit des Code-Index-Hintergrundprozesses (_code_index_warten).
 # Grosszuegig, weil ein neues oder grosses Projekt beim allerersten Lauf
 # tatsaechlich Minuten braucht - aber endlich, damit ein haengender Prozess
@@ -399,9 +442,15 @@ Regeln:
 - Wenn etwas unklar, unmoeglich oder unlogisch ist: sag es in einem Satz, statt zu raten.
 - Das Werkzeug fuer Unteragenten (Agent) und fuer Hintergrund-Orchestrierung
   (Workflow) ist in CWB abgeschaltet und steht dir nicht zur Verfuegung.
-- Starte keine Hintergrund-Befehle (z. B. Bash im Hintergrund), auf deren
-  Ergebnis du warten muesstest. Arbeite jeden Auftrag vollstaendig selbst ab
-  und beende ihn erst, wenn er umgesetzt und geprueft ist.
+- Laufen Tests oder Builds, beende die Antwort nie. Hintergrund-Befehle per
+  nohup oder & (Ausgabe in eine Logdatei) sind erlaubt, aber frage in
+  derselben Antwort weiter ab (alle 30 bis 60 Sekunden Log und pgrep pruefen).
+  Lange Laeufe ueber die Zeitgrenze eines Werkzeugaufrufs hinaus in mehreren
+  Wartedurchgaengen abfragen. Erst bei Ergebnis berichten, die Antwort nie
+  dazwischen abschliessen. Bash mit run_in_background ist gesperrt (Meldung
+  "Hintergrund ist gesperrt"): starte dann stattdessen per nohup oder &.
+  Arbeite jeden Auftrag vollstaendig selbst ab und beende ihn erst, wenn er
+  umgesetzt und geprueft ist.
 - Keine simulierten Tastendruecke oder Mausklicks an Fenster anderer Programme.
   Programme werden ueber eingebaute Testzugaenge, Kommandozeile oder
   Bildschirmfotos geprueft."""
@@ -414,20 +463,6 @@ Regeln:
 # mehrere davon im Hintergrund. Als eigene Konstante, damit ein Test ohne
 # laufende Sitzung pruefen kann, dass beide wirklich gesperrt sind.
 HINTERGRUND_WERKZEUGE_GESPERRT = ["Agent", "Workflow"]
-
-# Umgebung nur fuer den Claude-Code-Unterprozess des Agenten (ClaudeAgentOptions
-# .env in _einstellungen()). Claude Code 2.1.300 lagert lange Bash-Befehle von
-# sich aus als Hintergrundaufgabe aus; CWB beendete sie dann sofort per
-# stop_task (_hintergrund_gestartet) - Ergebnis: Exit 137 mitten im Gradle-Build.
-# CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1 nimmt Bash run_in_background weg, der
-# Befehl laeuft im Vordergrund bis zum Zeitlimit. BASH_DEFAULT/MAX_TIMEOUT_MS
-# heben das Bash-Zeitlimit des Werkzeugs auf 600 s (passend zu ZEITLIMIT_RUN).
-BASH_ZEITLIMIT_MS = 600_000
-AGENT_UMGEBUNG = {
-    "CLAUDE_CODE_DISABLE_BACKGROUND_TASKS": "1",
-    "BASH_DEFAULT_TIMEOUT_MS": str(BASH_ZEITLIMIT_MS),
-    "BASH_MAX_TIMEOUT_MS": str(BASH_ZEITLIMIT_MS),
-}
 
 
 def _hintergrund_warnung(aktive: dict[str, str]) -> str | None:
@@ -485,7 +520,7 @@ def _limit_eintrag(info: Any) -> dict[str, Any] | None:
 # Block 36 (Kontingent-Anzeige): Farbstufen fuer Kopfzeile und F2 - unter
 # KONTINGENT_FARBE_WARNUNG ruhig ("normal"), darueber gelblich/orange
 # ("warnung"), ab KONTINGENT_FARBE_KRITISCH rot ("kritisch"). Fest verdrahtet,
-# anders als die in F12 -> Verhalten einstellbare Sparmodus-Schwelle (Standard
+# anders als die in F12 -> Revolver einstellbare Sparmodus-Schwelle (Standard
 # ebenfalls 95 %, siehe Sitzung.sparmodus_aktiv) - das hier ist reine
 # Darstellung, nicht konfigurierbar.
 KONTINGENT_FARBE_WARNUNG = 90
@@ -553,8 +588,7 @@ def _sparmodus_erforderlich(limit_woche: dict | None, schwelle_prozent: int) -> 
     """Block 36, Punkt 4: wahr, wenn die zuletzt gemeldete Wochenauslastung
     (Feld "utilization") die in F12 -> Verhalten eingestellte Schwelle
     erreicht oder ueberschreitet. Ersetzt die fruehere reine Statuspruefung
-    (status=="allowed_warning", SDK-intern unveraenderlich) durch einen von
-    vom Nutzer einstellbaren Prozentwert; ohne bekannte Prozentzahl nie aktiv."""
+    (status=="allowed_warning", SDK-intern unveraenderlich) durch einen frei einstellbaren Prozentwert; ohne bekannte Prozentzahl nie aktiv."""
     prozent = _kontingent_prozent(limit_woche)
     return prozent is not None and prozent >= schwelle_prozent
 
@@ -604,12 +638,6 @@ def _kontingent_zustand_berechnen(limit_funf_stunden: dict | None,
         "woche_anzeige": woche_anzeige,
         "sitzung_anzeige": sitzung_anzeige,
         "woche_prozent": woche_prozent,
-        # Fuer core/kontingent.py (Stand ueberschreiben): Prozent und Reset-Zeiten
-        "sitzung_prozent": sitzung_prozent,
-        "sitzung_reset": _kontingent_uhrzeit(
-            (limit_funf_stunden or {}).get("resets_at"), False) or None,
-        "woche_reset": _kontingent_uhrzeit(
-            (limit_woche or {}).get("resets_at"), True) or None,
     }
 
 
@@ -628,31 +656,12 @@ class Sitzung:
         bei_rueckfrage: FrageRuf | None = None,
         bei_verbrauch: VerbrauchRuf | None = None,
         modell: str | None = None,
-        system_zusatz: str | None = None,
-        zusatz_server: dict[str, Any] | None = None,
-        schlank: bool = False,
-        bei_werkzeug: Any = None,
-        bei_werkzeug_ergebnis: Any = None,
     ):
         self.wache = wache
-        # Befehlsanzeige der Orchestrator-Ansicht: bei_werkzeug(name, eingabe)
-        # und bei_werkzeug_ergebnis(name, eingabe, status, text) mit status
-        # "fertig", "fehler" oder "abgelehnt". Ohne Rueckruf aendert sich nichts.
-        self.bei_werkzeug = bei_werkzeug
-        self.bei_werkzeug_ergebnis = bei_werkzeug_ergebnis
-        self._werkzeug_offen: dict[str, tuple[str, dict]] = {}
-        self._ablehnung_offen = False
-        # Orchestrator-Sitzung (core/orchestrator.py): eigener Systemtext,
-        # zusaetzliche eingebettete Werkzeug-Server und der "schlanke" Lauf.
-        # Schlank heisst: kein Git-Sicherungspunkt (die normale Sitzung haelt
-        # den Projektstand allein), kein Projektwissen/Nachtrag, kein
-        # Code-Index- oder Landkartenlauf, kein Auftragsprotokoll im Projekt.
-        # Alle drei Vorgaben stehen auf "unveraendert", damit die normale
-        # Sitzung sich nicht aendert.
-        self.system_zusatz = system_zusatz
-        self.zusatz_server = dict(zusatz_server or {})
-        self.schlank = bool(schlank)
         self.bei_ereignis = bei_ereignis or (lambda e: None)
+        # Unlesbare einstellungen.json: einmal laut ansagen (core/sicherheit.py).
+        sicherheit_modul.LESEFEHLER_MELDER = lambda satz: self._melde(
+            Zustand.FEHLER, satz, satz, "", ablehnung=True)
         self.bei_text = bei_text or (lambda t: None)
         self.bei_rueckfrage = bei_rueckfrage
         self.bei_verbrauch = bei_verbrauch or (lambda v: None)
@@ -682,6 +691,13 @@ class Sitzung:
         # auftrag(), Verarbeitung von TaskStartedMessage/TaskNotification-
         # Message/TaskUpdatedMessage).
         self._hintergrundaufgaben: dict[str, str] = {}
+        # Hintergrundaufgaben, die schon VOR dem laufenden Auftrag offen waren
+        # (nur neue machen eine Antwort zum Zwischenstand, siehe auftrag()).
+        self._aufgaben_vor_auftrag: set[str] = set()
+        # Index in der Antwortliste, ab dem die letzte Runde beginnt (der
+        # Endbericht), und ob die Wartegrenze eines Zwischenstands ablief.
+        self._endrunde_ab = 0
+        self._zwischenstand_abgelaufen = False
         # Suchpflicht vor Aenderungen (Block C6, Teil B): welche der beiden
         # Nachschlage-Werkzeuge in dieser Sitzung ueberhaupt verbunden sind
         # (gefuellt beim Verbinden ueber get_mcp_status), ob im laufenden
@@ -718,8 +734,6 @@ class Sitzung:
                pfad: str = "", taetigkeit: str = "", ablehnung: bool = False,
                hinweis: bool = False) -> None:
         ereignis = Ereignis(zustand, ansage, detail, pfad, taetigkeit, ablehnung, hinweis)
-        if ablehnung:
-            self._ablehnung_offen = True
         self.schritte.append(ereignis)
         try:
             self.bei_ereignis(ereignis)
@@ -880,10 +894,7 @@ class Sitzung:
         Suchpflicht eingeschaltet ist, in dieser Sitzung mindestens ein
         Nachschlage-Werkzeug verbunden ist und im laufenden Auftrag noch
         keines davon aufgerufen wurde (Block C6, Teil B)."""
-        # Die schlanke Orchestrator-Sitzung bekommt das Gedaechtnis als
-        # Startblock (core/orchestrator.py, startblock_bauen): die Pflicht
-        # gilt dort als erfuellt.
-        if self.schlank or self._nachschlage_erfuellt or not self._nachschlage_verfuegbar:
+        if self._nachschlage_erfuellt or not self._nachschlage_verfuegbar:
             return False
         if not einstellungen_lesen().get("suchpflicht_vor_aenderungen", False):
             return False
@@ -902,7 +913,10 @@ class Sitzung:
         log.info("Suchpflicht: Schreiben abgelehnt vor erster Suche (%s): %s", name, ziel)
         if self._protokoll is not None:
             self._protokoll["suchpflicht_ablehnungen"] += 1
-        return PermissionResultDeny(message=MELDUNG_SUCHPFLICHT)
+        meldung = MELDUNG_SUCHPFLICHT
+        if sys.platform == "win32":
+            meldung = "Erst nachschlagen: Rufe memory_search mit Stichworten zum Auftrag auf."
+        return PermissionResultDeny(message=meldung)
 
     async def _darf_werkzeug(
         self, name: str, eingabe: dict[str, Any], kontext: ToolPermissionContext
@@ -933,7 +947,13 @@ class Sitzung:
                 urteil = self.wache.darf_pfad(pfad)
                 if urteil.verboten:
                     return self._ablehnen(urteil, urteil.ziel() or pfad)
-                if urteil.hinweis:
+                if urteil.stufe is Stufe.RUECKFRAGE:
+                    # Strenge Ordnergrenze: erst fragen, dann zugreifen.
+                    antwort = await self._frage(urteil.begruendung, urteil.ziel() or pfad)
+                    if not isinstance(antwort, PermissionResultAllow):
+                        return antwort
+                    self.wache.grenze.ordner_erlauben(urteil.ziel() or pfad)
+                elif urteil.hinweis:
                     self._hinweis_geben(urteil, pfad)
 
             if name == "Bash":
@@ -1075,39 +1095,6 @@ class Sitzung:
         if name in NETZ_WERKZEUGE:
             return str(eingabe.get("url") or eingabe.get("query") or "")
         return str(eingabe)[:200] if eingabe else ""
-
-    def _werkzeug_gemeldet(self, block: ToolUseBlock) -> None:
-        """Gibt den Aufruf an die Befehlsanzeige weiter (falls eine da ist)."""
-        if self.bei_werkzeug is None and self.bei_werkzeug_ergebnis is None:
-            return
-        eingabe = dict(block.input or {})
-        self._werkzeug_offen[block.id] = (block.name, eingabe)
-        if self.bei_werkzeug is not None:
-            try:
-                self.bei_werkzeug(block.name, eingabe)
-            except Exception as fehler:  # noqa: BLE001
-                log.exception("Werkzeug-Rueckruf gescheitert: %s", fehler)
-
-    def _werkzeug_ergebnisse_melden(self, nachricht: UserMessage) -> None:
-        if self.bei_werkzeug_ergebnis is None or isinstance(nachricht.content, str):
-            return
-        for block in nachricht.content:
-            if not isinstance(block, ToolResultBlock):
-                continue
-            name, eingabe = self._werkzeug_offen.pop(block.tool_use_id, ("", {}))
-            text = self._protokoll_ergebnis_text(block)
-            if block.is_error and self._ablehnung_offen:
-                status = "abgelehnt"
-            elif block.is_error:
-                status = "fehler"
-                text = text.removeprefix("Fehler: ")
-            else:
-                status = "fertig"
-            self._ablehnung_offen = False
-            try:
-                self.bei_werkzeug_ergebnis(name, eingabe, status, text)
-            except Exception as fehler:  # noqa: BLE001
-                log.exception("Werkzeug-Ergebnisrueckruf gescheitert: %s", fehler)
 
     def _protokoll_werkzeug_erfassen(self, block: ToolUseBlock) -> None:
         if self._protokoll is None:
@@ -1274,6 +1261,7 @@ class Sitzung:
         # etwas ein. Fuer die bereits laufende Sitzung wirkt das nicht - add_dirs
         # geht als Startparameter an den CLI-Unterprozess und laesst sich dort
         # nicht nachtraeglich erweitern.
+        cli_optionen = _cli_startoptionen()
         zusatzordner = [eintrag["pfad"] for eintrag in freigaben_lesen()]
         # Memory Hub eingebettet statt als externer, in ~/.claude.json
         # registrierter Prozess (Block 61, Teil A). Scheitert das Laden,
@@ -1281,12 +1269,14 @@ class Sitzung:
         # _memory_hub_server).
         mcp_server = _memory_hub_server()
         mcp_servers = {"memory-hub": mcp_server} if mcp_server else {}
-        mcp_servers.update(self.zusatz_server)
+        gesperrt = HINTERGRUND_WERKZEUGE_GESPERRT
+        if sys.platform == "win32":
+            gesperrt = [*gesperrt, "mcp__code-index__*"]
         return ClaudeAgentOptions(
+            **cli_optionen,
             cwd=str(self.wache.projekt.pfad),
             add_dirs=zusatzordner,
-            system_prompt={"type": "preset", "preset": "claude_code",
-                           "append": self.system_zusatz or SYSTEM_ZUSATZ},
+            system_prompt={"type": "preset", "preset": "claude_code", "append": SYSTEM_ZUSATZ},
             setting_sources=["user", "project"],
             permission_mode="default",
             can_use_tool=self._darf_werkzeug,
@@ -1302,8 +1292,7 @@ class Sitzung:
             # erlaubt (fuer #RUN#/#ADMIN# unverzichtbar); ein Bash-Befehl im
             # Hintergrund laesst sich damit nicht sperren, dafuer bleibt die
             # Erkennung in auftrag() (TaskStartedMessage).
-            disallowed_tools=HINTERGRUND_WERKZEUGE_GESPERRT,
-            env=dict(AGENT_UMGEBUNG),
+            disallowed_tools=gesperrt,
             # Werkzeugergebnisse mit eingebetteten Bildern ueberschreiten die
             # Vorgabe des SDK (1 MB) leicht; dann stirbt dessen Lesefaden
             # und die Sitzung liefert still nichts mehr (siehe auftrag()).
@@ -1312,6 +1301,8 @@ class Sitzung:
 
     async def verbinden(self) -> None:
         if self.klient is not None:
+            return
+        if revolver.bauer_aus_grund("Claude", einstellungen_lesen()):
             return
         self.klient = ClaudeSDKClient(options=self._einstellungen())
         try:
@@ -1324,22 +1315,16 @@ class Sitzung:
         await self._modelle_lesen()
         await self._nachschlage_werkzeuge_lesen()
 
-        if self.schlank:
-            self.wissen = None
-            self._kontext_ausstehend = ""
-        else:
-            self.wissen = Wissen(self.wache.projekt.pfad, self.wache.projekt.name)
-            self.wissen.einrichten()
-            self._kontext_ausstehend = self.wissen.kontextblock()
+        self.wissen = Wissen(self.wache.projekt.pfad, self.wache.projekt.name)
+        self.wissen.einrichten()
+        self._kontext_ausstehend = self.wissen.kontextblock()
         self._auftraege_seit_kontext = 0
 
         self._melde(Zustand.BEREIT, f"Projekt geoeffnet: {self.wache.projekt.name}")
-        log.info("Sitzung verbunden fuer %s, Modell %s%s", self.wache.projekt.pfad,
-                 self.modell_name, " (schlank)" if self.schlank else "")
+        log.info("Sitzung verbunden fuer %s, Modell %s", self.wache.projekt.pfad, self.modell_name)
 
-        if not self.schlank:
-            self._code_index_anstossen()
-            self._landkarte_anstossen()
+        self._code_index_anstossen()
+        self._landkarte_anstossen()
 
     def _landkarte_anstossen(self) -> None:
         """Erzeugt/aktualisiert wissen/landkarte.md im Hintergrund (core/
@@ -1360,11 +1345,23 @@ class Sitzung:
         """Stoesst das Nachindizieren des offenen Projekts an, ohne die
         Sitzung zu blockieren: erst geaenderte Dateien, bei einem unbekannten
         Projekt (kein Manifest) automatisch alles - das kann bei einem neuen
-        oder grossen Projekt Minuten dauern, der Nutzer nimmt das bewusst in Kauf.
+        oder grossen Projekt Minuten dauern, das wird bewusst in Kauf genommen.
         Ein veralteter Index zeigt sonst auf Codestellen, die es nicht mehr
         gibt. Laeuft als eigener Prozess im Hintergrund weiter; eine kurze
         Ansage markiert Start und Ende. Gibt es das Werkzeug nicht oder
         scheitert der Start, wird nur geloggt."""
+        global _code_index_fehlend_gemeldet
+        if sys.platform == "win32":
+            if not _code_index_fehlend_gemeldet:
+                _code_index_fehlend_gemeldet = True
+                self._melde(Zustand.BEREIT, "Unter Windows ist der Code-Index ausgeschaltet. "
+                            "Die normale Textsuche steht zur Verfügung.", hinweis=True)
+            return
+        if importlib.util.find_spec("chromadb") is None:
+            if not _code_index_fehlend_gemeldet:
+                _code_index_fehlend_gemeldet = True
+                log.info("Code-Index übersprungen: chromadb nicht installiert")
+            return
         cli = INDEX_ORDNER / "cli.py"
         if not cli.is_file():
             return
@@ -1374,7 +1371,7 @@ class Sitzung:
             prozess = subprocess.Popen(
                 [sys.executable, str(cli), pfad],
                 cwd=str(INDEX_ORDNER), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                text=True, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                text=True,
             )
         except Exception as fehler:  # noqa: BLE001
             log.warning("Code-Index nicht gestartet: %s", fehler)
@@ -1392,7 +1389,7 @@ class Sitzung:
         Ohne Zeitlimit wuerde ein haengender Index-Prozess (z.B. ein Modell-
         Download ohne Antwort) fuer immer in communicate() stehenbleiben: die
         Start-Ansage waere gesagt, aber nie ein Ergebnis oder ein Fehler -
-        der Nutzer wartet dann auf etwas, das nie kommt. Jeder Ausgang meldet
+        Man wartet dann auf etwas, das nie kommt. Jeder Ausgang meldet
         sich deshalb entweder per `_melde` (hoerbar) oder wenigstens per Log."""
         try:
             ausgabe, fehlerausgabe = prozess.communicate(timeout=CODE_INDEX_ZEITLIMIT)
@@ -1462,6 +1459,9 @@ class Sitzung:
            "pending" (der Verbindungsaufbau laeuft im Hintergrund weiter);
            eine einzelne Abfrage ohne kurzes Nachfragen traf so gut wie immer
            auf eine noch leere Liste."""
+        erwartete_werkzeuge = NACHSCHLAGE_WERKZEUGE
+        if sys.platform == "win32":
+            erwartete_werkzeuge = {MEMORY_SEARCH_WERKZEUG}
         self._nachschlage_verfuegbar = set()
         for versuch in range(NACHSCHLAGE_STATUS_VERSUCHE):
             try:
@@ -1482,8 +1482,8 @@ class Sitzung:
                 # bereits gefundenes Werkzeug bleibt erhalten, auch wenn ein
                 # spaeterer Versuch (anderer Server, andere Reihenfolge) es
                 # nicht erneut liefert.
-                self._nachschlage_verfuegbar |= (werkzeugnamen & NACHSCHLAGE_WERKZEUGE)
-            if self._nachschlage_verfuegbar >= NACHSCHLAGE_WERKZEUGE:
+                self._nachschlage_verfuegbar |= (werkzeugnamen & erwartete_werkzeuge)
+            if self._nachschlage_verfuegbar >= erwartete_werkzeuge:
                 return  # beide bekannten Werkzeuge gefunden, kein weiteres Warten noetig
             if versuch < NACHSCHLAGE_STATUS_VERSUCHE - 1:
                 await asyncio.sleep(NACHSCHLAGE_STATUS_WARTEZEIT)
@@ -1556,7 +1556,13 @@ class Sitzung:
             return PermissionResultDeny(message="Bei der Schaerfung sind keine Werkzeuge erlaubt")
 
         fehlerstrom = Fehlerstrom("Schaerfung")
+        try:
+            cli_optionen = _cli_startoptionen()
+        except claude_windows.ClaudeCodeFehlt as fehler:
+            self._melde(Zustand.FEHLER, str(fehler))
+            return " ".join(roh.split())[:200]
         einstellungen = ClaudeAgentOptions(
+            **cli_optionen,
             cwd=str(self.wache.projekt.pfad),
             model="claude-haiku-4-5",
             max_turns=1,
@@ -1624,19 +1630,24 @@ class Sitzung:
         """Fuehrt einen Auftrag aus. Rueckgabe: Bilanz fuer die Ansage."""
         bilder = bilder or []
         await self.verbinden()
+        if self.klient is None:
+            return {"antwort": "", "geaendert": [], "fehler": "Bauer ausgeschaltet: Claude",
+                    "abgebrochen": False, "schritte": 0}
 
         self.fehlerstrom.leeren()
         self._abbruch = False
         self.laeuft = True
         self.begonnen = datetime.now()
         self.schritte.clear()
-        self._nachschlage_erfuellt = self.schlank
+        self._nachschlage_erfuellt = False
         self._limit_erkannt = None
+        self._aufgaben_vor_auftrag = set(self._hintergrundaufgaben)
+        self._endrunde_ab = 0
+        self._zwischenstand_abgelaufen = False
         werte = einstellungen_lesen()
         suchpflicht_erforderlich = (
             bool(self._nachschlage_verfuegbar)
             and werte.get("suchpflicht_vor_aenderungen", False)
-            and not self.schlank
         )
         self._protokoll = {
             "auftrag": text,
@@ -1650,15 +1661,10 @@ class Sitzung:
             "suchpflicht_ablehnungen": 0,
         }
 
-        if self.schlank:
-            # Nur die Meldung fremder Ordner zuruecksetzen; kein git add/commit/
-            # push mitten im Projekt, waehrend die normale Sitzung dort arbeitet.
-            self.wache.grenze.auftrag_beginnen()
-            punkt = None
-        else:
-            punkt = self.wache.auftrag_beginnen(text)
-            if punkt is None:
-                self._melde(Zustand.FEHLER, "Kein Sicherungspunkt moeglich")
+        punkt = self.wache.auftrag_beginnen(text)
+        if punkt is None:
+            grund = getattr(self.wache.netz, "letzter_grund", "") or "Grund unbekannt, siehe cwb_fehler.log"
+            self._melde(Zustand.FEHLER, f"Kein Sicherungspunkt moeglich: {grund}")
 
         self._melde(Zustand.DENKT, "Auftrag laeuft")
         antwort: list[str] = []
@@ -1709,13 +1715,24 @@ class Sitzung:
                 f"{sendetext}"
             )
 
+        # Reste einer frueheren Antwort (z.B. die Folgeantwort einer
+        # Hintergrundaufgabe) gehoeren nicht zu diesem Auftrag.
+        if not await self._strom_vorab_leeren():
+            await self._neu_verbinden()
+
+        grund = revolver.bauer_aus_grund("Claude", einstellungen_lesen())
+        if grund:
+            self.laeuft = False
+            return {"antwort": "", "geaendert": [], "fehler": grund,
+                    "abgebrochen": False, "schritte": 0, "sicherungspunkt": punkt}
+
         try:
             if bilder:
                 await self.klient.query(self._eingabe(sendetext, bilder))
             else:
                 await self.klient.query(sendetext)
 
-            async for nachricht in self.klient.receive_response():
+            async for nachricht in self._antwortstrom(antwort):
                 if self._abbruch:
                     break
 
@@ -1727,12 +1744,10 @@ class Sitzung:
                         elif isinstance(block, ThinkingBlock):
                             self._melde(Zustand.DENKT, "Ueberlegt")
                         elif isinstance(block, ToolUseBlock):
-                            self._werkzeug_gemeldet(block)
                             self._melde_werkzeug(block)
                             self._protokoll_werkzeug_erfassen(block)
 
                 elif isinstance(nachricht, UserMessage):
-                    self._werkzeug_ergebnisse_melden(nachricht)
                     self._protokoll_ergebnisse_erfassen(nachricht)
 
                 elif isinstance(nachricht, TaskStartedMessage):
@@ -1763,6 +1778,12 @@ class Sitzung:
                         self.limit_funf_stunden = eintrag
                     elif typ in WOCHENFENSTER_TYPEN:
                         self.limit_woche = eintrag
+                    # Dauerhaft merken (kontingent.json, Quelle "sdk"); ein
+                    # Schreibfehler darf den Strom nie stoeren.
+                    try:
+                        claude_limits.festhalten(eintrag)
+                    except Exception:  # noqa: BLE001
+                        log.exception("Ratenlimit nicht dauerhaft gemerkt")
 
                 elif isinstance(nachricht, ResultMessage):
                     ergebnis_da = True
@@ -1791,13 +1812,28 @@ class Sitzung:
         # den laufenden Aufruf bei "rejected" ab, eine frische Verbindung
         # ist die sicherere Grundlage fuer den Fortsetzungsversuch.
         kontingent = _kontingent_aus_limit(self._limit_erkannt)
+        if kontingent is None and fehlermeldung and not self._abbruch \
+                and modellwechsel.ist_limit_text(fehlermeldung):
+            # Kein RateLimitEvent, aber der Fehlertext (Ausnahme oder
+            # ResultMessage mit is_error) nennt Limit/Ueberlastung.
+            freigabe = revolver.freigabezeit_aus_text(fehlermeldung, datetime.now())
+            kontingent = {"resets_at": freigabe.timestamp() if freigabe else None,
+                          "rate_limit_type": None,
+                          "quelle": "Fehlertext: " + fehlermeldung[:120]}
+            log.warning("Kontingent aus Fehlertext erkannt: %s", fehlermeldung[:200])
         if kontingent is not None:
+            kontingent["modell"] = modellwechsel.kurzname(self.modell)
             fehlermeldung = ""
             verbindung_tot = True
             log.warning(
                 "Kontingent erschoepft (Typ %s, Freigabe %s) - Auftrag wird spaeter "
                 "fortgesetzt", kontingent["rate_limit_type"], kontingent["resets_at"],
             )
+
+        if self._zwischenstand_abgelaufen:
+            # Die Folgeantwort kam nicht: Strom unklar, frisch verbinden.
+            verbindung_tot = True
+            self._hintergrundaufgaben.clear()
 
         if self._abbruch and not ergebnis_da and not verbindung_tot:
             # Der Rest der abgebrochenen Antwort liegt noch im Strom. Wird er
@@ -1815,8 +1851,7 @@ class Sitzung:
             )
 
         geaendert = self.wache.auftrag_bilanz()
-        if not self.schlank:
-            self._protokoll_schreiben(geaendert)
+        self._protokoll_schreiben(geaendert)
 
         if kontingent is not None:
             self._melde(Zustand.WARTET_KONTINGENT, "Kontingent erschöpft")
@@ -1834,8 +1869,14 @@ class Sitzung:
         elif not self._abbruch:
             await self._nachtrag_stellen()
 
+        # Bei einem Zwischenstand mit Folgeantwort ist nur die letzte Runde
+        # der Bericht; fehlt dort der Text oder lief die Grenze ab, zaehlt
+        # alles Gesprochene.
+        endtext = "\n".join(antwort[self._endrunde_ab:]).strip()
+        if self._zwischenstand_abgelaufen or not endtext:
+            endtext = "\n".join(antwort).strip()
         ergebnis = {
-            "antwort": "\n".join(antwort).strip(),
+            "antwort": endtext,
             "geaendert": geaendert,
             "fehler": fehlermeldung,
             "abgebrochen": self._abbruch,
@@ -1851,10 +1892,144 @@ class Sitzung:
         # Eine Warnung hier heisst: der Auftrag ist zu Ende, aber mindestens
         # eine Hintergrundaufgabe laeuft noch.
         warnung = _hintergrund_warnung(self._hintergrundaufgaben)
+        if self._zwischenstand_abgelaufen:
+            warnung = ZWISCHENSTAND_HINWEIS
+            ergebnis["zwischenstand"] = True
         if warnung:
             ergebnis["hintergrund_warnung"] = warnung
             log.warning(warnung)
         return ergebnis
+
+    @staticmethod
+    def _text_ist_zwischenstand(text: str) -> bool:
+        """Wahr, wenn das Ende der Antwort sagt, dass etwas im Hintergrund laeuft."""
+        return bool(_ZWISCHENSTAND_TEXT.search(text[-600:]))
+
+    def _ist_zwischenstand(self, runde_text: str) -> bool:
+        """Antwort mit offener Hintergrundaufgabe dieses Auftrags (noch ohne
+        Abschluss-Meldung) oder mit dem Satz "laeuft im Hintergrund"."""
+        offen = [t for t in self._hintergrundaufgaben if t not in self._aufgaben_vor_auftrag]
+        return bool(offen) or self._text_ist_zwischenstand(runde_text)
+
+    async def _antwortstrom(self, antwort: list[str]) -> AsyncIterator[Any]:
+        """Liefert die Nachrichten des Auftrags. Endet eine Runde (ResultMessage)
+        als Zwischenstand, wird auf die Folgeantwort gewartet - hoechstens
+        ZWISCHENSTAND_GRENZE_SEKUNDEN, ein Not-Aus beendet das Warten sofort.
+        Erst die Folgeantwort ist das Ende des Auftrags."""
+        frist: float | None = None
+        loop = asyncio.get_running_loop()
+        while True:
+            runde_start = len(antwort)
+            self._endrunde_ab = runde_start
+            ergebnis = False
+            fehlerhaft = False
+            quelle = self.klient.receive_response().__aiter__()
+            lesen = None
+            try:
+                while True:
+                    # Kein wait_for auf __anext__: eine Absage schliesst den
+                    # Erzeuger. Die Leseaufgabe bleibt stehen, bis sie fertig ist.
+                    if lesen is None:
+                        lesen = asyncio.ensure_future(quelle.__anext__())
+                    if frist is None:
+                        await asyncio.wait({lesen})
+                    else:
+                        fertig, _ = await asyncio.wait(
+                            {lesen}, timeout=ZWISCHENSTAND_TAKT_SEKUNDEN)
+                        if not fertig:
+                            if self._abbruch:
+                                return
+                            if loop.time() >= frist:
+                                log.warning("Zwischenstand: keine Folgeantwort nach %ss, "
+                                            "Auftrag wird abgeschlossen",
+                                            ZWISCHENSTAND_GRENZE_SEKUNDEN)
+                                self._zwischenstand_abgelaufen = True
+                                return
+                            continue
+                    aufgabe, lesen = lesen, None
+                    try:
+                        nachricht = aufgabe.result()
+                    except StopAsyncIteration:
+                        break
+                    yield nachricht
+                    if isinstance(nachricht, ResultMessage):
+                        ergebnis = True
+                        fehlerhaft = bool(nachricht.is_error)
+            finally:
+                if lesen is not None and not lesen.done():
+                    lesen.cancel()
+                aclose = getattr(quelle, "aclose", None)
+                if aclose is not None:
+                    try:
+                        await aclose()
+                    except Exception:  # noqa: BLE001
+                        pass
+            if not ergebnis or fehlerhaft or self._abbruch:
+                return
+            if _kontingent_aus_limit(self._limit_erkannt) is not None:
+                return
+            runde_text = "\n".join(antwort[runde_start:])
+            if not self._ist_zwischenstand(runde_text):
+                return
+            if frist is None:
+                frist = loop.time() + ZWISCHENSTAND_GRENZE_SEKUNDEN
+            log.info("Zwischenstand erkannt (%d Zeichen), warte auf Folgeantwort",
+                     len(runde_text))
+            self._melde(Zustand.WARTET, "Wartet auf Hintergrund", "", "",
+                        "wartet auf Hintergrund")
+            if loop.time() >= frist:
+                self._zwischenstand_abgelaufen = True
+                return
+
+    async def _strom_vorab_leeren(self) -> bool:
+        """Prueft vor einem query(), ob noch Reste einer frueheren Antwort im
+        Strom liegen, und verwirft sie bis zur ResultMessage. Rueckgabe: ob der
+        Strom danach sauber ist. Geloggt werden nur Zeit, Anzahl und Laenge."""
+        if self.klient is None:
+            return True
+        quelle = self.klient.receive_response().__aiter__()
+        anzahl = 0
+        zeichen = 0
+        assistent = False
+        try:
+            try:
+                nachricht = await asyncio.wait_for(quelle.__anext__(), STROM_VORAB_SEKUNDEN)
+            except (asyncio.TimeoutError, StopAsyncIteration):
+                return True
+            except Exception as fehler:  # noqa: BLE001
+                log.warning("Strom vor dem Auftrag nicht pruefbar: %s", fehler)
+                return False
+            while True:
+                anzahl += 1
+                if isinstance(nachricht, AssistantMessage):
+                    assistent = True
+                    zeichen += sum(len(b.text) for b in nachricht.content
+                                   if isinstance(b, TextBlock))
+                if isinstance(nachricht, ResultMessage):
+                    log.warning("Rest im Strom vor dem Auftrag verworfen: %s, %d Nachrichten, "
+                                "%d Zeichen", datetime.now().strftime("%H:%M:%S"),
+                                anzahl, zeichen)
+                    return True
+                try:
+                    nachricht = await asyncio.wait_for(quelle.__anext__(), STROM_LEEREN_SEKUNDEN)
+                except StopAsyncIteration:
+                    return True
+                except asyncio.TimeoutError:
+                    log.warning("Rest im Strom vor dem Auftrag: %s, %d Nachrichten, %d Zeichen, "
+                                "kein Ende binnen %ss", datetime.now().strftime("%H:%M:%S"),
+                                anzahl, zeichen, STROM_LEEREN_SEKUNDEN)
+                    # Nur Systemmeldungen ohne Antworttext sind harmlos.
+                    return not assistent
+                except Exception as fehler:  # noqa: BLE001
+                    log.warning("Rest im Strom nicht abholbar: %s", fehler)
+                    return False
+        finally:
+            aclose = getattr(quelle, "aclose", None)
+            if aclose is not None:
+                try:
+                    await aclose()
+                except Exception:  # noqa: BLE001
+                    pass
 
     async def _strom_leeren(self) -> bool:
         """Holt nach einem Not-Aus den Rest der alten Antwort bis zur
@@ -1901,6 +2076,8 @@ class Sitzung:
         ins Tagebuch. Zeilen mit [OFFEN] kommen zusaetzlich in die offenen
         Punkte. Laeuft still, ohne Sprachausgabe."""
         if self.wissen is None or self.klient is None:
+            return
+        if revolver.bauer_aus_grund("Claude", einstellungen_lesen()):
             return
         try:
             await self.klient.query(NACHTRAG_ANWEISUNG)

@@ -1,94 +1,39 @@
-"""
-CWB - Code Workbench
-Kopfzeile des Ausgabefelds.
-
-Eine Reihe ueber dem Ausgabefeld traegt alles, was zum Stand der Arbeit
-gehoert, in dieser Reihenfolge (Block 81): das Zeichen fuer aktive
-Rueckfrage-Ausnahmen (Internet, Loeschen im Projekt, Installieren), die Zahl
-der aktiven Freigaben (Einstellungen, Reiter Freigaben), der Bruecken-Status
-(dauerhaft "Brücke: an"/"Brücke: aus", Einstellungen Reiter Verhalten), der
-Leitstand-Status (nur sichtbar, solange er fuer dieses Projekt an ist), die
-Modellanzeige, die Such-Effizienz, die Warteanzeige mit der Zahl der
-vorgemerkten Auftraege (leer, solange keiner wartet), die Eingangsanzeige mit
-der Zahl der Auftragsdateien im Eingangsordner, die auf ein anderes Projekt
-warten (Block 63, ebenfalls leer im Regelfall), und zuletzt die drei
-Tokenzaehler. Der Kontingent-Zustand (Block 36, zwei Felder Woche/Sitzung)
-steht seit Block 82 nicht mehr hier, sondern in der Statusleiste ueber dem
-Ausgabefeld (core/fenster.py, `_kontingent_zeigen`).
-Die Zaehler stehen unmittelbar nebeneinander in der Reihenfolge "Auftrag",
-"Sitzung", "Heute" - gleiche Breite, gleiche Gestalt, ohne Zwischenraum. Die
-Schaltflaeche zum Kopieren steht nicht in dieser Reihe (siehe unten). Ein
-eigenes Feld fuer die Statusmeldung gibt es nicht; die Meldung wird
-gesprochen und steht als Beschreibung an der Kopfzeile selbst.
-
-Jedes Feld zeigt immer sein eigenes Substantiv zusammen mit seinem Wert als
-ein zusammenhaengendes Textstueck ("Freigaben 6", "Brücke: an") - nie eine
-nackte Zahl und nie ein Wort ohne seinen Zustand. Eine
-Zahl kann dadurch nie faelschlich einem benachbarten Feld zugeschlagen
-werden, auch wenn die Reihe eng steht.
-
-Das geltende Schreibrecht ("Nur lesen" / "Lesen und Schreiben") steht nicht
-hier, sondern einzig an der Kachel ZUGRIFF_KENNUNG (F10, core/fenster.py) -
-eine zweite Anzeige derselben Information waere hier nur Redundanz. Die
-Modellwahl (das Auswaehlen) steht nicht hier, sondern in den Einstellungen
-(F12, Reiter Verhalten, core/einstellungen.py). Welches Modell dabei
-tatsaechlich verbunden ist, zeigt die Modellanzeige hier dauerhaft an
-(Block 70, Teil B, `modell_zeigen`) - anders als die uebrigen Felder in
-dieser Zeile ist sie nie leer.
-
-Taetigkeit und bearbeitete Datei stehen nicht mehr hier, sondern gross und
-fett direkt im Aktivitaetsbalken oben (core/fenster.py, Aktivitaetsbalken).
-
-Alle Felder werden an gleichbleibenden Beispieltexten gemessen und halten
-dieses Mass, solange das Fenster breit genug ist: kein Inhalt kann die Groesse
-aendern, darum rutscht das Ausgabefeld darunter nie auf und ab und in der Reihe
-verschiebt sich nichts. Die Zeile bleibt einzeilig; die Skalierung des ganzen
-Stilblatts (core/grundlagen.py, `stil_anwenden`) haelt Schrift und Abstaende
-schmaler Fenster klein genug, dass nichts umbricht.
-
-Reicht die Fensterbreite fuer eine einzige Zeile nicht mehr, bricht die Reihe
-um (Block 81, Klasse `ZeilenFluss`): Felder ruecken in eine zweite oder
-dritte Zeile, statt dass eines gekuerzt oder sein Wort weggelassen wird. Vor
-Block 81 schrumpfte stattdessen jedes Feld auf eine wortlose Kurzform
-("Brücke" statt "Brücke an", eine nackte Zahl statt "Freigaben 6") - dabei
-liess sich eine Zahl nicht mehr sicher ihrem Feld zuordnen, sobald sie direkt
-neben einem fremden Feld stand ("6 Brücke" las sich wie eine Zahl zur
-Brücke). Jedes Feld zeigt seither immer seinen vollstaendigen Text mit
-eigenem Substantiv; nur der Umbruch loest Platzmangel. So erzwingt die
-Kopfzeile trotzdem nie eine Mindestbreite - anders als vor Block 49, als die
-Beispieltexte zugleich die Untergrenze jedes Feldes waren (Qt-Labels ohne
-Zeilenumbruch melden ihre volle Textbreite auch als `minimumSizeHint`,
-`setMinimumWidth(0)` aendert daran nichts).
-
-Die Schaltflaeche zum Kopieren steht nicht mehr hier, sondern in einer eigenen
-schmalen Zeile direkt ueber dem Ausgabefeld (core/fenster.py) - dort gehoert
-sie hin, nicht in die Kopfzeile mit den Zaehlern.
-
-Aussehen kommt vollstaendig aus stil.qss. Im Python steht keine Gestaltung.
-"""
+"""Zwei feste Reihen für die Anzeigen im Ausgabekopf."""
 
 import logging
+from time import monotonic
 
-from PySide6.QtCore import QEvent, QPoint, QRect, QSize, Qt, Signal
+from PySide6.QtCore import QPoint, QRect, QSize, Qt, QTimer, Signal
+from PySide6.QtGui import QColor, QIcon, QPainter, QPen, QPixmap, QPolygonF
 from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QLayout,
+    QPushButton,
     QSizePolicy,
-    QTextEdit,
+    QVBoxLayout,
     QWidget,
 )
 
 try:
-    from .grundlagen import LOG_DATEI  # noqa: F401  (richtet das Log ein)
+    from .barrierefrei import beschreibung_setzen
+    from .lebenszeichen import Projektaktivitaet
+    from .grundlagen import (  # noqa: F401  (richtet das Log ein)
+        LOG_DATEI, SUCHE_MINDEST_AUFTRAEGE, such_effizienz_details,
+    )
 except ImportError:
-    from grundlagen import LOG_DATEI  # noqa: F401
+    from barrierefrei import beschreibung_setzen
+    from lebenszeichen import Projektaktivitaet
+    from grundlagen import (  # noqa: F401
+        LOG_DATEI, SUCHE_MINDEST_AUFTRAEGE, such_effizienz_details,
+    )
 
 log = logging.getLogger("cwb.kopfzeile")
 
 # Taetigkeit je Zustand, falls die Sitzung keine eigene mitschickt. Steht im
 # Aktivitaetsbalken (core/fenster.py), nie ein Dateiname oder Pfad.
 ZUSTAND_TAETIGKEIT = {
+    "arbeitet": "arbeitet",
     "bereit": "wartet",
     "schaerft": "denkt",
     "denkt": "denkt",
@@ -110,181 +55,16 @@ ZUSTAND_TAETIGKEIT = {
 ZUGRIFF_NUR_LESEN = "Nur lesen"
 ZUGRIFF_SCHREIBEN = "Lesen und Schreiben"
 
-# Warteanzeige: wie viele Auftraege noch hinter dem laufenden stehen. Wartet
-# keiner, bleibt das Feld leer und verborgen - eine Null waere nur Laerm. Die
-# Breite wird an einer zweistelligen Zahl gemessen und aendert sich nie.
-WARTE_BEISPIELE = ("Warten 99",)
-
-# Zeichen fuer die drei Rueckfrage-Ausnahmen (Einstellungen, Reiter
-# Verhalten). Bleibt leer, solange keine der drei an ist - die Breite wird
-# am laengsten moeglichen Text gemessen, damit nichts in der Reihe springt.
-# Block 81: kein Kurzmodus mehr, der volle Wortlaut steht bei wenig Platz
-# in einer eigenen Zeile (siehe ZeilenFluss), statt auf das blosse Zeichen
-# zu schrumpfen.
-SICHERHEITSHINWEIS_BEISPIELE = ("⚠ Internet · Löschen · Installieren",)
-
-# Zahl der aktiven Freigaben (Einstellungen, Reiter Freigaben). Die Breite
-# wird an einer zweistelligen Zahl gemessen und aendert sich nie.
-FREIGABEN_BEISPIELE = ("Freigaben 99",)
-
-# Statushinweis fuer den Schalter "Bruecke" (Einstellungen, Reiter Verhalten,
-# Umschalt+F8, core/fenster.py, Vorhaben "Bruecke" Stufe B3). Block 81:
-# dauerhaft sichtbar wie die Modellanzeige, nie nur "Brücke" ohne Zustand -
-# das Wort "an"/"aus" steht als eigener zusammenhaengender Text immer dabei,
-# damit keine Nachbarzahl faelschlich dazugelesen werden kann.
-BRUECKE_BEISPIELE = ("Brücke: an", "Brücke: aus")
-
-# Statushinweis fuer den Schalter "Leitstand" (Einstellungen, Reiter
-# Leitstand, Umschalt+F9, core/leitstand.py, Block 72). Bleibt leer, solange
-# Leitstand fuer dieses Projekt aus bzw. nicht eingerichtet ist - ab Werk der
-# Fall. Anders als Bruecke nicht dauerhaft sichtbar: ein Projekt ohne
-# Leitstand soll hier dauerhaft nichts anzeigen muessen.
-LEITSTAND_BEISPIELE = ("Leitstand an",)
-
-# "Such-Effizienz" (Block C10, umbenannt von "Suche gespart"): Grundwert vom
-# 21.09.2026 geteilt durch die aktuellen Lesezugriffe (Read, Grep, Glob,
-# lesende Bash-Befehle) vor der ersten Dateiänderung, mal 100 - keine
-# Token-Ersparnis. 100 % ist der Normalwert, mehr heißt gezielter gesucht,
-# weniger heißt umständlicher. Unter 5 Aufträgen seit Block C6 steht ein
-# Gedankenstrich statt einer Zahl (siehe such_effizienz_zeigen); die Breite
-# wird an beiden Beispielen gemessen. Block 81: zusaetzlich farbig gestuft
-# (stil.qss, Eigenschaft "effizienzstufe") - ab 100 % gruenlich, darunter
-# roetlich, siehe _such_effizienz_stufe.
-SUCH_EFFIZIENZ_BEISPIELE = ("Such-Effizienz –", "Such-Effizienz 999 %")
-
-# Modellanzeige (Block 70, Teil B): der Name des tatsaechlich verbundenen
-# Modells (core/modelle.py, anzeige_name) - dauerhaft sichtbar, nie leer, im
-# Unterschied zu den meisten anderen Feldern hier. Breite an allen vier
-# moeglichen Namen gemessen.
-MODELL_BEISPIELE = ("Sonnet 5", "Opus 5", "Haiku 4.5", "Fable 5.1")
-
-# Eingangsanzeige (Block 63): wie viele Auftragsdateien im Eingangsordner auf
-# ein ANDERES, nicht offenes Projekt warten (core/eingangsordner.py,
-# fremde_projekte) - leer und verborgen, solange keine solche Datei da liegt.
-# Nur die Gesamtzahl ist fest breit messbar (die Liste der Projektnamen waere
-# beliebig lang und wuerde wieder eine Mindestbreite erzwingen wie vor
-# Block 49); die Aufschluesselung je Projekt steht im Kurzhinweis/Vorlesetext.
-EINGANG_BEISPIELE = ("Eingang 99",)
-
-# Beispieltexte fuer die festen Breiten der Zahlenfelder rechts. Alle drei
-# Zaehler werden an allen drei Texten gemessen und bekommen dieselbe Breite,
-# damit sie als gleich grosse Reihe nebeneinander stehen. Block 81: kein
-# wortloser Kurzmodus mehr - "Auftrag"/"Sitzung"/"Heute" stehen immer dabei.
-AUFTRAG_BEISPIEL = "Auftrag 999.999"
-SITZUNG_BEISPIEL = "Sitzung 999.999"
-HEUTE_BEISPIEL = "Heute 999.999"
-ZAEHLER_BEISPIELE = (AUFTRAG_BEISPIEL, SITZUNG_BEISPIEL, HEUTE_BEISPIEL)
-
-
 def zahl_lang(anzahl: int) -> str:
     """Volle Zahl mit Punkt als Tausendertrenner: 342858 -> '342.858'."""
     return f"{int(anzahl):,}".replace(",", ".")
 
 
-def zahl_kurz(anzahl: int) -> str:
-    """Grosse Zahlen abgekuerzt, damit die Statuszeile lesbar bleibt:
-    1234567 -> '1,2 Mio', kleinere Zahlen unveraendert ausgeschrieben."""
-    anzahl = int(anzahl)
-    if anzahl >= 1_000_000:
-        return f"{anzahl / 1_000_000:.1f}".replace(".", ",") + " Mio"
-    return zahl_lang(anzahl)
-
-
 class Schrumpffeld(QLabel):
-    """Ein Feld der Kopfzeile mit fester Wunschbreite, das aber immer den
-    vollen Text zeigt - nichts wird mit Auslassungspunkten gekuerzt.
-
-    Solange Platz ist, haelt es die gemessene Wunschbreite - dadurch springt
-    in der Reihe nichts, wenn sich der Inhalt aendert.
-
-    Vor dem Messen steht die Wunschbreite auf null: dann meldet das Feld
-    seine echte Textbreite, und `masse_festlegen` misst nicht sich selbst.
-    """
-
-    def __init__(self, text: str = "", parent=None):
-        super().__init__(text, parent)
-        self._voller_text = text
-        self._wunschbreite = 0
-
-    def wunschbreite_setzen(self, breite: int) -> None:
-        """Uebernimmt das gemessene Mass als Wunsch- und Hoechstbreite."""
-        self._wunschbreite = max(0, int(breite))
-        self.setMinimumWidth(0)
-        # Keine Hoechstbreite: die gemessene Breite ist nur der Wunsch. Ist der
-        # Text laenger (anderes Modell, neue Schrift nach dem Skalieren), gilt
-        # seine echte Breite - gekuerzt wird nie.
-        self.setMaximumWidth(16777215)
-        self.updateGeometry()
-
-    def masse_zuruecksetzen(self) -> None:
-        """Gibt das Feld zum Messen frei: keine Grenze mehr."""
-        self._wunschbreite = 0
-        self.setMinimumWidth(0)
-        self.setMaximumWidth(16777215)
-        super().setText(self._voller_text)
+    """Textfeld mit Zugriff auf den vollständigen Text."""
 
     def voller_text(self) -> str:
-        return self._voller_text
-
-    def setText(self, text: str) -> None:
-        self._voller_text = text
-        super().setText(text)
-
-    def sizeHint(self) -> QSize:
-        masse = super().sizeHint()
-        if self._wunschbreite <= 0:
-            return masse
-        return QSize(max(self._wunschbreite, masse.width()), masse.height())
-
-    def changeEvent(self, ereignis) -> None:
-        super().changeEvent(ereignis)
-        # Neue Schrift (Skalierung des Stilblatts): die Reihe muss die neue
-        # Textbreite erfahren, sonst rechnet sie mit der alten.
-        if ereignis.type() in (QEvent.StyleChange, QEvent.FontChange):
-            self.updateGeometry()
-
-
-class Ausgabetext(QTextEdit):
-    """Ausgabefeld, das nur seine Mindesthoehe als Wunschhoehe meldet. Das
-    Standard-QTextEdit wuenscht sich rund 190 Pixel; die Arbeitsflaeche
-    (core/fenster.py) rechnet mit der Summe der Wunschhoehen, ob sie rollen
-    muss, und liesse sonst schon rollen, obwohl die Felder schrumpfen koennten.
-    Den uebrigen Platz bekommt das Feld ueber den Streckfaktor."""
-
-    def sizeHint(self) -> QSize:
-        return QSize(super().sizeHint().width(), self.minimumSizeHint().height())
-
-
-class Umbruchfeld(QLabel):
-    """Textfeld, das in einer umbrechenden Reihe (`ZeilenFluss`) seine ganze
-    Textbreite wuenscht, aber bei Platzmangel selbst umbricht und dann hoeher
-    wird, statt abgeschnitten zu werden. Die Wunschbreite ist die einzeilige
-    Textbreite plus etwas Luft fuer Rand und Rahmen aus stil.qss."""
-
-    def __init__(self, text: str = "", parent=None):
-        super().__init__(text, parent)
-        self.setWordWrap(True)
-        self.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Preferred)
-
-    def sizeHint(self) -> QSize:
-        mass = self.fontMetrics()
-        breite = mass.horizontalAdvance(self.text()) + mass.averageCharWidth() * 4
-        hoehe = self.heightForWidth(breite)
-        return QSize(breite, hoehe)
-
-    def minimumSizeHint(self) -> QSize:
-        mass = self.fontMetrics()
-        wort = max((mass.horizontalAdvance(w) for w in self.text().split()), default=0)
-        return QSize(wort + mass.averageCharWidth() * 2, mass.height())
-
-    def changeEvent(self, ereignis) -> None:
-        super().changeEvent(ereignis)
-        if ereignis.type() in (QEvent.StyleChange, QEvent.FontChange):
-            self.updateGeometry()
-
-    def setText(self, text: str) -> None:
-        super().setText(text)
-        self.updateGeometry()
+        return self.text()
 
 
 class KlickbaresFeld(Schrumpffeld):
@@ -294,10 +74,70 @@ class KlickbaresFeld(Schrumpffeld):
 
     geklickt = Signal()
 
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        # Per Tabulator erreichbar; Eingabe- oder Leertaste wirkt wie ein Klick.
+        self.setFocusPolicy(Qt.StrongFocus)
+
     def mousePressEvent(self, ereignis) -> None:
         if ereignis.button() == Qt.LeftButton:
             self.geklickt.emit()
         super().mousePressEvent(ereignis)
+
+    def keyPressEvent(self, ereignis) -> None:
+        if ereignis.key() in (Qt.Key_Return, Qt.Key_Enter, Qt.Key_Space):
+            if not ereignis.isAutoRepeat():
+                self.geklickt.emit()
+            ereignis.accept()
+            return
+        super().keyPressEvent(ereignis)
+
+
+class SchalterChip(QPushButton):
+    """Fordert das Umschalten an. Der Zustand kommt vom vorhandenen Setzer."""
+
+    def __init__(self, name: str, objektname: str):
+        super().__init__(f"{name}: aus")
+        self.setObjectName(objektname)
+        self.setAccessibleName(name)
+        self.setFocusPolicy(Qt.StrongFocus)
+        self.setCursor(Qt.PointingHandCursor)
+        self.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
+        self.setStyleSheet(f"#{objektname}:focus {{ border-color: #ffcc33; }}")
+
+    def keyPressEvent(self, ereignis) -> None:
+        if ereignis.key() in (Qt.Key_Return, Qt.Key_Enter):
+            if not ereignis.isAutoRepeat():
+                self.click()
+            ereignis.accept()
+            return
+        super().keyPressEvent(ereignis)
+
+
+def _zustandssymbol(widget, ok: bool) -> QIcon:
+    """Haken (ok) oder Kreuz als Symbol neben dem Text - die Form, damit der
+    Zustand nicht nur an der Farbe haengt. Die Groesse folgt der Schrift."""
+    kante = max(10, int(widget.fontMetrics().height() * 0.7))
+    karte = QPixmap(kante, kante)
+    karte.fill(Qt.transparent)
+    maler = QPainter(karte)
+    try:
+        maler.setRenderHint(QPainter.Antialiasing)
+        farbe = QColor("#6fdc8c") if ok else QColor("#ff6b6b")
+        maler.setPen(QPen(farbe, max(2.0, kante / 6), Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+        r = kante / 5
+        if ok:
+            maler.drawPolyline(QPolygonF([
+                QPoint(int(r), int(kante * 0.55)).toPointF(),
+                QPoint(int(kante * 0.42), int(kante - r * 1.2)).toPointF(),
+                QPoint(int(kante - r), int(r * 1.2)).toPointF(),
+            ]))
+        else:
+            maler.drawLine(int(r), int(r), int(kante - r), int(kante - r))
+            maler.drawLine(int(kante - r), int(r), int(r), int(kante - r))
+    finally:
+        maler.end()
+    return QIcon(karte)
 
 
 def such_effizienz_stufe(prozent: int | None) -> str:
@@ -316,6 +156,28 @@ def such_effizienz_stufe(prozent: int | None) -> str:
     if prozent >= 70:
         return "mittel"
     return "schlecht"
+
+
+# Breitester Text des Felds; die Feldbreite richtet sich danach, nicht nach dem Wert.
+SUCHE_BREITESTER_TEXT = "Effizienz 100 %"
+
+
+def such_effizienz_feldtext(details: dict) -> tuple[str, str]:
+    """Kurztext und Vorlesesatz des Such-Effizienz-Felds: "Effizienz 63 %" aus
+    gespart / (gespart + tatsaechlich benoetigte Zugriffe). Ohne Daten (zu
+    wenige Auftraege, kein Grundwert oder Nenner 0) "Effizienz –". Nie breiter als
+    SUCHE_BREITESTER_TEXT."""
+    gespart = max(0, int(details.get("gespart_zugriffe") or 0))
+    auftraege = int(details.get("auftraege") or 0)
+    schnitt = details.get("schnitt")
+    benoetigt = round(schnitt * auftraege) if schnitt and auftraege else 0
+    nenner = gespart + benoetigt
+    if (details.get("grundwert") is None or auftraege < SUCHE_MINDEST_AUFTRAEGE
+            or nenner <= 0):
+        return "Effizienz –", "Such-Effizienz noch nicht bekannt."
+    prozent = min(100, max(0, round(gespart / nenner * 100)))
+    return (f"Effizienz {prozent} %",
+            f"Such-Effizienz {prozent} Prozent, gespart ca. {gespart} Zugriffe.")
 
 
 def such_effizienz_einordnung(prozent: int | None) -> str:
@@ -338,14 +200,10 @@ class ZeilenFluss(QLayout):
     Zeilen fuer die aktuelle Breite noetig sind, meldet `heightForWidth` an
     das Layout, das die Kopfzeile in core/fenster.py traegt."""
 
-    def __init__(self, parent=None, abstand: int = 6, gruppe: bool = False):
+    def __init__(self, parent=None, abstand: int = 6):
         super().__init__(parent)
         self._eintraege: list = []
         self.setSpacing(abstand)
-        # Eine Gruppe (etwa die drei Zaehler) wuenscht sich die Breite aller
-        # Kinder in einer Zeile; die aeussere Reihe schiebt sie dann als Ganzes
-        # um. Die aeussere Reihe selbst meldet nur ihr breitestes Kind.
-        self._gruppe = gruppe
 
     def addItem(self, item) -> None:
         self._eintraege.append(item)
@@ -373,18 +231,6 @@ class ZeilenFluss(QLayout):
         self._anordnen(rect, nur_messen=False)
 
     def sizeHint(self) -> QSize:
-        if self._gruppe:
-            breite = hoehe = 0
-            sichtbar = [e for e in self._eintraege
-                        if not (e.widget() is not None and e.widget().isHidden())]
-            for eintrag in sichtbar:
-                masse = eintrag.sizeHint()
-                breite += masse.width()
-                hoehe = max(hoehe, masse.height())
-            breite += self.spacing() * max(0, len(sichtbar) - 1)
-            rand = self.contentsMargins()
-            return QSize(breite + rand.left() + rand.right(),
-                         hoehe + rand.top() + rand.bottom())
         return self.minimumSize()
 
     def minimumSize(self) -> QSize:
@@ -412,16 +258,11 @@ class ZeilenFluss(QLayout):
             if widget is not None and widget.isHidden():
                 continue
             masse = eintrag.sizeHint()
-            # Nie breiter als die Zeile: ein zu breites Feld bekommt die ganze
-            # Zeile und gibt, wenn es kann (Umbruch im Feld), die Hoehe dafuer
-            # an, statt rechts abgeschnitten zu werden.
-            if rect.width() > 0 and masse.width() > rect.width():
-                masse = QSize(rect.width(), masse.height())
-                if eintrag.hasHeightForWidth():
-                    masse.setHeight(max(masse.height(),
-                                        eintrag.heightForWidth(masse.width())))
+            if isinstance(widget, QWidget) and eintrag.hasHeightForWidth():
+                breite = min(masse.width(), rect.width())
+                masse = QSize(breite, eintrag.heightForWidth(breite))
             naechstes_x = x + masse.width()
-            if naechstes_x > rect.right() + 1 and zeilenhoehe > 0:
+            if naechstes_x > rect.x() + rect.width() and zeilenhoehe > 0:
                 x = rect.x()
                 y += zeilenhoehe + abstand
                 naechstes_x = x + masse.width()
@@ -433,9 +274,102 @@ class ZeilenFluss(QLayout):
         return y + zeilenhoehe - rect.y()
 
 
+class Kopfzeilenreihe(QHBoxLayout):
+    """Hält die Felder nebeneinander und passt bei Bedarf ihre Schrift an."""
+
+    def __init__(self):
+        super().__init__()
+        self.setContentsMargins(0, 0, 0, 0)
+        self.setSpacing(6)
+        self.skalierbare_felder = []
+        self.reservefeld = None
+        self.hervorgehobenes_feld = None
+        self._originalstile = {}
+        self._letzte_anpassung = None
+
+    def minimumSize(self) -> QSize:
+        return QSize(0, self.sizeHint().height())
+
+    def schrift_zuruecksetzen(self) -> None:
+        for feld, stil in self._originalstile.items():
+            feld.setStyleSheet(stil)
+            feld.setMinimumHeight(0)
+            feld.setMaximumHeight(16777215)
+        self._originalstile.clear()
+        self._letzte_anpassung = None
+
+    def _schrift_hervorheben(self) -> None:
+        feld = self.hervorgehobenes_feld
+        if feld is None:
+            return
+        feld.ensurePolished()
+        stil = self._originalstile.setdefault(feld, feld.styleSheet())
+        groesse = feld.font().pointSizeF() * 1.25
+        feld.setStyleSheet(f"{stil} #{feld.objectName()} {{ font-size: {groesse:.2f}pt; }}")
+
+    def _schrift_einpassen(self, felder, sichtbar, platz, mindestschrift=1.0) -> bool:
+        """Verkleinert die Schrift und prüft die tatsächlichen Qt-Maße."""
+        bedarf = sum(feld.sizeHint().width() for feld in sichtbar)
+        if bedarf <= platz:
+            return True
+        breite_der_felder = sum(feld.sizeHint().width() for feld in felder)
+        if not breite_der_felder:
+            return False
+        faktor = max(0.0, 1 - (bedarf - platz) / breite_der_felder)
+        groessen = {feld: feld.font().pointSizeF() for feld in felder}
+        for feld in felder:
+            self._originalstile.setdefault(feld, feld.styleSheet())
+            # Die Höhe der Reihe bleibt beim horizontalen Skalieren stabil.
+            feld.setFixedHeight(feld.sizeHint().height())
+        while True:
+            for feld, groesse in groessen.items():
+                stil = self._originalstile[feld]
+                schrift = min(groesse, max(mindestschrift, groesse * faktor))
+                feld.setStyleSheet(f"{stil} #{feld.objectName()} {{ font-size: {schrift:.2f}pt; }}")
+            if sum(feld.sizeHint().width() for feld in sichtbar) <= platz:
+                return True
+            if faktor * max(groessen.values()) <= mindestschrift:
+                return False
+            faktor = max(0.0, faktor - 0.05)
+
+    def _anpassungsschluessel(self, breite, felder):
+        return breite, tuple(
+            (feld, feld.text() if isinstance(feld, (QLabel, QPushButton)) else None,
+             feld.sizeHint().width()) for feld in felder
+        )
+
+    def setGeometry(self, rect: QRect) -> None:
+        sichtbar = [
+            widget for index in range(self.count())
+            if (widget := self.itemAt(index).widget()) is not None and not widget.isHidden()
+        ]
+        if self._anpassungsschluessel(rect.width(), sichtbar) != self._letzte_anpassung:
+            self.schrift_zuruecksetzen()
+            self._schrift_hervorheben()
+            skalierbar = [feld for feld in sichtbar if feld in self.skalierbare_felder]
+            platz = rect.width() - self.spacing() * max(0, len(sichtbar) - 1)
+            mindestschrift = 7.0 if self.reservefeld is not None else 1.0
+            passt = self._schrift_einpassen(skalierbar, sichtbar, platz, mindestschrift)
+            if not passt and self.reservefeld in sichtbar:
+                # Wenn die Such-Effizienz allein nicht ausreicht, geben
+                # beide Textfelder Platz ab. Der Kopieren-Knopf bleibt lesbar.
+                self.schrift_zuruecksetzen()
+                self._schrift_hervorheben()
+                self._schrift_einpassen([*skalierbar, self.reservefeld], sichtbar, platz)
+            self._letzte_anpassung = self._anpassungsschluessel(rect.width(), sichtbar)
+            # Die Box-Anordnung muss die gerade geänderten Schriftmaße übernehmen.
+            self.invalidate()
+        super().setGeometry(rect)
+
+
 class Ausgabekopf(QWidget):
     """Die Kopfzeile ueber dem Ausgabefeld. Sie zeigt nur an; entschieden wird
     nichts hier. Das Fenster setzt die Werte, die Kopfzeile stellt sie dar."""
+
+    bruecke_umschalten_angefordert = Signal()
+    leitstand_umschalten_angefordert = Signal()
+    such_effizienz_angetippt = Signal()
+    lebenszeichen_rot = Signal()
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -446,38 +380,28 @@ class Ausgabekopf(QWidget):
         self.nur_lesen = False
         self._status_text = "Verbinde …"
 
-        # Rohwerte je Feld, damit nach einem Schriftwechsel (masse_festlegen)
-        # neu gezeichnet werden kann, ohne dass das Fenster den Wert erneut
-        # liefern muss.
+        # Rohwerte der Anzeigen und der Aufträge für fremde Projekte.
         self._sicherheit_internet = False
         self._sicherheit_loeschen = False
         self._sicherheit_installieren = False
         self._freigaben_namen: list = []
         self._bruecke_an = False
+        self._bruecke_wartende = 0
+        self._bruecke_not_aus = False
         self._leitstand_an = False
-        self._such_prozent: int | None = None
         self._modell_lang = ""
         self._warte_anzahl = 0
         self._eingang_fremde: dict = {}
-        self._verbrauch: dict = {}
-        self._heute = 0
-        # Je Feld die bei masse_festlegen gemessene Breite.
-        self._breiten: dict = {}
-        self._hoehe = 0
+        self._eingang_anzahl = 0
+        self._kopieren_knopf = None
 
-        # Block 81: ZeilenFluss statt QHBoxLayout - bricht in eine neue Zeile
-        # um, statt ein Feld zu kuerzen oder sein Wort wegzulassen, siehe
-        # Modul-Doc. Kein addStretch mehr: die Felder stehen in genau der
-        # Reihenfolge da, in der sie unten angelegt werden.
-        quer = ZeilenFluss(self, abstand=6)
-        quer.setContentsMargins(0, 0, 0, 0)
-        # Ohne SetNoConstraint zwingt Qt diesem Widget per Vorgabe die Summe
-        # aller Mindestbreiten der Kinder als eigene Mindestbreite auf (hier
-        # vor allem durch #zaehlerreihe, siehe unten) - genau die Masche aus
-        # Block 49 (core/fenster.py, Fix dort betraf das Hauptfenster; hier
-        # betrifft es die Kopfzeile selbst). Das wuerde den Umbruch nie
-        # auslösen, weil die Reihe gar nicht erst schmaler werden dürfte.
-        quer.setSizeConstraint(QLayout.SizeConstraint.SetNoConstraint)
+        aufbau = QVBoxLayout(self)
+        aufbau.setContentsMargins(0, 0, 0, 0)
+        aufbau.setSpacing(6)
+        aufbau.setSizeConstraint(QLayout.SizeConstraint.SetNoConstraint)
+
+        self._statusreihe = quer = Kopfzeilenreihe()
+        aufbau.addLayout(quer)
 
         # Die Reihe beginnt mit dem Sicherheitshinweis. Taetigkeit und
         # bearbeitete Datei stehen gross im Aktivitaetsbalken oben
@@ -503,26 +427,13 @@ class Ausgabekopf(QWidget):
         self.freigabenanzeige.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
         quer.addWidget(self.freigabenanzeige)
 
-        # Statushinweis fuer die Bruecke zu claude.ai im Browser
-        # (Einstellungen, Reiter Verhalten, Umschalt+F8). Block 81: anders
-        # als zuvor dauerhaft sichtbar wie die Modellanzeige - "Brücke: an"
-        # oder "Brücke: aus" steht immer als ein zusammenhaengender Text da,
-        # nie nur das blosse Wort "Brücke" ohne Zustand.
-        self.bruecke_anzeige = Schrumpffeld("")
-        self.bruecke_anzeige.setObjectName("brueckenanzeige")
-        self.bruecke_anzeige.setAccessibleName("Brücken-Status")
-        self.bruecke_anzeige.setAlignment(Qt.AlignCenter)
-        self.bruecke_anzeige.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
+        self.bruecke_anzeige = SchalterChip("Brücke", "brueckenanzeige")
+        self.bruecke_anzeige.clicked.connect(self.bruecke_umschalten_angefordert)
+        self._bruecke_zeichnen()
         quer.addWidget(self.bruecke_anzeige)
 
-        # Statushinweis, solange Leitstand fuer dieses Projekt an ist
-        # (Einstellungen, Reiter Leitstand, Umschalt+F9). Aus bzw. nicht
-        # eingerichtet ist der Normalfall, dann bleibt das Feld leer.
-        self.leitstand_anzeige = Schrumpffeld("")
-        self.leitstand_anzeige.setObjectName("leitstandanzeige")
-        self.leitstand_anzeige.setAccessibleName("Leitstand-Status")
-        self.leitstand_anzeige.setAlignment(Qt.AlignCenter)
-        self.leitstand_anzeige.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
+        self.leitstand_anzeige = SchalterChip("Leitstand", "leitstandanzeige")
+        self.leitstand_anzeige.clicked.connect(self.leitstand_umschalten_angefordert)
         quer.addWidget(self.leitstand_anzeige)
 
         # Modellanzeige (Block 70, Teil B): der Name des tatsaechlich
@@ -532,223 +443,171 @@ class Ausgabekopf(QWidget):
         self.modellanzeige = Schrumpffeld("")
         self.modellanzeige.setObjectName("modellanzeige")
         self.modellanzeige.setAccessibleName("Modell")
-        self.modellanzeige.setAlignment(Qt.AlignCenter)
-        self.modellanzeige.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
+        quer.addStretch()
         quer.addWidget(self.modellanzeige)
+        quer.hervorgehobenes_feld = self.modellanzeige
 
-        # "Such-Effizienz" (Block C10), seit Block 81 zusaetzlich farbig
-        # gestuft (stil.qss). Nicht gesprochen - F2 "Wo stehen wir" nennt
-        # den Wert stattdessen als Satz.
-        self.such_effizienz = Schrumpffeld("")
+        self.such_effizienz = KlickbaresFeld("")
         self.such_effizienz.setObjectName("such_effizienz")
         self.such_effizienz.setAccessibleName("Such-Effizienz")
-        self.such_effizienz.setAlignment(Qt.AlignCenter)
-        self.such_effizienz.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
-        quer.addWidget(self.such_effizienz)
+        self.such_effizienz.setCursor(Qt.PointingHandCursor)
+        self.such_effizienz.geklickt.connect(self.such_effizienz_angetippt)
+        for feld in (self.modellanzeige, self.such_effizienz):
+            feld.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+            feld.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
+            feld.setStyleSheet(
+                f"#{feld.objectName()} {{ color: #FFD54A; font-weight: bold; }}"
+                # Fokus (Tabulator): goldene Flaeche mit dunkler Schrift. Muss
+                # hier stehen, weil dieses Blatt die Farbe aus stil.qss ueberstimmt.
+                f"#{feld.objectName()}:focus {{ background-color: #ffcc33; color: #101216; }}"
+            )
+        quer.skalierbare_felder = [
+            self.sicherheitshinweis, self.freigabenanzeige, self.bruecke_anzeige,
+            self.leitstand_anzeige, self.modellanzeige,
+        ]
+        self._zweite_reihe = Kopfzeilenreihe()
+        aufbau.addLayout(self._zweite_reihe)
 
-        # Warteanzeige: die Zahl der Auftraege, die hinter dem laufenden
-        # stehen. Sie ist leer und verborgen, solange keiner wartet, damit
-        # die Zeile im Normalfall ruhig bleibt. Geleert wird die
-        # Warteschlange mit F4.
-        self.warteanzeige = KlickbaresFeld("")
+        self.warteanzeige = KlickbaresFeld("Warteschlange 0")
         self.warteanzeige.setObjectName("warteanzeige")
         self.warteanzeige.setAccessibleName("Warteschlange")
+        self.warteanzeige.setCursor(Qt.PointingHandCursor)
         self.warteanzeige.setAlignment(Qt.AlignCenter)
         self.warteanzeige.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
-        # Antippen/Anklicken oeffnet "Warteschlange verwalten" (Block 60) -
-        # der Zeigerwechsel zeigt sehenden Nutzern, dass die Zahl klickbar
-        # ist; das Signal `geklickt` verbindet fenster.py.
-        self.warteanzeige.setCursor(Qt.PointingHandCursor)
-        # Verborgen, solange keiner wartet: ZeilenFluss uebergeht verborgene
-        # Felder vollstaendig, sie hinterlassen keine Luecke.
-        self.warteanzeige.setVisible(False)
-        quer.addWidget(self.warteanzeige)
-
-        # Eingangsanzeige (Block 63): Zahl der Auftragsdateien im
-        # Eingangsordner, die auf ein anderes, nicht offenes Projekt warten.
-        # Leer und verborgen, solange keine da liegt - der Normalfall.
-        self.eingangsanzeige = Schrumpffeld("")
-        self.eingangsanzeige.setObjectName("eingangsanzeige")
-        self.eingangsanzeige.setAccessibleName("Aufträge für andere Projekte")
-        self.eingangsanzeige.setAlignment(Qt.AlignCenter)
-        self.eingangsanzeige.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
-        self.eingangsanzeige.setVisible(False)
-        quer.addWidget(self.eingangsanzeige)
-
-        # Die drei Zaehler sitzen in einer eigenen Reihe ohne Zwischenraum:
-        # Auftrag, Sitzung, Heute - gleiche Breite, gleiche Gestalt, direkt
-        # aneinander, damit man sie als einen Block liest.
-        self.zaehlerreihe = QWidget()
-        self.zaehlerreihe.setObjectName("zaehlerreihe")
-        self.zaehlerreihe.setAccessibleName("Tokenzähler")
-        self.zaehlerreihe.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Preferred)
-        reihe = ZeilenFluss(self.zaehlerreihe, abstand=0, gruppe=True)
-        reihe.setContentsMargins(0, 0, 0, 0)
-        reihe.setSizeConstraint(QLayout.SizeConstraint.SetNoConstraint)
-
-        # Token dieses einen Auftrags
-        self.tokenzaehler = Schrumpffeld("Auftrag 0")
-        self.tokenzaehler.setObjectName("tokenzaehler")
-        self.tokenzaehler.setAccessibleName("Token dieses Auftrags")
-
-        # Gesamtsumme der laufenden Sitzung
-        self.sitzungszaehler = Schrumpffeld("Sitzung 0")
-        self.sitzungszaehler.setObjectName("sitzungszaehler")
-        self.sitzungszaehler.setAccessibleName("Token der ganzen Sitzung")
-
-        # Summe des ganzen Kalendertages, ueber alle Sitzungen und Neustarts
-        # hinweg. Sie kommt aus einstellungen.json und faengt um Mitternacht
-        # von selbst wieder bei null an.
-        self.tageszaehler = Schrumpffeld("Heute 0")
-        self.tageszaehler.setObjectName("tageszaehler")
-        self.tageszaehler.setAccessibleName("Token heute")
-
-        for zaehler in (self.tokenzaehler, self.sitzungszaehler, self.tageszaehler):
-            zaehler.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
-            zaehler.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
-            reihe.addWidget(zaehler)
-
-        quer.addWidget(self.zaehlerreihe)
-
-    # -- Masse --------------------------------------------------------------
-
-    def _breite_messen(self, teil: QLabel, beispiele) -> tuple[int, int]:
-        """Misst ein Feld an gleichbleibenden Beispieltexten und gibt Breite
-        und Hoehe des breitesten zurueck. Der eigene Text bleibt erhalten."""
-        merker = teil.text()
-        breite = hoehe = 0
-        for wort in beispiele:
-            teil.setText(wort)
-            masse = teil.sizeHint()
-            breite = max(breite, masse.width())
-            hoehe = max(hoehe, masse.height())
-        teil.setText(merker)
-        return breite, hoehe
-
-    def masse_festlegen(self) -> None:
-        """Legt die Masse der Kopfzeile fest: jedes Feld genau eine Textzeile
-        hoch, auf die Breite seiner gleichbleibenden Beispieltexte gemessen.
-        Kein Inhalt kann die Groesse eines einzelnen Feldes aendern - weder
-        eine grosse Zahl noch ein langer Freigaben-Zaehler.
-
-        Block 81: die Breite ist Wunsch und Obergrenze je Feld, keine
-        Untergrenze der ganzen Reihe - reicht die Fensterbreite fuer eine
-        Zeile nicht, bricht `ZeilenFluss` selbst in weitere Zeilen um (siehe
-        Modul-Doc), ohne dass ein Feld dafuer sein Wort verliert. Zusaetzlich
-        besorgt die Skalierung des ganzen Stilblatts (core/grundlagen.py,
-        `stil_anwenden`) das Schrumpfen von Schrift und Abstaenden."""
-        try:
-            felder = (
-                ("sicherheitshinweis", self.sicherheitshinweis, SICHERHEITSHINWEIS_BEISPIELE),
-                ("freigabenanzeige", self.freigabenanzeige, FREIGABEN_BEISPIELE),
-                ("bruecke_anzeige", self.bruecke_anzeige, BRUECKE_BEISPIELE),
-                ("leitstand_anzeige", self.leitstand_anzeige, LEITSTAND_BEISPIELE),
-                ("modellanzeige", self.modellanzeige, MODELL_BEISPIELE),
-                ("such_effizienz", self.such_effizienz, SUCH_EFFIZIENZ_BEISPIELE),
-                ("warteanzeige", self.warteanzeige, WARTE_BEISPIELE),
-                ("eingangsanzeige", self.eingangsanzeige, EINGANG_BEISPIELE),
-                ("tokenzaehler", self.tokenzaehler, ZAEHLER_BEISPIELE),
-                ("sitzungszaehler", self.sitzungszaehler, ZAEHLER_BEISPIELE),
-                ("tageszaehler", self.tageszaehler, ZAEHLER_BEISPIELE),
-            )
-            breiten = {}
-            hoehe = 0
-            for name, teil, beispiele in felder:
-                # Ohne Grenze messen, sonst misst das Feld seine eigene
-                # Wunschbreite vom letzten Mal.
-                teil.masse_zuruecksetzen()
-                breite, teilhoehe = self._breite_messen(teil, beispiele)
-                if breite <= 0 or teilhoehe <= 0:
-                    return
-                breiten[name] = breite
-                hoehe = max(hoehe, teilhoehe)
-
-            self._breiten = breiten
-            self._hoehe = hoehe
-            self._anzeige_aktualisieren()
-        except Exception as fehler:  # noqa: BLE001
-            log.exception("Maße der Kopfzeile nicht festgelegt: %s", fehler)
-
-    def _anzeige_aktualisieren(self) -> None:
-        """Setzt an jedem Feld die gemessene Wunschbreite und zeichnet alle
-        Anzeigen neu. Aufgerufen nach jedem Messen (masse_festlegen). Setzt
-        nie die Hoehe der ganzen Reihe fest - wie viele Zeilen sie braucht,
-        bestimmt allein `ZeilenFluss` je nach Fensterbreite."""
-        if not self._breiten:
-            return
-        for name, breite in self._breiten.items():
-            teil = getattr(self, name)
-            teil.wunschbreite_setzen(breite)
-            teil.setFixedHeight(self._hoehe)
-        self._sicherheitshinweis_zeichnen()
-        self._freigaben_zeichnen()
+        self._zweite_reihe.addWidget(self.warteanzeige)
+        self._zweite_reihe.addStretch()
+        self._zweite_reihe.addWidget(self.such_effizienz)
+        self._zweite_reihe.hervorgehobenes_feld = self.such_effizienz
+        self._zweite_reihe.skalierbare_felder = [self.such_effizienz]
+        self._zweite_reihe.reservefeld = self.warteanzeige
+        self._warteschlange_zeichnen()
         self._bruecke_zeichnen()
         self._leitstand_zeichnen()
         self._such_effizienz_zeichnen()
-        self._modell_zeichnen()
-        self._warteschlange_zeichnen()
-        self._eingang_fremde_zeichnen()
-        self._verbrauch_zeichnen()
-        self._tag_zeichnen()
+        self._sicherheitshinweis_zeichnen()
+        self._freigaben_zeichnen()
+
+        self._lebenszeichen = QLabel()
+        self._lebenszeichen.setObjectName("lebenszeichen")
+        self._lebenszeichen.setTextFormat(Qt.PlainText)
+        self._lebenszeichen.setToolTip(
+            "Seit Auftragsstart oder dem letzten beobachteten Lebenszeichen. "
+            "Ausgaben und geänderte Projektdateien setzen den Zähler zurück. "
+            "Bei Rot kann der Ausführer weiterhin arbeiten."
+        )
+        aufbau.addWidget(self._lebenszeichen)
+        self._lebenszeichen.hide()
+        self._lebenszeichen_uhr = QTimer(self, interval=1000)
+        self._lebenszeichen_uhr.timeout.connect(self._lebenszeichen_zeichnen)
+        self._lebenszeichen_quelle = ""
+        self._projektaktivitaet = None
+        self._letzte_ausgabe = None
+        self._lebenszeichen_stufe = None
+
+    def lebenszeichen_starten(self, quelle, projekt) -> None:
+        self.lebenszeichen_stoppen()
+        self._lebenszeichen_quelle = quelle
+        self._letzte_ausgabe = monotonic()
+        self._projektaktivitaet = Projektaktivitaet(projekt)
+        self._lebenszeichen_zeichnen()
+        self._lebenszeichen.show()
+        self._lebenszeichen_uhr.start()
+
+    def lebenszeichen_stoppen(self) -> None:
+        self._lebenszeichen_uhr.stop()
+        if self._projektaktivitaet is not None:
+            self._projektaktivitaet.stoppen()
+        self._projektaktivitaet = None
+        self._lebenszeichen_quelle = ""
+        self._letzte_ausgabe = None
+        self._lebenszeichen_stufe = None
+        self._lebenszeichen.hide()
+
+    def lebenszeichen_melden(self, quelle: str) -> None:
+        if self._letzte_ausgabe is not None and quelle == self._lebenszeichen_quelle:
+            self._letzte_ausgabe = monotonic()
+            self._lebenszeichen_zeichnen()
+
+    def _lebenszeichen_zeichnen(self) -> None:
+        if self._letzte_ausgabe is None:
+            return
+        dateizeit = self._projektaktivitaet.letzte_aenderung
+        zuletzt = max(self._letzte_ausgabe, dateizeit or self._letzte_ausgabe)
+        sekunden = int(monotonic() - zuletzt)
+        if sekunden >= 300:
+            stufe, form, farbe = "Rot", "■", "#b91c1c"
+        elif sekunden >= 60:
+            stufe, form, farbe = "Gelb", "▲", "#facc15"
+        else:
+            stufe, form, farbe = "Grün", "●", "#15803d"
+        text = f"Letzte Aktivität vor {sekunden} s"
+        self._lebenszeichen.setText(f"{form}  {text}")
+        self._lebenszeichen.setAccessibleName(f"{text}, {stufe}")
+        if stufe == self._lebenszeichen_stufe:
+            return
+        self._lebenszeichen_stufe = stufe
+        schrift = "#171717" if stufe == "Gelb" else "#ffffff"
+        self._lebenszeichen.setStyleSheet(
+            f"QLabel#lebenszeichen {{ background-color: {farbe}; color: {schrift}; padding: 2px 6px; }}"
+        )
+        if stufe == "Rot":
+            self.lebenszeichen_rot.emit()
+
+    def kopieren_knopf_setzen(self, widget: QWidget) -> None:
+        """Setzt den vorhandenen Kopieren-Knopf rechts neben die Warteschlange."""
+        if widget is self._kopieren_knopf:
+            return
+        if self._kopieren_knopf is not None:
+            self._zweite_reihe.removeWidget(self._kopieren_knopf)
+            self._kopieren_knopf.hide()
+            self._kopieren_knopf.setParent(None)
+        self._kopieren_knopf = widget
+        self._zweite_reihe.insertWidget(1, widget)
+        widget.show()
+
+    def masse_festlegen(self) -> None:
+        """Passt die beiden Reihen nach einem Schriftwechsel erneut an."""
+        for reihe in (self._statusreihe, self._zweite_reihe):
+            reihe.schrift_zuruecksetzen()
+            reihe.invalidate()
+        self._such_effizienz_breite()
+        self.layout().activate()
 
     # -- Warteschlange ------------------------------------------------------
 
     def warteschlange_zeigen(self, anzahl: int) -> None:
-        """Zeigt, wie viele Auftraege hinter dem laufenden warten. Bei null
-        bleibt das Feld leer; der volle Wortlaut steht als Beschreibung und
-        Kurzhinweis dahinter."""
+        """Zeigt, wie viele Auftraege hinter dem laufenden warten."""
         self._warte_anzahl = max(0, int(anzahl))
         self._warteschlange_zeichnen()
 
     def _warteschlange_zeichnen(self) -> None:
         try:
             anzahl = self._warte_anzahl
-            text = f"Warten {anzahl}"
-            self.warteanzeige.setText(text if anzahl else "")
-            self.warteanzeige.setVisible(anzahl > 0)
+            self.warteanzeige.setText(f"Warteschlange {anzahl}")
             if anzahl == 0:
                 satz = "Warteschlange leer, es wartet kein Auftrag."
             elif anzahl == 1:
                 satz = ("Ein Auftrag wartet. Warteschlange leeren mit F4, "
                          "einzeln verwalten mit Umschalt+F4 oder durch "
-                         "Antippen dieser Zahl.")
+                         "Antippen dieses Feldes.")
             else:
                 satz = (f"{anzahl} Aufträge warten. Warteschlange leeren mit F4, "
                          "einzeln verwalten mit Umschalt+F4 oder durch "
-                         "Antippen dieser Zahl.")
+                         "Antippen dieses Feldes.")
             self.warteanzeige.setToolTip(satz)
-            self.warteanzeige.setAccessibleDescription(satz)
+            beschreibung_setzen(self.warteanzeige, satz)
         except Exception as fehler:  # noqa: BLE001
             log.exception("Warteanzeige nicht gesetzt: %s", fehler)
 
     # -- Eingangsordner, fremde Projekte (Block 63) --------------------------
 
     def eingang_fremde_zeigen(self, projekte: dict) -> None:
-        """Zeigt, wie viele Auftragsdateien im Eingangsordner auf ein anderes,
-        nicht offenes Projekt warten (core/eingangsordner.py,
-        fremde_projekte). `projekte` ist ein dict Projektname -> Anzahl; leer
-        heisst keine. Nur die Gesamtzahl steht im Feld selbst (feste Breite,
-        siehe EINGANG_BEISPIELE), die Aufschluesselung je Projekt im
-        Kurzhinweis und Vorlesetext."""
+        """Übernimmt die Zahl der Auftragsdateien für andere Projekte."""
         self._eingang_fremde = dict(projekte)
         self._eingang_fremde_zeichnen()
 
     def _eingang_fremde_zeichnen(self) -> None:
-        try:
-            projekte = self._eingang_fremde
-            gesamt = sum(projekte.values())
-            text = f"Eingang {gesamt}"
-            self.eingangsanzeige.setText(text if gesamt else "")
-            self.eingangsanzeige.setVisible(gesamt > 0)
-            if not projekte:
-                satz = "Keine Aufträge für andere Projekte im Eingang."
-            else:
-                aufzaehlung = ", ".join(f"{name} ({anzahl})" for name, anzahl in projekte.items())
-                satz = f"Aufträge für andere Projekte im Eingang: {aufzaehlung}."
-            self.eingangsanzeige.setToolTip(satz)
-            self.eingangsanzeige.setAccessibleDescription(satz)
-        except Exception as fehler:  # noqa: BLE001
-            log.exception("Eingangsanzeige nicht gesetzt: %s", fehler)
+        self._eingang_anzahl = sum(self._eingang_fremde.values())
 
     # -- Statusmeldung ------------------------------------------------------
 
@@ -803,52 +662,69 @@ class Ausgabekopf(QWidget):
             # bei den meisten Projekten dauerhaft eine leere Box in der Reihe.
             self.sicherheitshinweis.setVisible(bool(teile))
             self.sicherheitshinweis.setToolTip(satz)
-            self.sicherheitshinweis.setAccessibleDescription(satz)
+            beschreibung_setzen(self.sicherheitshinweis, satz)
         except Exception as fehler:  # noqa: BLE001
             log.exception("Sicherheitshinweis nicht gesetzt: %s", fehler)
 
-    def bruecke_zeigen(self, an: bool, pausiert: bool = False) -> None:
+    def bruecke_zeigen(self, an: bool, wartende: int = 0, not_aus: bool = False) -> None:
         """Zeigt den Bruecken-Status als vollstaendiges Wort (Einstellungen,
         Reiter Verhalten, Umschalt+F8). Block 81: anders als die meisten
         Felder hier dauerhaft sichtbar - "Brücke: an" oder "Brücke: aus"
         steht immer als ein Textstueck da, nie das blosse Wort "Brücke"
-        ohne seinen Zustand."""
+        ohne seinen Zustand. Der Zustand ist an Farbe UND Form erkennbar:
+        gruen mit Haken (an), rot mit Kreuz (aus), kraeftig rot mit Kreuz bei
+        "Brücke aus – N warten". Not-Aus steht ausdruecklich als "Not-Aus"
+        da."""
         self._bruecke_an = bool(an)
-        self._bruecke_pausiert = bool(pausiert)
+        self._bruecke_wartende = max(0, int(wartende or 0))
+        self._bruecke_not_aus = bool(not_aus) and not self._bruecke_an
         self._bruecke_zeichnen()
 
     def _bruecke_zeichnen(self) -> None:
         try:
             an = self._bruecke_an
-            pause = getattr(self, "_bruecke_pausiert", False)
-            self.bruecke_anzeige.setText(
-                "Brücke: pausiert" if pause else ("Brücke: an" if an else "Brücke: aus"))
-            satz = "Brücke an: Claude im Browser kann Aufträge schicken." if an \
-                else ("Brücke pausiert nach Not-Aus, schaltet sich von selbst wieder ein."
-                      if pause else "Brücke aus.")
-            self.bruecke_anzeige.setToolTip(satz)
-            self.bruecke_anzeige.setAccessibleDescription(satz)
+            wartende = getattr(self, "_bruecke_wartende", 0)
+            not_aus = getattr(self, "_bruecke_not_aus", False)
+            if an:
+                zustand, text = "an", "Brücke: an"
+                satz = "Brücke an: Claude im Browser kann Aufträge schicken."
+            elif not_aus:
+                zustand, text = "not_aus", "Brücke: Not-Aus"
+                satz = "Brücke aus durch Not-Aus."
+            elif wartende > 0:
+                zustand, text = "warnung", f"Brücke aus – {wartende} warten"
+                satz = (f"Achtung: Brücke aus, {wartende} "
+                        f"{'Auftrag wartet' if wartende == 1 else 'Aufträge warten'}.")
+            else:
+                zustand, text = "aus", "Brücke: aus"
+                satz = "Brücke aus."
+            chip = self.bruecke_anzeige
+            chip.setText(text)
+            chip.setToolTip(satz)
+            beschreibung_setzen(chip, satz)
+            chip.setIcon(_zustandssymbol(chip, zustand == "an"))
+            lehre = max(10, int(chip.fontMetrics().height() * 0.7))
+            chip.setIconSize(QSize(lehre, lehre))
+            if chip.property("bruecke_zustand") != zustand:
+                chip.setProperty("bruecke_zustand", zustand)
+                chip.style().unpolish(chip)
+                chip.style().polish(chip)
         except Exception as fehler:  # noqa: BLE001
             log.exception("Brücken-Statushinweis nicht gesetzt: %s", fehler)
 
     def leitstand_zeigen(self, an: bool) -> None:
-        """Zeigt "Leitstand an", solange der Schalter fuer dieses Projekt an
-        ist (Einstellungen, Reiter Leitstand, Umschalt+F9). Aus bzw. nicht
-        eingerichtet bleibt das Feld leer - das ist der Normalfall."""
+        """Uebernimmt den Leitstand-Zustand fuer dieses Projekt."""
         self._leitstand_an = bool(an)
         self._leitstand_zeichnen()
 
     def _leitstand_zeichnen(self) -> None:
         try:
             an = self._leitstand_an
-            self.leitstand_anzeige.setText("Leitstand an" if an else "")
-            # Verborgen statt leerer Flaeche (Block 81): ein Projekt ohne
-            # Leitstand soll hier dauerhaft nichts zeigen.
-            self.leitstand_anzeige.setVisible(an)
+            self.leitstand_anzeige.setText("Leitstand: an" if an else "Leitstand: aus")
             satz = "Leitstand an: entscheidet nachts selbst über den Nachtplan." if an \
                 else "Leitstand aus."
             self.leitstand_anzeige.setToolTip(satz)
-            self.leitstand_anzeige.setAccessibleDescription(satz)
+            beschreibung_setzen(self.leitstand_anzeige, satz)
         except Exception as fehler:  # noqa: BLE001
             log.exception("Leitstand-Statushinweis nicht gesetzt: %s", fehler)
 
@@ -873,48 +749,34 @@ class Ausgabekopf(QWidget):
             else:
                 satz = f"{anzahl} Freigaben aktiv: " + ", ".join(namen) + "."
             self.freigabenanzeige.setToolTip(satz)
-            self.freigabenanzeige.setAccessibleDescription(satz)
+            beschreibung_setzen(self.freigabenanzeige, satz)
         except Exception as fehler:  # noqa: BLE001
             log.exception("Freigabenanzeige nicht gesetzt: %s", fehler)
 
     def such_effizienz_zeigen(self, prozent: int | None) -> None:
-        """Zeigt die Kennzahl "Such-Effizienz" (Block C10): Grundwert vom
-        21.09.2026 geteilt durch die aktuellen Lesezugriffe (Read, Grep,
-        Glob, lesende Bash-Befehle) vor der ersten Dateiänderung, mal 100.
-        100 % ist der Normalwert, mehr heißt gezielter gesucht, weniger
-        heißt umständlicher. Keine Token-Ersparnis - reines Nachschauen
-        kostet selbst welche. `prozent` ist None, solange weniger als 5
-        Aufträge seit Block C6 vorliegen; dann steht ein Gedankenstrich da.
-        Nicht gesprochen."""
-        self._such_prozent = prozent
+        """Aktualisiert die Such-Effizienz. Bestehende Aufrufer übergeben Prozent."""
         self._such_effizienz_zeichnen()
 
     def _such_effizienz_zeichnen(self) -> None:
         try:
-            prozent = self._such_prozent
-            stufe = such_effizienz_stufe(prozent)
-            if str(self.such_effizienz.property("effizienzstufe") or "") != stufe:
-                self.such_effizienz.setProperty("effizienzstufe", stufe)
-                self.such_effizienz.style().unpolish(self.such_effizienz)
-                self.such_effizienz.style().polish(self.such_effizienz)
-            if prozent is None:
-                self.such_effizienz.setText("Such-Effizienz –")
-                satz = ("Such-Effizienz: noch nicht ermittelbar, weniger als "
-                        "5 Aufträge seit Block C6.")
-            else:
-                self.such_effizienz.setText(f"Such-Effizienz {prozent} %")
-                einordnung = such_effizienz_einordnung(prozent)
-                satz = (
-                    f"Such-Effizienz {prozent} Prozent, {einordnung}. 100 Prozent "
-                    "ist der Normalwert vom 21.09.2026, mehr heißt gezielter "
-                    "gesucht, weniger umständlicher. Gemessen werden Lesezugriffe "
-                    "(Read, Grep, Glob, lesende Bash-Befehle) vor der ersten "
-                    "Dateiänderung - keine Token-Ersparnis."
-                )
-            self.such_effizienz.setToolTip(satz)
-            self.such_effizienz.setAccessibleDescription(satz)
+            details = such_effizienz_details()
+            text, satz = such_effizienz_feldtext(details)
+            beschreibung = f"{satz} {details.get('hinweis', '')}".strip()
+            self.such_effizienz.setText(text)
+            self.such_effizienz.setToolTip(beschreibung)
+            beschreibung_setzen(self.such_effizienz, beschreibung)
+            self._such_effizienz_breite()
         except Exception as fehler:  # noqa: BLE001
             log.exception("Such-Effizienz nicht gesetzt: %s", fehler)
+
+    def _such_effizienz_breite(self) -> None:
+        """Haelt das Feld schmal: Breite nach dem breitesten Text, nicht nach
+        dem aktuellen Wert (Schrift bestimmt das Mass, keine festen Pixel)."""
+        feld = self.such_effizienz
+        breite = feld.fontMetrics().horizontalAdvance(SUCHE_BREITESTER_TEXT) \
+            + 2 * feld.fontMetrics().averageCharWidth()
+        feld.setMinimumWidth(breite)
+        feld.setMaximumWidth(breite)
 
     def modell_zeigen(self, lang: str, kurz: str = "") -> None:
         """Zeigt den Namen des tatsaechlich verbundenen Modells (Block 70,
@@ -931,7 +793,7 @@ class Ausgabekopf(QWidget):
             self.modellanzeige.setText(self._modell_lang)
             satz = f"Modell {self._modell_lang}." if self._modell_lang else "Modell unbekannt."
             self.modellanzeige.setToolTip(satz)
-            self.modellanzeige.setAccessibleDescription(satz)
+            beschreibung_setzen(self.modellanzeige, satz)
         except Exception as fehler:  # noqa: BLE001
             log.exception("Modellanzeige nicht gesetzt: %s", fehler)
 
@@ -942,70 +804,14 @@ class Ausgabekopf(QWidget):
         voll = f"{self._status_text}{zusatz}"
         try:
             self.setToolTip(voll)
-            self.setAccessibleDescription(voll)
+            beschreibung_setzen(self, voll)
         except Exception as fehler:  # noqa: BLE001
             log.exception("Statusmeldung nicht gesetzt: %s", fehler)
 
     # -- Tokenverbrauch -----------------------------------------------------
 
     def verbrauch_zeigen(self, verbrauch: dict) -> None:
-        """Zeigt links die Token dieses Auftrags, rechts die der ganzen
-        Sitzung. Wird nicht angesagt, nur angezeigt."""
-        self._verbrauch = dict(verbrauch)
-        self._verbrauch_zeichnen()
-        if "heute" in verbrauch:
-            self.tag_zeigen(verbrauch.get("heute", 0))
-
-    def _verbrauch_zeichnen(self) -> None:
-        try:
-            verbrauch = self._verbrauch
-            # Sichtbar sind nur frische Eingabe plus Ausgabe. Die Cache-Werte
-            # wiederholen bei jedem Aufruf fast die ganze Unterhaltung und
-            # wuerden die Zahl unbrauchbar aufblaehen; sie stehen nur im
-            # Kurzhinweis. Die Woerter "Auftrag"/"Sitzung" bleiben immer
-            # dabei (Block 81) - nie eine nackte Zahl.
-            sitzung = verbrauch.get("sitzung", 0)
-            letzter = verbrauch.get("gesamt", 0)
-            self.tokenzaehler.setText(f"Auftrag {zahl_kurz(letzter)}")
-            self.sitzungszaehler.setText(f"Sitzung {zahl_kurz(sitzung)}")
-
-            auftrag_einzeln = (
-                f"Dieser Auftrag {zahl_lang(letzter)} Token ohne Cache — "
-                f"Eingabe {zahl_lang(verbrauch.get('eingabe', 0))}, "
-                f"Ausgabe {zahl_lang(verbrauch.get('ausgabe', 0))}, "
-                f"Cache gelesen {zahl_lang(verbrauch.get('cache_gelesen', 0))}, "
-                f"Cache erstellt {zahl_lang(verbrauch.get('cache_erstellt', 0))}"
-            )
-            sitzung_einzeln = (
-                f"Ganze Sitzung {zahl_lang(sitzung)} Token ohne Cache — "
-                f"Eingabe {zahl_lang(verbrauch.get('sitzung_eingabe', 0))}, "
-                f"Ausgabe {zahl_lang(verbrauch.get('sitzung_ausgabe', 0))}, "
-                f"Cache gelesen {zahl_lang(verbrauch.get('sitzung_cache_gelesen', 0))}, "
-                f"Cache erstellt {zahl_lang(verbrauch.get('sitzung_cache_erstellt', 0))}"
-            )
-            self.tokenzaehler.setToolTip(auftrag_einzeln)
-            self.tokenzaehler.setAccessibleDescription(auftrag_einzeln)
-            self.sitzungszaehler.setToolTip(sitzung_einzeln)
-            self.sitzungszaehler.setAccessibleDescription(sitzung_einzeln)
-        except Exception as fehler:  # noqa: BLE001
-            log.exception("Tokenverbrauch nicht gesetzt: %s", fehler)
+        """Kompatibilitaetsmethode fuer den Aufruf aus fenster.py."""
 
     def tag_zeigen(self, heute: int) -> None:
-        """Zeigt die Tagessumme rechts neben dem Sitzungszaehler. Sie zaehlt
-        ueber alle Sitzungen und Neustarts eines Kalendertages hinweg."""
-        self._heute = int(heute)
-        self._tag_zeichnen()
-
-    def _tag_zeichnen(self) -> None:
-        try:
-            heute = self._heute
-            text = f"Heute {zahl_kurz(heute)}"
-            self.tageszaehler.setText(text)
-            satz = (
-                f"Heute {zahl_lang(heute)} Token ohne Cache, über alle "
-                "Sitzungen des Tages zusammen"
-            )
-            self.tageszaehler.setToolTip(satz)
-            self.tageszaehler.setAccessibleDescription(satz)
-        except Exception as fehler:  # noqa: BLE001
-            log.exception("Tageszähler nicht gesetzt: %s", fehler)
+        """Kompatibilitaetsmethode fuer den Aufruf aus fenster.py."""

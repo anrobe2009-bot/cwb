@@ -9,7 +9,7 @@ einen Herzschlag nach STATUS_DATEI (core/pfade.py): Zeitstempel, PID, Zustand
 die globalen Bildschirmkoordinaten/Groesse des Waechter-Platzhalters in der
 Statusleiste ueber dem Ausgabefeld und ob CWB gerade minimiert ist. Dieser
 Prozess liest die Datei einmal pro Sekunde und legt einen kleinen, rahmenlosen,
-immer oben liegenden Farbknopf passgenau auf diesen Platzhalter - der Nutzer
+immer oben liegenden Farbknopf passgenau auf diesen Platzhalter - man
 erkennt nur noch grosse Farbflaechen, keine Buchstaben, darum traegt allein
 die Farbe die Information; Name/Zustand stehen als Tooltip und
 Barrierefreiheitsname dahinter, fuer Screenreader und sehende Mitnutzer:
@@ -57,7 +57,7 @@ except ImportError:
 
 log = logging.getLogger("cwb.waechter_anzeige")
 
-# Siehe Moduldoku oben: die beiden Schwellen aus dem Auftrag des Nutzers.
+# Siehe Moduldoku oben: die beiden Schwellen aus dem Auftrag.
 HERZSCHLAG_FRISCH_SEKUNDEN = 5
 HERZSCHLAG_HAENGT_SEKUNDEN = 15
 PRUEF_INTERVALL_MS = 1000
@@ -79,15 +79,20 @@ def _prozess_lebt(pid: int) -> bool:
     """True, wenn unter dieser Prozessnummer wirklich noch ein laufender
     Prozess steckt - nicht nur ein (nach Programmende moeglicherweise
     wiederverwendeter) Eintrag."""
-    if pid <= 0:
+    if not isinstance(pid, int) or pid <= 0:
         return False
     if sys.platform != "win32":
         try:
+            # Signal 0 prueft nur die Existenz, ohne den Prozess zu veraendern.
             os.kill(pid, 0)
         except ProcessLookupError:
             return False
         except PermissionError:
+            # Fremder Prozess vorhanden, aber keine Signalberechtigung.
             return True
+        except (OSError, OverflowError) as fehler:
+            log.error("Prozess %s nicht pruefbar: %s", pid, fehler)
+            return False
         return True
     kernel32 = ctypes.windll.kernel32
     handle = kernel32.OpenProcess(_PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
@@ -233,14 +238,12 @@ class WaechterKnopf(QWidget):
 
     def _haenger_aufzeichnen(self) -> None:
         """Loest die vorhandene py-spy-Aufzeichnung einmal pro Haenger aus -
-        ohne dass der Nutzer dafuer Strg+Alt+H druecken muss."""
+        ohne dass man dafuer Strg+Alt+H druecken muss."""
+        if sys.platform != "win32":
+            return
         if self._haenger_ausgeloest:
             return
         self._haenger_ausgeloest = True
-        if sys.platform != "win32":
-            # Das Skript ist PowerShell; unter Linux gibt es keine Aufzeichnung.
-            log.info("Haenger-Aufzeichnung gibt es nur unter Windows")
-            return
         if not HAENGER_SKRIPT.is_file():
             log.warning("Haenger-Aufzeichnung nicht gefunden: %s", HAENGER_SKRIPT)
             return

@@ -386,50 +386,5 @@ class AusfallMeldungTest(unittest.TestCase):
         self.assertEqual(len(self.gemeldet), 1)
 
 
-class ProtokollAblegenTest(unittest.TestCase):
-
-    def test_sendet_an_protokoll_endpunkt_mit_token(self):
-        bericht = mock.Mock(return_value=_antwort(200, {"ok": True}))
-        server = SchonServer(lokal=bericht)
-        with mock.patch.object(bruecke.requests, "request", server):
-            bruecke.protokoll_ablegen(ZUGANG, "Build gruen", art="build", projekt="p",
-                                      auftrag_nummer=4, titel="Build")
-        methode, url = server.aufrufe[0]
-        self.assertEqual((methode, url), ("POST", "http://localhost:55557/geheim123/protokoll"))
-        kwargs = bericht.call_args.kwargs
-        self.assertEqual(kwargs["headers"], {"X-PC-Token": "t-geheim"})
-        self.assertEqual(kwargs["json"], {"text": "Build gruen", "art": "build", "projekt": "p",
-                                          "auftrag_nummer": 4, "titel": "Build"})
-
-    def test_ohne_erreichbare_bruecke_wirft_brueckenfehler(self):
-        with mock.patch.object(bruecke.requests, "request", SchonServer()):
-            with self.assertRaises(bruecke.BrueckenFehler):
-                bruecke.protokoll_ablegen(ZUGANG, "x")
-
-    def test_faden_ohne_zugangsdaten_legt_nichts_ab(self):
-        faden = bruecke.ProtokollFaden("x")
-        ergebnis = []
-        faden.fertig_da.connect(ergebnis.append)
-        with mock.patch.object(bruecke, "zugangsdaten_lesen", return_value=None):
-            faden.run()
-        self.assertEqual(ergebnis, [False])
-
-    def test_faden_wiederholt_einmal_und_meldet_erfolg(self):
-        faden = bruecke.ProtokollFaden("x", art="fehler")
-        ergebnis = []
-        faden.fertig_da.connect(ergebnis.append)
-        versuche = [bruecke.BrueckenFehler("x"), None]
-
-        def abler(*_a, **_k):
-            fall = versuche.pop(0)
-            if fall:
-                raise fall
-        with mock.patch.object(bruecke, "zugangsdaten_lesen", return_value=ZUGANG), \
-                mock.patch.object(bruecke, "protokoll_ablegen", side_effect=abler), \
-                mock.patch.object(faden, "msleep"):
-            faden.run()
-        self.assertEqual(ergebnis, [True])
-
-
 if __name__ == "__main__":
     unittest.main()

@@ -1,14 +1,14 @@
 """
 CWB - Code Workbench
-Terminalbefehle: fuehrt #run#- und #admin#-Auftraege direkt in PowerShell aus,
+Terminalbefehle: fuehrt #run# direkt in Bash (Linux) oder PowerShell (Windows)
+aus; #admin# verwendet unter Windows einen erhoehten Worker,
 ohne Claude Code und ohne Modellaufruf.
 
 #run# laeuft als gewoehnlicher Benutzer im Projektordner. Der Befehl wird in
-eine temporaere .ps1-Datei geschrieben (UTF-8 ohne Bytereihenfolgezeichen,
-Zeilenenden nur LF) und ueber "-File" ausgefuehrt statt ueber "-Command" mit
-eingebettetem Text - Mehrzeiler und verschachtelte Anfuehrungszeichen kommen
-so zuverlaessig an. Die Ausgabe wird zeilenweise weitergereicht, waehrend der
-Befehl noch laeuft.
+eine temporaere Skriptdatei geschrieben (UTF-8 ohne Bytereihenfolgezeichen,
+Zeilenenden nur LF) und als Datei ausgefuehrt - Mehrzeiler und verschachtelte
+Anfuehrungszeichen kommen so zuverlaessig an. Die Ausgabe wird zeilenweise
+weitergereicht, waehrend der Befehl noch laeuft.
 
 #admin# braucht erhoehte Rechte. Dafuer gibt es keinen direkten Weg an einen
 Kindprozess mit verbundenen Ein-/Ausgaberohren - stattdessen laeuft EIN
@@ -23,7 +23,6 @@ Beide Wege laufen in TerminalFaden (eigener Thread), damit weder die
 Rechteanforderung noch ein langer Befehl das Fenster haengen laesst.
 """
 
-import ctypes
 import hashlib
 import hmac
 import json
@@ -31,30 +30,29 @@ import logging
 import os
 import queue
 import secrets
-import shutil
 import signal
 import subprocess
 import sys
 import tempfile
 import threading
 import time
-from ctypes import wintypes
 from dataclasses import dataclass
 from pathlib import Path
 
 from PySide6.QtCore import QThread, Signal
 
 try:
-    from .pfade import log_einrichten
+    from .pfade import DATENORDNER, log_einrichten
+    from .windows_prozess import baum_beenden, eigener_prozessbaum, prozess_beenden
 except ImportError:
-    from pfade import log_einrichten
+    from pfade import DATENORDNER, log_einrichten
+    from windows_prozess import baum_beenden, eigener_prozessbaum, prozess_beenden
 
 log_einrichten()
 log = logging.getLogger("cwb.terminal")
 
 # Hoechstlaufzeit eines Befehls, bevor er abgebrochen wird.
-# 600 s statt 120 s: Gradle-Builds brauchen laenger; nur RUN, nicht ADMIN.
-ZEITLIMIT_RUN = 600
+ZEITLIMIT_RUN = 120
 ZEITLIMIT_ADMIN = 300
 # CWB wartet auf die Antwort des erhoehten Worker-Prozesses etwas laenger als
 # dessen eigenes Zeitlimit: die Zeit fuer die UAC-Rueckfrage und das Anlaufen
@@ -65,38 +63,36 @@ ZEITLIMIT_ADMIN_WARTEN = ZEITLIMIT_ADMIN + 120
 
 SW_HIDE = 0
 
-_TEMP = Path(tempfile.gettempdir())
+_TEMP = DATENORDNER if sys.platform == "win32" else Path(tempfile.gettempdir())
 ADMIN_CMD_DATEI = _TEMP / "cwb_admin_cmd.json"
 ADMIN_RES_DATEI = _TEMP / "cwb_admin_res.json"
 ADMIN_SPERR_DATEI = _TEMP / "cwb_admin_lock"
 
-# Rechteerhoehung per UAC gibt es nur unter Windows; unter Linux bleibt
-# `_shell32` leer und #admin# meldet einen Fehler (siehe auftrag_ausfuehren).
-UNTER_WINDOWS = sys.platform == "win32"
-_shell32 = ctypes.WinDLL("shell32", use_last_error=True) if UNTER_WINDOWS else None
+if sys.platform == "win32":
+    import ctypes
+    from ctypes import wintypes
 
+    _shell32 = ctypes.WinDLL("shell32", use_last_error=True)
 
-class _ShellExecuteInfo(ctypes.Structure):
-    _fields_ = [
-        ("cbSize", wintypes.DWORD),
-        ("fMask", ctypes.c_ulong),
-        ("hwnd", wintypes.HWND),
-        ("lpVerb", wintypes.LPCWSTR),
-        ("lpFile", wintypes.LPCWSTR),
-        ("lpParameters", wintypes.LPCWSTR),
-        ("lpDirectory", wintypes.LPCWSTR),
-        ("nShow", ctypes.c_int),
-        ("hInstApp", wintypes.HINSTANCE),
-        ("lpIDList", ctypes.c_void_p),
-        ("lpClass", wintypes.LPCWSTR),
-        ("hKeyClass", wintypes.HKEY),
-        ("dwHotKey", wintypes.DWORD),
-        ("hIcon", wintypes.HANDLE),
-        ("hProcess", wintypes.HANDLE),
-    ]
+    class _ShellExecuteInfo(ctypes.Structure):
+        _fields_ = [
+            ("cbSize", wintypes.DWORD),
+            ("fMask", ctypes.c_ulong),
+            ("hwnd", wintypes.HWND),
+            ("lpVerb", wintypes.LPCWSTR),
+            ("lpFile", wintypes.LPCWSTR),
+            ("lpParameters", wintypes.LPCWSTR),
+            ("lpDirectory", wintypes.LPCWSTR),
+            ("nShow", ctypes.c_int),
+            ("hInstApp", wintypes.HINSTANCE),
+            ("lpIDList", ctypes.c_void_p),
+            ("lpClass", wintypes.LPCWSTR),
+            ("hKeyClass", wintypes.HKEY),
+            ("dwHotKey", wintypes.DWORD),
+            ("hIcon", wintypes.HANDLE),
+            ("hProcess", wintypes.HANDLE),
+        ]
 
-
-if _shell32 is not None:
     _shell32.ShellExecuteExW.restype = wintypes.BOOL
     _shell32.ShellExecuteExW.argtypes = [ctypes.POINTER(_ShellExecuteInfo)]
 
@@ -112,35 +108,31 @@ class Ergebnis:
 
 
 def _baum_beenden(pid: int) -> None:
-    """Beendet einen Prozess samt aller seiner Kindprozesse (z.B. das von
-    PowerShell gestartete eigentliche Programm) hart ueber taskkill /T /F -
-    ein blosses prozess.kill() traefe nur den PowerShell-Host selbst, nicht
-    was er seinerseits gestartet hat, und das haengende Kind liefe weiter.
-    Unter Linux laeuft der Befehl in einer eigenen Sitzung; dann trifft
-    SIGKILL die ganze Prozessgruppe."""
-    if not UNTER_WINDOWS:
-        try:
-            os.killpg(pid, signal.SIGKILL)
-        except (OSError, ProcessLookupError) as fehler:
-            log.error("Prozessgruppe (PID %d) nicht beendbar: %s", pid, fehler)
+    """Beendet den eigenen Prozessbaum bzw. die beim Start erzeugte Gruppe."""
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+        log.error("Ungueltige PID fuer Prozessabbruch: %r", pid)
         return
     try:
-        subprocess.run(
-            ["taskkill", "/PID", str(pid), "/T", "/F"],
-            capture_output=True,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-            timeout=15,
-        )
+        if sys.platform == "win32":
+            baum_beenden(pid)
+        else:
+            # start_new_session=True macht die eigene Kind-PID zur Gruppen-ID.
+            # Kein getpgid(): die Shell kann bereits beendet sein, waehrend
+            # ihre Kinder noch unter dieser Gruppen-ID laufen.
+            os.killpg(pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass  # Der eigene Prozessbaum ist bereits beendet.
     except (OSError, subprocess.TimeoutExpired) as fehler:
         log.error("Prozessbaum (PID %d) nicht beendbar: %s", pid, fehler)
 
 
 def befehl_ausfuehren(befehl: str, ordner: Path, zeitlimit: int = ZEITLIMIT_RUN,
                        teil_callback=None, abbruch: threading.Event | None = None) -> Ergebnis:
-    """Fuehrt einen Befehl als PowerShell-Aufruf im angegebenen Ordner aus.
-    Der Befehl wird zuerst in eine temporaere .ps1-Datei geschrieben (UTF-8
-    ohne Bytereihenfolgezeichen, Zeilenenden nur LF) und ueber -File
-    aufgerufen, damit Mehrzeiler und verschachtelte Anfuehrungszeichen
+    """Fuehrt einen Befehl im angegebenen Ordner mit der Plattform-Shell aus.
+    Linux startet /bin/bash in einer eigenen Sitzung, Windows PowerShell.
+    Der Befehl wird zuerst in eine temporaere .sh- bzw. .ps1-Datei geschrieben
+    (UTF-8 ohne Bytereihenfolgezeichen, Zeilenenden nur LF) und als Datei
+    aufgerufen (PowerShell: -File), damit Mehrzeiler und Anfuehrungszeichen
     zuverlaessig ankommen. Ist `teil_callback` gesetzt, bekommt er jede
     Ausgabezeile sofort, waehrend der Befehl noch laeuft; Stdout und Stderr
     kommen gemeinsam zurueck. Ist `abbruch` gesetzt (F8, Not-Aus) und wird es
@@ -155,18 +147,26 @@ def befehl_ausfuehren(befehl: str, ordner: Path, zeitlimit: int = ZEITLIMIT_RUN,
     Zeitlimit griff nicht - genau das liess Block 106 trotz ZEITLIMIT_RUN
     unbegrenzt haengen. Die Warteschlange hier bekommt dagegen unabhaengig
     von der Ausgabe alle `_ABFRAGE_SEKUNDEN` die Kontrolle zurueck."""
-    if UNTER_WINDOWS:
+    if not isinstance(befehl, str) or not befehl.strip():
+        log.error("Terminalbefehl fehlt oder ist kein Text")
+        return Ergebnis(False, "", -1, "Kein Terminalbefehl angegeben")
+    if ordner is None:
+        log.error("Projektordner fuer Terminalbefehl fehlt")
+        return Ergebnis(False, "", -1, "Kein Projektordner angegeben")
+    vollbefehl = befehl
+    if sys.platform == "win32":
         vollbefehl = (
             "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
             "$OutputEncoding = [System.Text.Encoding]::UTF8; " + befehl
-        ).replace("\r\n", "\n").replace("\r", "\n")
-        endung = ".ps1"
-    else:
-        vollbefehl = befehl.replace("\r\n", "\n").replace("\r", "\n")
-        endung = ".sh"
+        )
+    vollbefehl = vollbefehl.replace("\r\n", "\n").replace("\r", "\n")
     try:
-        skript_datei = Path(tempfile.mktemp(suffix=endung, prefix="cwb_run_"))
-        with open(skript_datei, "w", encoding="utf-8", newline="\n") as datei:
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8-sig" if sys.platform == "win32" else "utf-8",
+            newline="\n", delete=False, dir=_TEMP if sys.platform == "win32" else None,
+            suffix=".ps1" if sys.platform == "win32" else ".sh", prefix="cwb_run_",
+        ) as datei:
+            skript_datei = Path(datei.name)
             datei.write(vollbefehl)
             if not vollbefehl.endswith("\n"):
                 datei.write("\n")
@@ -174,26 +174,24 @@ def befehl_ausfuehren(befehl: str, ordner: Path, zeitlimit: int = ZEITLIMIT_RUN,
         log.error("Vorbereitung des Terminalbefehls gescheitert: %s (%s)", befehl, fehler)
         return Ergebnis(False, "", -1, str(fehler))
 
-    if UNTER_WINDOWS:
-        aufruf = [
-            "powershell.exe", "-NoLogo", "-NoProfile", "-NonInteractive",
-            "-ExecutionPolicy", "Bypass", "-File", str(skript_datei),
-        ]
-        zusatz = {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0)}
-    else:
-        aufruf = [shutil.which("bash") or "/bin/bash", str(skript_datei)]
-        zusatz = {"start_new_session": True}
     try:
+        if sys.platform == "win32":
+            aufruf = [
+                "powershell.exe", "-NoLogo", "-NoProfile", "-NonInteractive",
+                "-ExecutionPolicy", "Bypass", "-File", str(skript_datei),
+            ]
+        else:
+            aufruf = ["/bin/bash", str(skript_datei)]
         prozess = subprocess.Popen(
             aufruf,
-            cwd=str(ordner),
+            cwd=str(Path(ordner)),
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
             encoding="utf-8",
             errors="replace",
             bufsize=1,
-            **zusatz,
+            **eigener_prozessbaum(),
         )
     except OSError as fehler:
         log.error("Terminalbefehl nicht startbar: %s (%s)", befehl, fehler)
@@ -282,12 +280,18 @@ def befehl_ausfuehren(befehl: str, ordner: Path, zeitlimit: int = ZEITLIMIT_RUN,
             _zeile_uebernehmen(zeile)
 
     if zeitueberschritten or abgebrochen:
-        _baum_beenden(prozess.pid)
+        if sys.platform == "win32":
+            prozess_beenden(prozess)
+        else:
+            _baum_beenden(prozess.pid)
 
     try:
         code = prozess.wait(timeout=15)
     except subprocess.TimeoutExpired:
-        _baum_beenden(prozess.pid)
+        if sys.platform == "win32":
+            prozess_beenden(prozess)
+        else:
+            _baum_beenden(prozess.pid)
         try:
             code = prozess.wait(timeout=5)
         except subprocess.TimeoutExpired:
@@ -370,19 +374,16 @@ class AdminWorkerVerwaltung:
     def uac_bevorstehend(self) -> bool:
         """True, solange der erhoehte Worker noch nicht gestartet wurde - der
         naechste Aufruf von auftrag_ausfuehren loest dann den UAC-Dialog aus."""
-        return UNTER_WINDOWS and not self._gestartet
+        return sys.platform == "win32" and not self._gestartet
 
     def _sicherstellen(self) -> None:
         """Startet den erhoehten Worker beim ersten Admin-Befehl - danach nie
         wieder in diesem Prozess, auch nicht nach einem abgelehnten
         UAC-Dialog. Ein zweiter Versuch waere ohnehin nutzlos: der Nutzer hat
         gerade erst abgelehnt."""
-        if self._gestartet:
+        if sys.platform != "win32" or self._gestartet:
             return
         self._gestartet = True
-        if not UNTER_WINDOWS:
-            log.error("#admin# gibt es nur unter Windows (UAC)")
-            return
         self.sperre_schreiben()
         skript = Path(sys.argv[0]).resolve()
         parameter = f'"{skript}" --admin-worker --admin-schluessel {self.schluessel}'
@@ -411,9 +412,9 @@ class AdminWorkerVerwaltung:
         Wird `abbruch` (F8, Not-Aus) waehrenddessen gesetzt, gibt CWB das
         Warten sofort auf - der erhoehte Worker selbst beendet den haengenden
         Befehl ohnehin spaetestens nach ZEITLIMIT_ADMIN ueber befehl_ausfuehren."""
-        if not UNTER_WINDOWS:
-            self._sicherstellen()
-            return Ergebnis(False, "", -1, "#admin# ist unter Linux nicht verfügbar")
+        if sys.platform != "win32":
+            log.error("Erhoehter Windows-Worker ist auf diesem System nicht verfuegbar")
+            return Ergebnis(False, "", -1, "Admin-Befehle sind nur unter Windows verfügbar")
         self._sicherstellen()
         with self._sperre:
             self._auftrag_id += 1
@@ -477,6 +478,9 @@ def admin_worker_schleife(schluessel: str) -> None:
     Beendet sich von selbst, sobald die Sperrdatei laenger als fuenf Sekunden
     fehlt: dann laeuft der CWB-Prozess, der diesen Worker angestossen hat,
     nicht mehr."""
+    if sys.platform != "win32":
+        log.error("Windows-Admin-Worker kann auf diesem System nicht laufen")
+        return
     if not schluessel:
         log.error("Admin-Worker ohne Schluessel gestartet, beende mich")
         return

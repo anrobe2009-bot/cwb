@@ -46,11 +46,9 @@ from pathlib import Path
 from PySide6.QtCore import QFileSystemWatcher, QObject, QTimer
 
 try:
-    from . import auftragsjournal
     from .bloecke import block_erkennen
     from .pfade import EINGANG_ORDNER, log_einrichten, zusatzprojekte_lesen
 except ImportError:
-    import auftragsjournal
     from bloecke import block_erkennen
     from pfade import EINGANG_ORDNER, log_einrichten, zusatzprojekte_lesen
 
@@ -63,11 +61,6 @@ PRUEF_ABSTAND_MS = 2000
 
 ERLEDIGT_UNTERORDNER = "erledigt"
 ABGELEHNT_UNTERORDNER = "abgelehnt"
-VERWORFEN_UNTERORDNER = "verworfen"
-# Auftraege, die ein harter Abbruch von CWB mitten im Lauf erwischt hat. Sie
-# werden NIE automatisch wiederholt (unterbrochene_markieren); wer sie
-# bestellt hat, sieht den Status und bestellt neu.
-UNTERBROCHEN_UNTERORDNER = "unterbrochen"
 IN_BEARBEITUNG_UNTERORDNER = ".in_bearbeitung"
 # Block 70, Teil A: ein angenommener Auftrag steht hier, solange er
 # tatsaechlich noch laeuft oder in core/fenster.py wartet - verarbeiten()
@@ -119,11 +112,6 @@ _naechster_versuch: dict[str, float] = {}
 WIEDERAUFNAHME_MAX_ALTER_STUNDEN = 12.0
 
 
-# Ein Auftrag fuer ein Projekt, das es hier nicht gibt, kann nie laufen. Nach
-# dieser Zeit im Eingang wird er verworfen (unbekannte_verwerfen).
-UNBEKANNT_MAX_ALTER_S = 15 * 60.0
-
-
 def _zurueckstellung_melden(name: str, grund) -> None:
     jetzt = time.monotonic()
     if jetzt - _letzte_meldung.get(name, 0.0) < MELDUNG_ABSTAND_S:
@@ -146,15 +134,6 @@ def erledigt_ordner() -> Path:
 
 def abgelehnt_ordner() -> Path:
     return EINGANG_ORDNER / ABGELEHNT_UNTERORDNER
-
-
-def verworfen_ordner() -> Path:
-    """Hierher kommen einzeln geloeschte wartende Auftraege (Warteschlangenliste)."""
-    return EINGANG_ORDNER / VERWORFEN_UNTERORDNER
-
-
-def unterbrochen_ordner() -> Path:
-    return EINGANG_ORDNER / UNTERBROCHEN_UNTERORDNER
 
 
 def in_bearbeitung_ordner() -> Path:
@@ -225,69 +204,12 @@ def _nummer_beanspruchen(auftrag_nummer: int, dateiname: str) -> str | None:
     return bisheriger_name
 
 
-def bericht_vermerken(auftrag_nummer: int) -> None:
-    """Merkt auf der Platte, dass zu dieser Bruecken-Nummer ein Bericht
-    hochgeladen wurde (core/fenster.py, _bruecke_bericht_fertig). Eine Datei
-    in laeuft/ mit so einer Nummer ist danach fertig, auch wenn der Abschluss
-    (abschliessen) nie ankam - wieder_aufnehmen() nimmt sie nicht erneut auf."""
-    pfad = _nummer_datei(auftrag_nummer)
-    try:
-        nummern_ordner().mkdir(parents=True, exist_ok=True)
-        try:
-            daten = json.loads(pfad.read_text(encoding="utf-8"))
-            if not isinstance(daten, dict):
-                daten = {}
-        except (OSError, ValueError):
-            daten = {}
-        daten["hochgeladen"] = True
-        teil = pfad.with_suffix(".teil")
-        teil.write_text(json.dumps(daten), encoding="utf-8")
-        teil.replace(pfad)
-    except OSError as fehler:
-        log.warning("Berichtsvermerk nicht schreibbar (%s): %s", auftrag_nummer, fehler)
-
-
-def bericht_hochgeladen(auftrag_nummer: int) -> bool:
-    try:
-        daten = json.loads(_nummer_datei(auftrag_nummer).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return False
-    return isinstance(daten, dict) and bool(daten.get("hochgeladen"))
-
-
-# Aufträge, die DIESES Fenster gerade angenommen hat (laufend oder wartend).
-# Der Wächter nimmt beim Start schon eine Datei an, bevor wieder_aufnehmen()
-# durch laeuft/ geht - ohne diese Liste fände es dieselbe Datei und nähme sie
-# ein zweites Mal an. Ein neues Fenster (Projektwechsel, Neustart) beginnt
-# mit leerer Liste: was das alte Fenster hielt, ist dort verloren und soll
-# gerade wieder aufgenommen werden.
-_angenommene_dateien: set[str] = set()
-_angenommene_nummern: set[int] = set()
-
-
-def annahmen_zuruecksetzen() -> None:
-    _angenommene_dateien.clear()
-    _angenommene_nummern.clear()
-
-
-def _annahme_merken(auftrag: "EingangsAuftrag") -> None:
-    _angenommene_dateien.add(auftrag.datei.name)
-    if auftrag.auftrag_nummer is not None:
-        _angenommene_nummern.add(auftrag.auftrag_nummer)
-
-
-def _schon_angenommen(auftrag: "EingangsAuftrag") -> bool:
-    return (auftrag.datei.name in _angenommene_dateien
-            or (auftrag.auftrag_nummer is not None
-                and auftrag.auftrag_nummer in _angenommene_nummern))
-
-
 def sicherstellen() -> None:
     """Legt den Eingangsordner und seine Unterordner an, falls sie fehlen.
     Schlägt das fehl, läuft CWB ohne Eingangsordner weiter - wie bei jedem
     anderen Schreibfehler in diesem Projekt."""
-    for ordner in (EINGANG_ORDNER, erledigt_ordner(), abgelehnt_ordner(), verworfen_ordner(),
-                   unterbrochen_ordner(), in_bearbeitung_ordner(), laeuft_ordner(), nummern_ordner()):
+    for ordner in (EINGANG_ORDNER, erledigt_ordner(), abgelehnt_ordner(),
+                   in_bearbeitung_ordner(), laeuft_ordner(), nummern_ordner()):
         try:
             ordner.mkdir(parents=True, exist_ok=True)
         except OSError as fehler:
@@ -395,7 +317,7 @@ def ablegen(quelle: str, text: str, projekt: str = "",
 def admin_gesperrt(art: str, quelle: str) -> bool:
     """#ADMIN# ist über den Eingangsordner immer gesperrt, außer die Quelle
     ist ausdrücklich "lokal" - alles andere (Zeitschaltung, Brücke) könnte
-    ohne unmittelbare Gegenwart des Nutzers auslösen."""
+    ohne dass jemand unmittelbar dabei ist auslösen."""
     return art == "admin" and quelle != QUELLE_LOKAL
 
 
@@ -433,7 +355,7 @@ def projekt_gleichwertig(a: str, b: str) -> bool:
     """Block 70, Teil C: wahr, wenn `a` und `b` denselben Projektnamen
     meinen - ohne Ruecksicht auf Gross-/Kleinschreibung, Bindestrich und
     Leerzeichen, und zusaetzlich ueber die Aliase der Zusatzprojekte (z.B.
-    "mein-projekt" fuer "Mein und Projekt", wenn dort als Alias eingetragen).
+    "mein-projekt" fuer "Mein grosses Projekt", wenn dort als Alias eingetragen).
     Zwei leere Namen gelten NICHT als gleich - das waere kein Treffer,
     sondern schlicht nichts zu vergleichen."""
     na, nb = _projekt_normalisiert(a), _projekt_normalisiert(b)
@@ -499,58 +421,6 @@ def naechste_fremde_projekt_datei(projekt_name: str) -> str | None:
         if ziel and not projekt_gleichwertig(ziel, projekt_name):
             return ziel
     return None
-
-
-def bekannt_unter(namen: list[str]):
-    """Baut das `ist_bekannt` fuer unbekannte_verwerfen aus der Liste der
-    vorhandenen Projektnamen. Ist die Liste leer (Einstellungen oder Ordner
-    gerade nicht lesbar), gilt JEDES Projekt als bekannt: verworfen wird nur,
-    was nachweislich zu keinem vorhandenen Projekt gehoert."""
-    def ist_bekannt(name: str) -> bool:
-        if not namen:
-            return True
-        return any(projekt_gleichwertig(p, name) for p in namen)
-    return ist_bekannt
-
-
-def unbekannte_verwerfen(ist_bekannt, max_alter_s: float = UNBEKANNT_MAX_ALTER_S,
-                         jetzt: float | None = None) -> list[tuple[str, str]]:
-    """Verschiebt wartende Dateien, deren Feld "projekt" ein Projekt nennt,
-    das `ist_bekannt(name)` nicht kennt und die laenger als `max_alter_s`
-    (Aenderungszeit der Datei, bleibt ueber Zurueckstellungen gleich) im
-    Eingang liegen, nach abgelehnt/ - mit Grund in der .txt daneben und einer
-    Zeile im Auftragsjournal. Dateien ohne Feld "projekt" und solche fuer
-    bekannte Projekte bleiben unberuehrt. Gibt (Projektname, Dateiname) je
-    verworfener Datei zurueck, damit core/fenster.py es ansagen kann."""
-    verworfen: list[tuple[str, str]] = []
-    jetzt = time.time() if jetzt is None else jetzt
-    for pfad in wartende_dateien():
-        try:
-            alter = jetzt - pfad.stat().st_mtime
-            if alter < max_alter_s:
-                continue
-            daten = _daten_lesen(pfad)
-        except (OSError, ValueError, EingangsFehler):
-            continue
-        ziel = str(daten.get("projekt", "")).strip()
-        if not ziel or ist_bekannt(ziel):
-            continue
-        sicherstellen()
-        beansprucht = _beanspruchen(pfad)
-        if beansprucht is None:
-            continue
-        minuten = int(alter // 60)
-        grund = (f"Projekt {ziel} ist unbekannt, Auftrag wartete {minuten} Minuten "
-                 "im Eingang und wurde verworfen")
-        ziel_pfad = _verschieben(beansprucht, abgelehnt_ordner(), grund)
-        if ziel_pfad is None:
-            continue
-        log.warning("Eingangsdatei verworfen (%s): %s", pfad.name, grund)
-        auftragsjournal.schreibe("verworfen", f"datei={pfad.name} {grund}",
-                                 nummer=daten.get("auftrag_nummer") or None,
-                                 art="eingang", ohne_kontext=True)
-        verworfen.append((ziel, pfad.name))
-    return verworfen
 
 
 def wartende_dateien() -> list[Path]:
@@ -640,9 +510,6 @@ def verarbeiten(pfad: Path, markierung_erkennen, ausfuehren) -> None:
         if bisheriger_name is not None:
             grund = f"Auftrag {auftrag.auftrag_nummer} war schon da ({bisheriger_name}), übersprungen"
             log.info("Eingangsdatei abgelehnt (%s): %s", pfad.name, grund)
-            auftragsjournal.angenommen("eingang", nummer=auftrag.auftrag_nummer,
-                                       art=auftrag.art or "code",
-                                       detail="abgelehnt, Nummer schon da")
             _verschieben(beansprucht, abgelehnt_ordner(), grund)
             return
     if admin_gesperrt(auftrag.art, auftrag.quelle):
@@ -654,12 +521,8 @@ def verarbeiten(pfad: Path, markierung_erkennen, ausfuehren) -> None:
     if laeuft is None:
         return
     auftrag.datei = laeuft
-    auftragsjournal.angenommen("eingang", nummer=auftrag.auftrag_nummer,
-                               art=auftrag.art or "code",
-                               detail=f"quelle_datei={auftrag.quelle}")
     try:
         ausfuehren(auftrag)
-        _annahme_merken(auftrag)
     except AuftragSpaeter as grund:
         _zurueckstellung_melden(pfad.name, grund)
         _wartezeit_setzen(pfad.name)
@@ -688,33 +551,10 @@ def verwerfen(datei: Path, grund: str) -> None:
     wird (F4 Warteschlange leeren, F8 Not-Aus, einzelnes Entfernen in der
     Warteschlangenverwaltung), statt ihn als erledigt zu melden. Ohne diesen
     Aufruf würde `wieder_aufnehmen()` die Datei beim nächsten Start erneut
-    anstoßen, obwohl der Nutzer sie gerade bewusst verworfen hat."""
+    anstoßen, obwohl sie gerade bewusst verworfen wurde."""
     if not datei.exists():
         return
-    nummer = None
-    try:
-        nummer = _daten_lesen(datei).get("auftrag_nummer") or None
-    except (OSError, ValueError, EingangsFehler):
-        pass
-    ziel = _verschieben(datei, abgelehnt_ordner(), grund)
-    # Ein verworfener Auftrag ohne Grund waere ein stiller Datenverlust.
-    auftragsjournal.schreibe("verworfen", f"datei={datei.name} {grund}", nummer=nummer,
-                             art="eingang", ohne_kontext=True)
-    log.warning("Eingangsdatei verworfen (%s): %s -> %s", datei.name, grund,
-                ziel if ziel is not None else "NICHT verschoben")
-
-
-def einzeln_verwerfen(datei: Path, grund: str) -> Path | None:
-    """Legt eine einzeln geloeschte Auftragsdatei nach verworfen/ (mit Grund in
-    der gleichnamigen .txt). Gibt den Zielpfad zurueck, None ohne Datei/Fehler."""
-    if not datei.exists():
-        return None
-    try:
-        verworfen_ordner().mkdir(parents=True, exist_ok=True)
-    except OSError as fehler:
-        log.error("verworfen/ nicht anlegbar: %s", fehler)
-        return None
-    return _verschieben(datei, verworfen_ordner(), grund)
+    _verschieben(datei, abgelehnt_ordner(), grund)
 
 
 def wieder_aufnehmen(markierung_erkennen, projekt_name: str, ausfuehren,
@@ -770,17 +610,6 @@ def wieder_aufnehmen(markierung_erkennen, projekt_name: str, ausfuehren,
             log.warning("Wieder aufgenommene Datei kaputt (%s): %s", pfad.name, fehler)
             _verschieben(pfad, abgelehnt_ordner(), str(fehler))
             continue
-        if _schon_angenommen(auftrag):
-            log.info("Wieder aufnehmen übersprungen, in diesem Fenster schon angenommen: %s",
-                     pfad.name)
-            continue
-        if auftrag.auftrag_nummer is not None and bericht_hochgeladen(auftrag.auftrag_nummer):
-            grund = (f"Zu Auftrag {auftrag.auftrag_nummer} wurde schon ein Bericht "
-                      "hochgeladen - kein erneuter Lauf")
-            log.warning("Wieder aufgenommene Datei übersprungen (%s): %s", pfad.name, grund)
-            _verschieben(pfad, erledigt_ordner(), grund)
-            uebersprungen += 1
-            continue
         if auftrag.art in ("run", "admin"):
             grund = (f"#{auftrag.art.upper()}# wird nach einem Neustart nicht automatisch "
                      "wiederholt, da er bereits gewirkt oder ein eigenes Programm gestartet "
@@ -813,9 +642,6 @@ def wieder_aufnehmen(markierung_erkennen, projekt_name: str, ausfuehren,
             _verschieben(pfad, ziel_ordner, grund)
             uebersprungen += 1
             continue
-        auftragsjournal.schreibe("wieder_aufgenommen", f"datei={pfad.name}",
-                                 nummer=auftrag.auftrag_nummer, art=auftrag.art or "code",
-                                 ohne_kontext=True)
         try:
             ausfuehren(auftrag)
         except AuftragSpaeter as grund:
@@ -827,57 +653,8 @@ def wieder_aufnehmen(markierung_erkennen, projekt_name: str, ausfuehren,
                            pfad.name, fehler)
             _verschieben(pfad, erledigt_ordner())
             continue
-        _annahme_merken(auftrag)
         anzahl += 1
     return anzahl, verworfen, uebersprungen
-
-
-UNTERBROCHEN_GRUND = ("CWB wurde waehrend dieses Auftrags hart beendet (Absturz). Er wurde "
-                      "nicht abgeschlossen und nicht automatisch wiederholt - bitte neu "
-                      "bestellen.")
-
-
-def unterbrochene_markieren(markierung_erkennen, projekt_name: str) -> list[EingangsAuftrag]:
-    """Nach einem unsauberen Ende: jede Datei in laeuft/, die zu `projekt_name`
-    passt, war beim Absturz angenommen und nicht fertig. Sie wird NICHT
-    erneut ausgefuehrt (bekannter Fehler mit doppelt gestarteten Auftraegen),
-    sondern nach unterbrochen/ verschoben, mit Grund in einer .txt daneben und
-    einer Zeile im Auftragsjournal. Hatte die Bruecken-Nummer schon einen
-    hochgeladenen Bericht, ist der Auftrag fertig: er geht nach erledigt/ und
-    wird nicht gemeldet, sein Bericht wird nie erneut abgelegt. Gibt die
-    wirklich unterbrochenen Auftraege zurueck (Datei zeigt auf den neuen Ort)."""
-    sicherstellen()
-    ordner = laeuft_ordner()
-    if not ordner.is_dir():
-        return []
-    unterbrochen: list[EingangsAuftrag] = []
-    for pfad in sorted((p for p in ordner.glob("*.json") if p.is_file()),
-                       key=lambda p: p.stat().st_mtime):
-        if not passend_fuer_projekt(pfad, projekt_name):
-            continue
-        try:
-            auftrag = auftrag_lesen(pfad, markierung_erkennen)
-        except EingangsFehler as fehler:
-            log.warning("Unterbrochene Datei kaputt (%s): %s", pfad.name, fehler)
-            _verschieben(pfad, abgelehnt_ordner(), str(fehler))
-            continue
-        if auftrag.auftrag_nummer is not None and bericht_hochgeladen(auftrag.auftrag_nummer):
-            _verschieben(pfad, erledigt_ordner(),
-                         "Bericht war schon hochgeladen - kein erneuter Lauf")
-            log.info("Nach Absturz: Auftrag %s war fertig (Bericht hochgeladen)",
-                     auftrag.auftrag_nummer)
-            continue
-        ziel = _verschieben(pfad, unterbrochen_ordner(), UNTERBROCHEN_GRUND)
-        if ziel is None:
-            continue
-        auftrag.datei = ziel
-        unterbrochen.append(auftrag)
-        log.warning("Auftrag als unterbrochen markiert: %s (Nummer %s, Quelle %s)",
-                    pfad.name, auftrag.auftrag_nummer, auftrag.quelle)
-        auftragsjournal.schreibe("unterbrochen", f"datei={pfad.name} quelle={auftrag.quelle}",
-                                 nummer=auftrag.auftrag_nummer, art=auftrag.art or "code",
-                                 ohne_kontext=True)
-    return unterbrochen
 
 
 class Eingangswaechter(QObject):
@@ -898,7 +675,6 @@ class Eingangswaechter(QObject):
     def __init__(self, markierung_erkennen, aktiv, projekt_name, ausfuehren, eltern=None,
                  fremde_melden=None):
         super().__init__(eltern)
-        annahmen_zuruecksetzen()
         self._markierung_erkennen = markierung_erkennen
         self._aktiv = aktiv
         self._projekt_name = projekt_name

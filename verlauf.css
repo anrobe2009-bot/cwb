@@ -6,9 +6,9 @@
    steht, liegen die Farben in dieser Datei; fenster.py laedt sie nur.
 
    Drei Bedeutungen, drei Farben:
-     auftrag  - was der Nutzer selbst geschrieben hat          (ruhiges Blau)
+     auftrag  - was du selbst geschrieben hast          (ruhiges Blau)
      antwort  - die normale Antwort                        (helles Grau)
-     frage    - Rueckfrage an den Nutzer, und Fehlermeldungen  (kraeftiges Rot)
+     frage    - Rueckfrage an dich, und Fehlermeldungen  (kraeftiges Rot)
 
    Die Unterscheidung liegt nie allein in der Farbe: jede Art traegt ein
    Vorsatzzeichen und ein Wort im Klartext, das der Screenreader mitliest. */
@@ -32,14 +32,6 @@
    es die drei Hauptfarben nicht verwaessert. */
 .hinweis {
     color: #98a3b4;
-}
-
-/* Befehlszeilen des Orchestrators (→ Aufruf, ← Ergebnis): still, gedaempftes
-   Blaugruen, damit sie weder mit Frage noch mit Antwort noch mit Hinweis
-   verwechselt werden. Das Vorzeichen traegt die Unterscheidung zusaetzlich. */
-.befehl {
-    color: #8fb5b0;
-    font-style: italic;
 }
 
 /* Terminalausgabe von #run# und #admin#: laeuft direkt im Terminal, nie

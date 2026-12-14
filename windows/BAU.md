@@ -1,0 +1,32 @@
+# CWB für Windows x64 bauen
+
+Die Windows-Fassung ist ungetestet. Der Workflow `windows-paket.yml` wird in
+GitHub Actions manuell auf `windows-latest` gestartet. Er liest die Version aus
+`VERSION` und stellt MSI, ZIP und `SHA256SUMS.txt` als Artefakt bereit.
+Der UpgradeCode `A20246BE-E4A8-4F39-A782-936484650F35` bleibt für alle CWB-x64-MSI-Versionen gleich.
+
+1. Der Runner lädt das offizielle Python-3.12-Embeddable-Archiv für AMD64 herunter.
+   Die eingebettete Laufzeit ist für private Installationen gedacht und enthält
+   Interpreter, Standardbibliothek und Laufzeit-DLLs in einer portablen Struktur.
+   Dieselbe Struktur funktioniert im MSI und im ZIP, unabhängig von Registry
+   und Python-Installation des Zielrechners. Python aus `setup-python` dient
+   als Build-Werkzeug für pip und die Paketskripte.
+2. `laufzeit.py` kopiert die Programmdateien und bereitet die Anforderungen für
+   den Build vor. pip installiert die Windows-x64-Wheels unter
+   `python/Lib/site-packages`. Für die verwendeten Qt-Module reicht
+   PySide6-Essentials. Die optionale Index- und Gedächtnisfunktion ist im
+   Minimalpaket ausgelassen. CWB erzeugt Sprach- und Tondaten bei Bedarf im
+   Benutzerdatenordner. Die vorhandene Grafik liegt unter `bilder/`.
+3. `cwb_starten_windows.exe` startet `pythonw.exe -B -m core.fenster` im
+   Programmordner und setzt `PYTHONPATH` auf diesen Ordner. Das eingebettete
+   Python verwendet dafür den expliziten Eintrag in `python312._pth` und lädt
+   über `import site` auch die Pfadkonfiguration von pywin32.
+4. Der Workflow prüft Paketpfade, Windows-Importe und Qt-Initialisierung.
+   `laufzeit.py` erzeugt das WiX-Fragment für die Paketdateien. WiX 4 baut
+   das x64-MSI für den Programmordner mit Startmenü- und Desktop-Verknüpfung.
+   Das ZIP enthält denselben Programmordnerinhalt zur direkten Verwendung.
+
+Lokal lassen sich die Paketregeln mit
+`python3 -B -m unittest discover -s windows -p test_paket.py` prüfen.
+Für ein gebautes Paket akzeptiert `python3 -B windows/paket_pruefen.py PFAD`
+ein ZIP oder einen entpackten Ordner.

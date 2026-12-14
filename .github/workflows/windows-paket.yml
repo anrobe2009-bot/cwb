@@ -1,0 +1,99 @@
+name: CWB Windows-Paket
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  paket:
+    runs-on: windows-latest
+    env:
+      PYTHON_EMBED_VERSION: '3.12.10'
+      WIX_VERSION: '4.0.6'
+      PYTHONDONTWRITEBYTECODE: '1'
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          architecture: x64
+
+      - name: Python und Programmdateien bereitstellen
+        run: |
+          $version = (Get-Content VERSION -Raw).Trim()
+          if ($version -notmatch '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$') {
+            throw "VERSION muss aus drei numerischen Teilen bestehen."
+          }
+          $major, $minor, $build = $version.Split('.')
+          if ([long]$major -gt 255 -or [long]$minor -gt 255 -or [long]$build -gt 65535) {
+            throw "VERSION liegt außerhalb der MSI-Grenzen."
+          }
+          "CWB_VERSION=$version" >> $env:GITHUB_ENV
+          $paket = Join-Path $env:RUNNER_TEMP 'CWB'
+          $embed = $env:PYTHON_EMBED_VERSION
+          $archiv = Join-Path $env:RUNNER_TEMP "python-$embed-embed-amd64.zip"
+          Invoke-WebRequest "https://www.python.org/ftp/python/$embed/python-$embed-embed-amd64.zip" -OutFile $archiv
+          Expand-Archive -LiteralPath $archiv -DestinationPath "$paket/python"
+          python windows/laufzeit.py vorbereiten $paket "$env:RUNNER_TEMP/anforderungen"
+
+      - name: Abhängigkeiten installieren und Laufzeit prüfen
+        run: |
+          $paket = Join-Path $env:RUNNER_TEMP 'CWB'
+          $site = Join-Path $paket 'python/Lib/site-packages'
+          python -m pip install --only-binary=:all: --platform win_amd64 --no-compile --target $site -r "$env:RUNNER_TEMP/anforderungen/requirements-windows.txt"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          # Claude Code wird separat installiert. Das SDK bringt seine eigene CLI mit.
+          Remove-Item -LiteralPath "$site/claude_agent_sdk/_bundled" -Recurse -Force -ErrorAction SilentlyContinue
+          Get-ChildItem -LiteralPath $site -Directory -Recurse -Force |
+            Where-Object { $_.Name -in @('test', 'tests', '__pycache__') } |
+            Sort-Object { $_.FullName.Length } -Descending |
+            Remove-Item -Recurse -Force
+          Get-ChildItem -LiteralPath $site -File -Recurse -Force -Include 'test_*.py','*_test.py','*.pyc' |
+            Remove-Item -Force
+          $csc = Join-Path $env:WINDIR 'Microsoft.NET/Framework64/v4.0.30319/csc.exe'
+          & $csc /nologo /target:winexe /platform:x64 /reference:System.Windows.Forms.dll "/out:$paket/cwb_starten_windows.exe" windows/cwb_starten_windows.cs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -m unittest discover -s windows -p test_paket.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python windows/paket_pruefen.py $paket
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Push-Location $paket
+          try {
+            & "$paket/python/python.exe" -B -c "import struct; import claude_agent_sdk, edge_tts, requests, win32clipboard, win32com.client; from core.fenster import QApplication; assert struct.calcsize('P') == 8; app = QApplication([])"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } finally {
+            Pop-Location
+          }
+
+      - name: MSI und ZIP bauen
+        run: |
+          $paket = Join-Path $env:RUNNER_TEMP 'CWB'
+          $fragment = Join-Path $env:RUNNER_TEMP 'Paketdateien.wxs'
+          $dist = Join-Path $env:RUNNER_TEMP 'cwb-artefakte'
+          $basis = "$dist/CWB-Windows-$env:CWB_VERSION"
+          New-Item -ItemType Directory -Path $dist | Out-Null
+          python windows/laufzeit.py komponenten $paket $fragment
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          dotnet tool install --global wix --version $env:WIX_VERSION
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          wix build -arch x64 -d "Version=$env:CWB_VERSION" -d "Payload=$paket" -pdbtype none -o "$basis.msi" windows/CWB.wxs $fragment
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -c "import shutil, sys; shutil.make_archive(sys.argv[1], 'zip', sys.argv[2])" $basis $paket
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python windows/paket_pruefen.py "$basis.zip"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Get-Item "$basis.msi", "$basis.zip" | ForEach-Object {
+            $hash = (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$hash  $($_.Name)"
+          } | Set-Content -Encoding ascii "$dist/SHA256SUMS.txt"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: CWB-Windows-x64
+          path: ${{ runner.temp }}/cwb-artefakte/
+          if-no-files-found: error

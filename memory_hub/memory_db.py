@@ -28,7 +28,7 @@ def base_dir():
 
 
 # Die Datenbank liegt unter %LOCALAPPDATA%\CWB, nicht im Programmordner -
-# damit das Gedaechtnis des Nutzers jeden Programmwechsel ueberlebt. Den Ort kennt
+# damit das Gedaechtnis jeden Programmwechsel ueberlebt. Den Ort kennt
 # core/datenordner.py; das Modul ist bewusst frei von Qt und Log-Einrichtung,
 # damit dieser MCP-Server es aus jeder Claude-Code-Sitzung laden kann. Alte
 # Bestaende aus dem Programmordner holt daten_umziehen() einmalig herueber.
@@ -44,9 +44,7 @@ def _now():
 
 
 def connect():
-    # Der Datenordner kann fehlen (frische Linux-Installation): sqlite legt
-    # Ordner nicht selbst an.
-    os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
+    os.makedirs(os.path.dirname(os.path.abspath(DB_PATH)), exist_ok=True)
     con = sqlite3.connect(DB_PATH, timeout=10.0)
     con.row_factory = sqlite3.Row
     con.execute("PRAGMA journal_mode=WAL")

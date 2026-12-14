@@ -18,12 +18,18 @@ from pathlib import Path
 from PySide6.QtCore import QThread, Signal
 
 try:
+    from .revolver import bauer_aus_grund
+    from .pfade import einstellungen_lesen
     from .grundlagen import LOG_DATEI  # noqa: F401  (richtet das Log ein)
     from .sicherheit import Projekt, Wache
+    from .claude_windows import ClaudeCodeFehlt
     from .sitzung import Sitzung
 except ImportError:
+    from revolver import bauer_aus_grund
+    from pfade import einstellungen_lesen
     from grundlagen import LOG_DATEI  # noqa: F401
     from sicherheit import Projekt, Wache
+    from claude_windows import ClaudeCodeFehlt
     from sitzung import Sitzung
 
 log = logging.getLogger("cwb.faden")
@@ -46,9 +52,6 @@ class SitzungsFaden(QThread):
     # bei jeder Verbindung und jedem Modellwechsel, nicht nur beim allerersten
     # Aufbau.
     modell_verbunden_da = Signal(str)
-    # Der Arbeitsfaden ist abgestuerzt (run() endete mit einer Ausnahme) -
-    # das Fenster gibt dann Zustand und Warteschlange frei.
-    abgestuerzt_da = Signal(str)
 
     def __init__(self, projekt: Projekt, modell: str = ""):
         super().__init__()
@@ -60,10 +63,6 @@ class SitzungsFaden(QThread):
         self._antwort = threading.Event()
         self._antwort_wert = False
         self.nur_lesen = False
-        # Einzige Wahrheit darueber, ob dieser Faden gerade einen Auftrag
-        # abarbeitet: wahr direkt vor `sitzung.auftrag()`, falsch im finally
-        # danach. Wird aus dem GUI-Faden nur gelesen (ein bool, kein Lock noetig).
-        self.faden_beschaeftigt = False
 
     # -- vom Fenster gerufen ------------------------------------------------
 
@@ -73,15 +72,6 @@ class SitzungsFaden(QThread):
     def not_aus(self) -> None:
         if self._schleife and self.sitzung:
             asyncio.run_coroutine_threadsafe(self.sitzung.not_aus(), self._schleife)
-
-    def wartende_verwerfen(self) -> None:
-        """Leert die Auftragswarteschlange des Fadens (noch nicht begonnene
-        Auftraege und Modellwechsel), damit nach einem Abbruch nichts mehr startet."""
-        try:
-            while True:
-                self.auftraege.get_nowait()
-        except queue.Empty:
-            pass
 
     def beenden(self) -> None:
         self.auftraege.put(("ende", "", []))
@@ -122,20 +112,14 @@ class SitzungsFaden(QThread):
             self._schleife.run_until_complete(self._arbeiten())
         except Exception as fehler:  # noqa: BLE001
             log.exception("Arbeitsfaden abgestürzt: %s", fehler)
-            self.faden_beschaeftigt = False
             self.ereignis_da.emit(
                 "fehler", "Arbeitsfaden abgestürzt", str(fehler), "", "", False, False
             )
-            self.abgestuerzt_da.emit(str(fehler))
         finally:
-            self.faden_beschaeftigt = False
             self._schleife.close()
 
-    def _sitzung_bauen(self) -> Sitzung:
-        """Baut die Sitzung dieses Fadens. Eigene Stelle, damit die
-        Orchestrator-Sitzung (core/orchestrator_ansicht.py) denselben Faden mit
-        anderen Sitzungs-Vorgaben nutzen kann."""
-        return Sitzung(
+    async def _arbeiten(self) -> None:
+        self.sitzung = Sitzung(
             Wache.oeffnen(self.projekt),
             bei_ereignis=lambda e: self.ereignis_da.emit(
                 e.zustand.value, e.ansage, e.detail, e.pfad, e.taetigkeit, e.ablehnung,
@@ -146,13 +130,14 @@ class SitzungsFaden(QThread):
             bei_verbrauch=lambda v: self.verbrauch_da.emit(v),
             modell=self.modell,
         )
-
-    async def _arbeiten(self) -> None:
-        self.sitzung = self._sitzung_bauen()
         self.sitzung.nur_lesen_setzen(self.nur_lesen)
-        await self.sitzung.verbinden()
+        try:
+            await self.sitzung.verbinden()
+        except ClaudeCodeFehlt as fehler:
+            self.ereignis_da.emit("fehler", str(fehler), "", "", "", False, False)
         self.modelle_da.emit(list(self.sitzung.modelle))
-        self.modell_verbunden_da.emit(self.sitzung.modell_name)
+        if self.sitzung.modell_name:
+            self.modell_verbunden_da.emit(self.sitzung.modell_name)
         self.bereit_da.emit()
 
         # Block 649: Hinweis fuer den Bericht des naechsten Auftrags, wenn der
@@ -190,23 +175,27 @@ class SitzungsFaden(QThread):
                 self.modell_verbunden_da.emit(self.sitzung.modell_name)
                 self.bereit_da.emit()
                 continue
-            self.faden_beschaeftigt = True
+            grund = bauer_aus_grund("Claude", einstellungen_lesen())
+            if grund:
+                modell_fehler_hinweis = ""
+                self.fertig_da.emit({"antwort": "", "geaendert": [], "fehler": grund,
+                                     "abgebrochen": False, "schritte": 0})
+                continue
             try:
+                if self.sitzung.klient is None:
+                    await self.sitzung.verbinden()
+                    if self.sitzung.klient is not None:
+                        self.modelle_da.emit(list(self.sitzung.modelle))
+                        self.modell_verbunden_da.emit(self.sitzung.modell_name)
                 self.ereignis_da.emit("denkt", "Auftrag laeuft", text[:120], "", "", False, False)
                 bilanz = await self.sitzung.auftrag(text, bilder)
                 if modell_fehler_hinweis:
                     bilanz["modell_hinweis"] = modell_fehler_hinweis
                     modell_fehler_hinweis = ""
-                # Vor dem Signal falsch: wenn das Fenster den Abschluss
-                # verarbeitet, steht der Merker sicher schon richtig.
-                self.faden_beschaeftigt = False
                 self.fertig_da.emit(bilanz)
             except Exception as fehler:  # noqa: BLE001
                 log.exception("Auftrag gescheitert: %s", fehler)
-                self.faden_beschaeftigt = False
                 self.fertig_da.emit({"antwort": "", "geaendert": [], "fehler": str(fehler),
                                      "abgebrochen": False, "schritte": 0})
-            finally:
-                self.faden_beschaeftigt = False
 
         await self.sitzung.trennen()

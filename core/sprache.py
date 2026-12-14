@@ -5,12 +5,12 @@ Sprachausgabe und Signaltöne.
 Ausgabewege:
 - "edge"  Edge-TTS, natürliche Stimmen, freie Sprecherwahl, braucht Internet
 - "sapi"  Windows-Bordstimme, sofort da, keine Verzögerung
-         (unter Linux: espeak-ng bzw. spd-say als Ersatz)
 - "nvda"  spricht durch NVDA, gleiche Stimme wie der Screenreader
 - "stumm" nur Töne
 
 Wiederkehrende Sätze werden zwischengespeichert und beim zweiten Mal
-ohne Verzögerung abgespielt. Fällt das Internet aus, springt SAPI ein.
+ohne Verzögerung abgespielt. Ohne Internet springt unter Windows SAPI ein,
+unter Linux espeak-ng.
 
 Gesprochen wird bewusst wenig: nur die Annahme eines Auftrags, sein Abschluss,
 Fehlermeldungen, Rückfragen und was der Nutzer selbst abruft (F3, Strg+L,
@@ -39,21 +39,19 @@ from pathlib import Path
 
 if sys.platform == "win32":
     from ctypes import WinDLL
-else:
-    WinDLL = None  # Linux: weder winmm noch NVDA-DLL
 
-try:
-    from . import auftragsjournal
-except ImportError:
-    import auftragsjournal
+if __package__:
+    from .datenordner import laufzeitordner, windows_dateien_uebernehmen
+else:
+    from datenordner import laufzeitordner, windows_dateien_uebernehmen
 
 log = logging.getLogger("cwb.sprache")
 
 CWB_WURZEL = Path(__file__).resolve().parent.parent
-STIMMEN_ORDNER = CWB_WURZEL / ".stimmen"
-EINSTELLUNGEN = CWB_WURZEL / "einstellungen.json"
+STIMMEN_ORDNER = laufzeitordner() / ".stimmen"
+EINSTELLUNGEN = laufzeitordner() / "einstellungen.json"
 
-TOENE_ORDNER = CWB_WURZEL / ".toene"
+TOENE_ORDNER = laufzeitordner() / ".toene"
 TOENE_ABTASTRATE = 22050
 TOENE_EINAUSBLENDEN_MS = 8
 
@@ -135,6 +133,109 @@ ERLAUBTE_ARTEN = {"immer", "auftrag", "fertig", "fehler", "frage", "hinweis"}
 # Derselbe Satz zweimal kurz hintereinander (zwei Wege, die beide melden)
 # wird nur einmal gesprochen.
 DOPPEL_SPERRE_SEKUNDEN = 2.0
+
+
+# ---------------------------------------------------------------------------
+# Eigene Sprachausgabe neben einem Screenreader (NVDA, Orca)
+# ---------------------------------------------------------------------------
+# Modus "automatisch": laeuft ein Screenreader, spricht CWB nur, was der
+# Screenreader nicht von allein vorliest. "immer": wie eingestellt, auch neben
+# dem Screenreader. "aus": CWB spricht nie, es bleiben nur Toene.
+MODUS_AUTOMATISCH = "automatisch"
+MODUS_IMMER = "immer"
+MODUS_AUS = "aus"
+MODI = [
+    (MODUS_AUTOMATISCH, "Automatisch",
+     "Läuft ein Screenreader, spricht CWB nur, was dieser nicht von allein vorliest"),
+    (MODUS_IMMER, "Immer", "CWB spricht immer, auch neben einem Screenreader"),
+    (MODUS_AUS, "Aus", "CWB spricht nie, es bleiben nur die Signaltöne"),
+]
+MODUS_STANDARD = MODUS_AUTOMATISCH
+
+# Diese Satzarten liest ein Screenreader beim Fokuswechsel ohnehin selbst vor
+# (Name, Zustand, Beschreibung des Elements). Neben ihm bleiben sie stumm.
+ARTEN_VOM_SCREENREADER_GELESEN = {"beruehrt", "meldung"}
+
+# Wie lange ein Erkennungsergebnis gilt, damit nicht jeder Satz die
+# Prozessliste durchsucht.
+SCREENREADER_GUELTIG_SEKUNDEN = 3.0
+
+
+def modus_pruefen(wert) -> str:
+    """Macht aus einem gespeicherten Wert einen gueltigen Modus."""
+    return wert if wert in (MODUS_AUTOMATISCH, MODUS_IMMER, MODUS_AUS) else MODUS_STANDARD
+
+
+def _prozess_laeuft(namen: tuple[str, ...]) -> bool:
+    """Laeuft ein Prozess mit einem dieser Namen? Nie eine Ausnahme: im
+    Zweifel gilt er als nicht laufend."""
+    try:
+        gesucht = {name.lower() for name in namen}
+        if sys.platform == "win32":
+            ergebnis = subprocess.run(
+                ["tasklist", "/FO", "CSV", "/NH"], capture_output=True, text=True,
+                timeout=2, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            for zeile in ergebnis.stdout.splitlines():
+                name = zeile.split(",", 1)[0].strip().strip('"').lower()
+                if name in gesucht:
+                    return True
+            return False
+        for ordner in Path("/proc").iterdir():
+            if not ordner.name.isdigit():
+                continue
+            try:
+                kurz = (ordner / "comm").read_text(encoding="utf-8", errors="replace").strip()
+                if kurz.lower() in gesucht:
+                    return True
+                befehl = (ordner / "cmdline").read_bytes().split(b"\0")[:2]
+                for teil in befehl:
+                    if Path(teil.decode("utf-8", "replace")).name.lower() in gesucht:
+                        return True
+            except OSError:
+                continue
+        return False
+    except Exception as fehler:  # noqa: BLE001
+        log.warning("Prozessliste nicht lesbar: %s", fehler)
+        return False
+
+
+def nvda_laeuft(dll=None) -> bool:
+    """Laeuft NVDA? Nur unter Windows. Erst der Controller (wenn geladen),
+    sonst der Prozess nvda.exe."""
+    if sys.platform != "win32":
+        return False
+    try:
+        if dll is not None and dll.nvdaController_testIfRunning() == 0:
+            return True
+    except Exception as fehler:  # noqa: BLE001
+        log.debug("NVDA-Controller antwortet nicht: %s", fehler)
+    return _prozess_laeuft(("nvda.exe",))
+
+
+def orca_laeuft() -> bool:
+    """Laeuft Orca? Nur unter Linux, ueber den Prozess orca."""
+    if sys.platform == "win32":
+        return False
+    return _prozess_laeuft(("orca",))
+
+
+def ausgabe_entscheiden(modus: str, art: str, nvda: bool, orca: bool) -> str:
+    """Reine Entscheidung ohne Nebenwirkung. Antwort:
+    "stumm"  gar nicht sprechen
+    "eigen"  ueber den eingestellten eigenen Weg (Edge, SAPI, espeak)
+    "nvda"   ueber den NVDA-Controller
+    "orca"   als Ansage an Orca (Barrierefreiheits-Ereignis)"""
+    modus = modus_pruefen(modus)
+    if modus == MODUS_AUS:
+        return "stumm"
+    if modus == MODUS_IMMER:
+        return "eigen"
+    if nvda:
+        return "stumm" if art in ARTEN_VOM_SCREENREADER_GELESEN else "nvda"
+    if orca:
+        return "stumm" if art in ARTEN_VOM_SCREENREADER_GELESEN else "orca"
+    return "eigen"
 
 
 def stufe_pruefen(wert) -> int:
@@ -255,11 +356,11 @@ def _toene_bereitstellen() -> dict[str, Path]:
 
 
 # ---------------------------------------------------------------------------
-# Abspielen über die Windows-Multimediaschnittstelle, ohne Zusatzpaket
+# Abspielen über Windows-Multimedia oder ein vorhandenes Linux-Programm
 # ---------------------------------------------------------------------------
 
 class Abspieler:
-    """Spielt MP3-Dateien über winmm ab. Ein Stück zur Zeit, abbrechbar.
+    """Spielt Tondateien über winmm oder Linux-Programme, abbrechbar.
 
     `play alias wait` blockierte frueher den Sprech-Faden bis zum Ende des
     Stuecks. Ein "close" von einem anderen Faden - etwa Escape ueber
@@ -287,9 +388,11 @@ class Abspieler:
         self._laufend: str | None = None
         self._sperre = threading.Lock()
         self._abbruch = threading.Event()
+        self._prozess = None
+        self._winmm = None
+        if sys.platform != "win32":
+            return
         try:
-            if WinDLL is None:
-                raise OSError("kein Windows")
             self._winmm = WinDLL("winmm.dll")
         except OSError as fehler:
             log.error("winmm nicht ladbar: %s", fehler)
@@ -333,6 +436,23 @@ class Abspieler:
         Wiedergabe an und wartet, bis der Sprech-Faden sie wirklich beendet
         hat - schickt aber selbst keine MCI-Befehle (siehe Klassen-Docstring)."""
         with self._sperre:
+            prozess = self._prozess
+        if prozess is not None:
+            try:
+                if prozess.poll() is None:
+                    prozess.terminate()
+                    try:
+                        prozess.wait(timeout=self._ABBRUCH_TIMEOUT_SEKUNDEN)
+                    except subprocess.TimeoutExpired:
+                        prozess.kill()
+                        prozess.wait(timeout=self._ABBRUCH_TIMEOUT_SEKUNDEN)
+            except (OSError, subprocess.TimeoutExpired) as fehler:
+                log.error("Tonprozess nicht beendbar: %s", fehler)
+                return
+            with self._sperre:
+                if self._prozess is prozess:
+                    self._prozess = None
+        with self._sperre:
             if self._laufend is None:
                 return
             self._abbruch.set()
@@ -344,7 +464,59 @@ class Abspieler:
             time.sleep(self._ABFRAGE_SEKUNDEN)
         log.warning("Wiedergabe liess sich nicht rechtzeitig abbrechen")
 
-    def spiele(self, datei: Path, warten: bool = True) -> None:
+    def _linux_befehl(self, befehl: list[str], warten: bool = True) -> bool:
+        """Startet eine abbrechbare Ausgabe ohne Shell oder Fensteroptionen."""
+        if not befehl:
+            log.error("Kein Befehl für die Tonausgabe angegeben")
+            return False
+        self.stopp()
+        try:
+            with self._sperre:
+                # Nach einem fehlgeschlagenen Abbruch keine zweite Stimme starten.
+                if self._prozess is not None:
+                    return False
+                prozess = subprocess.Popen(
+                    befehl, stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                )
+                self._prozess = prozess
+        except OSError as fehler:
+            log.error("Tonausgabe nicht startbar (%s): %s", befehl[0], fehler)
+            return False
+
+        def fertig_warten() -> bool:
+            try:
+                code = prozess.wait()
+                if code:
+                    log.warning("Tonausgabe beendet (%s): %s", befehl[0], code)
+                return code == 0
+            except OSError as fehler:
+                log.error("Tonausgabe gescheitert (%s): %s", befehl[0], fehler)
+                return False
+            finally:
+                with self._sperre:
+                    if self._prozess is prozess:
+                        self._prozess = None
+
+        if warten:
+            return fertig_warten()
+        threading.Thread(target=fertig_warten, daemon=True).start()
+        return True
+
+    def spiele(self, datei: Path, warten: bool = True) -> bool | None:
+        if not datei:
+            return False
+        if self._winmm is None and sys.platform != "win32":
+            for programm, optionen in (
+                ("mpv", ["--no-video", "--really-quiet"]),
+                ("ffplay", ["-nodisp", "-autoexit"]),
+                ("paplay", []),
+            ):
+                pfad = shutil.which(programm)
+                if pfad:
+                    return self._linux_befehl([pfad, *optionen, str(datei)], warten)
+            log.error("Kein Abspielprogramm verfügbar (mpv, ffplay, paplay)")
+            return False
         self.stopp()
         with self._sperre:
             self._abbruch.clear()
@@ -391,110 +563,6 @@ class Abspieler:
 
 
 # ---------------------------------------------------------------------------
-# Linux: Abspielen, Bordstimme und Töne über Fremdprogramme
-# ---------------------------------------------------------------------------
-
-def _erstes_programm(*namen: str) -> list[str] | None:
-    """Liefert den Aufruf des ersten vorhandenen Programms aus der Liste
-    (jeder Name darf Argumente tragen, durch Leerzeichen getrennt)."""
-    for name in namen:
-        teile = name.split()
-        if shutil.which(teile[0]):
-            return teile
-    return None
-
-
-class ProzessAbspieler:
-    """Linux-Gegenstück zu `Abspieler`: spielt MP3 über mpv, ffplay oder
-    gst-play-1.0 als Unterprozess. Gleiche Schnittstelle (`spiele`, `stopp`)."""
-
-    _PROGRAMME = (
-        "mpv --no-video --really-quiet --no-terminal",
-        "ffplay -nodisp -autoexit -loglevel quiet",
-        "gst-play-1.0 --quiet",
-    )
-
-    def __init__(self):
-        self._sperre = threading.Lock()
-        self._prozess: subprocess.Popen | None = None
-        self._programm = _erstes_programm(*self._PROGRAMME)
-        if self._programm is None:
-            log.error("Kein MP3-Abspieler (mpv, ffplay, gst-play-1.0) gefunden")
-
-    def spiele(self, datei: Path, warten: bool = True) -> int | None:
-        """Gibt bei `warten` den Rueckgabecode des Abspielers zurueck (negativ:
-        per Signal beendet, etwa durch stopp()), sonst None."""
-        self.stopp()
-        if self._programm is None:
-            return None
-        try:
-            prozess = subprocess.Popen(
-                [*self._programm, str(datei)],
-                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            )
-        except OSError as fehler:
-            log.error("MP3-Abspieler nicht startbar: %s", fehler)
-            return None
-        with self._sperre:
-            self._prozess = prozess
-        if warten:
-            code = prozess.wait()
-            with self._sperre:
-                if self._prozess is prozess:
-                    self._prozess = None
-            return code
-        return None
-
-    def stopp(self) -> None:
-        with self._sperre:
-            prozess, self._prozess = self._prozess, None
-        if prozess is not None and prozess.poll() is None:
-            prozess.terminate()
-            try:
-                prozess.wait(timeout=1.0)
-            except subprocess.TimeoutExpired:
-                prozess.kill()
-
-
-class LinuxStimme:
-    """Ersatz für SAPI unter Linux (espeak-ng, espeak oder spd-say). Bietet
-    nur `Speak(text, flags)` wie SAPI.SpVoice: Flag 1 = asynchron, Flag 2 =
-    laufende Ausgabe abbrechen."""
-
-    def __init__(self, programm: list[str]):
-        self._programm = programm
-        self._sperre = threading.Lock()
-        self._prozess: subprocess.Popen | None = None
-
-    def Speak(self, text: str, flags: int = 0) -> None:  # noqa: N802
-        if flags & 2 or not text:
-            self._abbrechen()
-        if not text:
-            return
-        argumente = [*self._programm, "--", text]
-        if self._programm[0] == "spd-say":
-            argumente = [*self._programm, "-w", text]
-        prozess = subprocess.Popen(
-            argumente, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
-        with self._sperre:
-            self._prozess = prozess
-        if not flags & 1:
-            prozess.wait()
-
-    def _abbrechen(self) -> None:
-        with self._sperre:
-            prozess, self._prozess = self._prozess, None
-        if prozess is not None and prozess.poll() is None:
-            prozess.terminate()
-        if self._programm[0] == "spd-say":
-            subprocess.run(["spd-say", "-C"], stdin=subprocess.DEVNULL,
-                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-
-
-# ---------------------------------------------------------------------------
 # Sprecher
 # ---------------------------------------------------------------------------
 
@@ -510,6 +578,8 @@ class Sprecher:
         toene_an: bool = True,
         stufe: int | None = None,
     ):
+        if sys.platform == "win32":
+            windows_dateien_uebernehmen()
         gespeichert = self._einstellungen_lesen()
         self.weg = weg or gespeichert.get("weg", "edge")
         self.stimme = stimme or gespeichert.get("stimme", STANDARD_STIMME)
@@ -519,6 +589,10 @@ class Sprecher:
         )
         self.sprechen_an = sprechen_an
         self.toene_an = toene_an
+        self.modus = modus_pruefen(gespeichert.get("modus", MODUS_STANDARD))
+        # Von der Oberflaeche gesetzt: nimmt Ansagen fuer Orca entgegen.
+        self.ansage_hook = None
+        self._sr_stand: tuple[float, bool, bool] = (0.0, False, False)
 
         # Hauptschalter und die drei Gruppen aus den Einstellungen (F12).
         self.toene_alle_aus = False
@@ -529,8 +603,7 @@ class Sprecher:
         self.toene_uebernehmen(self._toene_lesen())
 
         self._nvda = self._nvda_laden() if self.weg == "nvda" else None
-        self._sapi = self._sapi_laden()
-        self._abspieler = Abspieler() if sys.platform == "win32" else ProzessAbspieler()
+        self._abspieler = Abspieler()
         # Fuer schweig() und spricht(): welcher Weg zuletzt tatsaechlich
         # gesprochen hat (self.weg kann "edge" sagen, waehrend ein einzelner
         # Satz mangels Netz doch ueber SAPI ausweicht), und ob gerade ein Satz
@@ -548,18 +621,18 @@ class Sprecher:
         self._letzter_satz_zeit = 0.0
 
         if self.weg == "edge" and not self._edge_vorhanden():
-            log.warning("Edge-TTS nicht vorhanden, weiche auf SAPI aus")
-            self.weg = "sapi"
+            log.warning("Edge-TTS nicht vorhanden, nutze lokale Sprachausgabe")
+            self.weg = "sapi" if sys.platform == "win32" else "espeak-ng"
         if self.weg == "nvda" and self._nvda is None:
-            log.warning("NVDA nicht erreichbar, weiche auf SAPI aus")
-            self.weg = "sapi"
+            log.warning("NVDA nicht erreichbar, nutze lokale Sprachausgabe")
+            self.weg = "sapi" if sys.platform == "win32" else "espeak-ng"
 
         try:
             STIMMEN_ORDNER.mkdir(parents=True, exist_ok=True)
         except OSError as fehler:
             log.error("Stimmenordner nicht anlegbar: %s", fehler)
 
-        self._sprech_schlange: queue.Queue[tuple[int, str] | None] = queue.Queue()
+        self._sprech_schlange: queue.Queue[tuple[int, str, str] | None] = queue.Queue()
         self._sprech_faden = threading.Thread(target=self._sprech_schleife, daemon=True)
         self._sprech_faden.start()
 
@@ -605,6 +678,16 @@ class Sprecher:
         log.info("Töne: alle aus %s, Gruppen %s", self.toene_alle_aus, self.ton_gruppen)
 
     def einstellungen_sichern(self) -> None:
+        if sys.platform == "win32":
+            if __package__:
+                from .pfade import einstellungen_schreiben
+            else:
+                from pfade import einstellungen_schreiben
+            einstellungen_schreiben({"sprache": {
+                "weg": self.weg, "stimme": self.stimme, "tempo": self.tempo, "stufe": self.stufe,
+                "modus": self.modus,
+            }})
+            return
         daten = {}
         try:
             if EINSTELLUNGEN.exists():
@@ -616,6 +699,7 @@ class Sprecher:
             "stimme": self.stimme,
             "tempo": self.tempo,
             "stufe": self.stufe,
+            "modus": self.modus,
         }
         try:
             EINSTELLUNGEN.write_text(
@@ -635,7 +719,7 @@ class Sprecher:
             return False
 
     def _nvda_laden(self):
-        if WinDLL is None:
+        if sys.platform != "win32":
             return None
         for ort in NVDA_DLL_ORTE:
             if not ort.exists():
@@ -648,19 +732,29 @@ class Sprecher:
                 log.warning("NVDA-DLL nicht ladbar %s: %s", ort, fehler)
         return None
 
-    def _sapi_laden(self):
-        if sys.platform != "win32":
-            programm = _erstes_programm("espeak-ng -v de", "espeak -v de", "spd-say -l de")
-            if programm is None:
-                log.warning("Keine Linux-Bordstimme (espeak-ng, espeak, spd-say) gefunden")
-                return None
-            return LinuxStimme(programm)
+    def _sapi_sprechen(self, generation: int, text: str) -> None:
+        # COM-Objekt und alle Aufrufe bleiben im Sprachfaden.
         try:
+            import pythoncom
             import win32com.client
-            return win32com.client.Dispatch("SAPI.SpVoice")
+        except ImportError as fehler:
+            log.error("SAPI benötigt pywin32: %s", fehler)
+            return
+        pythoncom.CoInitialize()
+        stimme = None
+        try:
+            stimme = win32com.client.Dispatch("SAPI.SpVoice")
+            self._letzter_weg = "sapi"
+            stimme.Speak(text, 1)
+            while not stimme.WaitUntilDone(50):
+                if generation != self._sprech_generation:
+                    stimme.Speak("", 1 | 2)
+                    break
         except Exception as fehler:  # noqa: BLE001
             log.error("SAPI nicht verfügbar: %s", fehler)
-            return None
+        finally:
+            del stimme
+            pythoncom.CoUninitialize()
 
     # -- Stimmenwahl --------------------------------------------------------
 
@@ -694,16 +788,15 @@ class Sprecher:
 
     def weg_setzen(self, weg: str, sichern: bool = True) -> None:
         """Wechselt den Ausgabeweg im laufenden Betrieb. Ist der gewaehlte Weg
-        nicht erreichbar, bleibt es bei SAPI - lieber eine schlichtere Stimme
-        als gar keine Ansage."""
+        nicht erreichbar, spricht lokal SAPI beziehungsweise espeak-ng."""
         if weg == "edge" and not self._edge_vorhanden():
-            log.warning("Edge-TTS nicht vorhanden, bleibe bei SAPI")
-            weg = "sapi"
+            log.warning("Edge-TTS nicht vorhanden, nutze lokale Sprachausgabe")
+            weg = "sapi" if sys.platform == "win32" else "espeak-ng"
         if weg == "nvda":
             self._nvda = self._nvda or self._nvda_laden()
             if self._nvda is None:
-                log.warning("NVDA nicht erreichbar, bleibe bei SAPI")
-                weg = "sapi"
+                log.warning("NVDA nicht erreichbar, nutze lokale Sprachausgabe")
+                weg = "sapi" if sys.platform == "win32" else "espeak-ng"
         self.schweig()
         self.weg = weg
         if sichern:
@@ -753,19 +846,38 @@ class Sprecher:
             eintrag = self._sprech_schlange.get()
             if eintrag is None:
                 return
-            generation, text = eintrag
+            generation, text, ziel = eintrag
             if generation != self._sprech_generation:
                 # Schon vor dem Start durch eine neuere Ansage ueberholt.
                 continue
             try:
-                self._sprich_jetzt(generation, text)
+                self._sprich_jetzt(generation, text, ziel)
             except Exception as fehler:  # noqa: BLE001
                 log.exception("Sprechen gescheitert: %s", fehler)
 
-    def _sprich_jetzt(self, generation: int, text: str) -> None:
+    def _sprich_jetzt(self, generation: int, text: str, ziel: str = "eigen") -> None:
+        if not text or not text.strip():
+            return
         self._aktuell_sprechend = True
         try:
-            if self.weg == "nvda" and self._nvda:
+            if ziel == "orca" and self.ansage_hook is not None:
+                try:
+                    self._letzter_weg = "orca"
+                    self.ansage_hook(text)
+                    return
+                except Exception as fehler:  # noqa: BLE001
+                    log.warning("Ansage an Orca gescheitert, spreche selbst: %s", fehler)
+            if ziel == "nvda" and sys.platform == "win32":
+                self._nvda = self._nvda or self._nvda_laden()
+                if self._nvda:
+                    try:
+                        self._letzter_weg = "nvda"
+                        self._nvda.nvdaController_cancelSpeech()
+                        self._nvda.nvdaController_speakText(text)
+                        return
+                    except Exception as fehler:  # noqa: BLE001
+                        log.warning("NVDA-Controller gescheitert, spreche selbst: %s", fehler)
+            if sys.platform == "win32" and self.weg == "nvda" and self._nvda:
                 self._letzter_weg = "nvda"
                 self._nvda.nvdaController_cancelSpeech()
                 self._nvda.nvdaController_speakText(text)
@@ -778,51 +890,54 @@ class Sprecher:
                     # Waehrend der Erzeugung (Netzabruf) kam eine neuere
                     # Ansage dazwischen - jetzt noch abzuspielen wuerde sich
                     # mit ihr ueberlagern, darum lieber schweigen.
-                    log.info("Wiedergabe verworfen (von neuerer Ansage ueberholt): %s",
-                             text[:60])
-                    auftragsjournal.ansage("abgebrochen", text, "von neuerer Ansage ueberholt")
                     return
                 if erzeugt:
                     self._letzter_weg = "edge (mp3)"
-                    log.info("Wiedergabe gestartet (edge): %s", text[:60])
-                    auftragsjournal.ansage("gestartet", text)
-                    code = self._abspieler.spiele(datei, warten=True)
-                    self._wiedergabe_beendet("edge", text, code)
-                    return
-                log.warning("Für diesen Satz weiche ich auf SAPI aus")
+                    if self._abspieler.spiele(datei, warten=True) is not False:
+                        return
+                log.warning("Für diesen Satz nutze ich die lokale Sprachausgabe")
 
             if generation != self._sprech_generation:
-                log.info("Wiedergabe verworfen (von neuerer Ansage ueberholt): %s",
-                         text[:60])
-                auftragsjournal.ansage("abgebrochen", text, "von neuerer Ansage ueberholt")
                 return
-            if self._sapi:
-                self._letzter_weg = "sapi"
-                log.info("Wiedergabe gestartet (sapi): %s", text[:60])
-                auftragsjournal.ansage("gestartet", text)
-                self._sapi.Speak(text, 0)
-                self._wiedergabe_beendet("sapi", text, 0)
-            else:
-                log.error("Wiedergabe nicht moeglich (kein Sprachweg verfuegbar, "
-                          "Ausgabeweg=%s): %s", self.weg, text[:60])
-                auftragsjournal.ansage("abgebrochen", text, "kein Sprachweg")
+            if sys.platform != "win32" and self.weg != "stumm":
+                programm = shutil.which("espeak-ng")
+                if programm:
+                    self._letzter_weg = "espeak-ng"
+                    self._abspieler._linux_befehl([programm, "-v", "de", "--", text])
+                else:
+                    log.error("Lokale Sprachausgabe espeak-ng nicht verfügbar")
+            elif sys.platform == "win32" and self.weg != "stumm":
+                self._sapi_sprechen(generation, text)
         finally:
             self._aktuell_sprechend = False
 
-    @staticmethod
-    def _wiedergabe_beendet(weg: str, text: str, code: int | None) -> None:
-        """Logzeile am Ende einer Wiedergabe: beendet, abgebrochen (stopp()
-        oder schweig() hat den Abspieler per Signal beendet, Code < 0) oder
-        Fehler (Abspieler lieferte einen Fehlercode)."""
-        if code is None or code == 0:
-            log.info("Wiedergabe beendet (%s): %s", weg, text[:60])
-            auftragsjournal.ansage("beendet", text)
-        elif code < 0:
-            log.info("Wiedergabe abgebrochen (%s, Signal %d): %s", weg, -code, text[:60])
-            auftragsjournal.ansage("abgebrochen", text, f"Signal {-code}")
-        else:
-            log.error("Wiedergabe fehlgeschlagen (%s, Code %d): %s", weg, code, text[:60])
-            auftragsjournal.ansage("abgebrochen", text, f"Fehlercode {code}")
+    def modus_setzen(self, modus: str, sichern: bool = True) -> None:
+        """Wechselt "Eigene Sprachausgabe: automatisch / immer / aus"."""
+        self.schweig()
+        self.modus = modus_pruefen(modus)
+        if sichern:
+            self.einstellungen_sichern()
+        log.info("Eigene Sprachausgabe jetzt %s", self.modus)
+
+    def screenreader_stand(self) -> tuple[bool, bool]:
+        """(NVDA laeuft, Orca laeuft), kurz zwischengespeichert, nie mit Ausnahme."""
+        jetzt = time.monotonic()
+        zeit, nvda, orca = self._sr_stand
+        if zeit and jetzt - zeit < SCREENREADER_GUELTIG_SEKUNDEN:
+            return nvda, orca
+        try:
+            nvda = bool(nvda_laeuft(self._nvda))
+            orca = bool(orca_laeuft())
+        except Exception as fehler:  # noqa: BLE001
+            log.warning("Screenreader-Erkennung gescheitert: %s", fehler)
+            nvda = orca = False
+        self._sr_stand = (jetzt, nvda, orca)
+        return nvda, orca
+
+    def ausgabe_ziel(self, art: str) -> str:
+        """Wohin geht ein Satz dieser Art? Siehe ausgabe_entscheiden."""
+        nvda, orca = self.screenreader_stand()
+        return ausgabe_entscheiden(self.modus, art, nvda, orca)
 
     def stufe_setzen(self, stufe: int, sichern: bool = True) -> None:
         """Wechselt die Redseligkeit im laufenden Betrieb."""
@@ -851,6 +966,10 @@ class Sprecher:
             return
         if not self.art_erlaubt(art):
             return
+        ziel = self.ausgabe_ziel(art)
+        if ziel == "stumm":
+            log.debug("Neben Screenreader oder aus: stumm (Art %s): %s", art, text[:80])
+            return
         text = " ".join(text.split())
         jetzt = time.monotonic()
         with self._generation_sperre:
@@ -865,7 +984,7 @@ class Sprecher:
             self.schweig()
         with self._generation_sperre:
             generation = self._sprech_generation
-        self._sprech_schlange.put((generation, text))
+        self._sprech_schlange.put((generation, text, ziel))
 
     def schweig(self) -> None:
         """Bricht laufende Sprachausgabe ab und leert die Warteschlange."""
@@ -893,8 +1012,6 @@ class Sprecher:
             self._abspieler.stopp()
             if self._nvda:
                 self._nvda.nvdaController_cancelSpeech()
-            if self._sapi:
-                self._sapi.Speak("", 1 | 2)
         except Exception as fehler:  # noqa: BLE001
             log.exception("Abbrechen gescheitert: %s", fehler)
 
@@ -906,30 +1023,21 @@ class Sprecher:
 
     # -- Töne ---------------------------------------------------------------
 
-    def _ton_schleife_linux(self) -> None:
-        programm = _erstes_programm("paplay", "pw-play", "aplay -q")
-        if programm is None:
-            log.warning("Kein Tonspieler (paplay, pw-play, aplay) gefunden, keine Töne")
-            return
-        while True:
-            zustand = self._ton_schlange.get()
-            if zustand is None:
-                return
-            pfad = self._ton_pfade.get(zustand)
-            if pfad is None:
-                log.warning("Keine Tondatei für Zustand %s", zustand)
-                continue
-            try:
-                subprocess.run([*programm, str(pfad)], stdin=subprocess.DEVNULL,
-                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                               timeout=5)
-            except (OSError, subprocess.SubprocessError) as fehler:
-                log.warning("Ton gescheitert (%s): %s", pfad, fehler)
-
     def _ton_schleife(self) -> None:
         if sys.platform != "win32":
-            self._ton_schleife_linux()
-            return
+            abspieler = Abspieler()
+            while True:
+                zustand = self._ton_schlange.get()
+                if zustand is None:
+                    return
+                pfad = self._ton_pfade.get(zustand)
+                if pfad is None:
+                    log.warning("Keine Tondatei für Zustand %s", zustand)
+                    continue
+                try:
+                    abspieler.spiele(pfad)
+                except Exception as fehler:  # noqa: BLE001
+                    log.exception("Ton gescheitert (%s): %s", pfad, fehler)
         try:
             import winsound
         except ImportError:

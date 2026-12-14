@@ -41,27 +41,11 @@ def _haengender_befehl(pid_datei: Path) -> str:
         "time.sleep(60)\n",
         encoding="utf-8",
     )
-    if sys.platform != "win32":
-        return f'"{sys.executable}" "{helfer}"'
     return f'& "{sys.executable}" "{helfer}"'
 
 
 def _prozess_laeuft(pid: int) -> bool:
     import subprocess
-    if sys.platform != "win32":
-        import os
-        try:
-            os.kill(pid, 0)
-        except ProcessLookupError:
-            return False
-        except PermissionError:
-            return True
-        # Ein beendeter, noch nicht abgeholter Prozess (Zombie) zaehlt als weg.
-        try:
-            with open(f"/proc/{pid}/stat", encoding="utf-8") as datei:
-                return datei.read().rsplit(")", 1)[1].split()[0] != "Z"
-        except OSError:
-            return False
     pruefung = subprocess.run(
         ["tasklist", "/FI", f"PID eq {pid}"], capture_output=True, text=True,
         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
@@ -69,6 +53,7 @@ def _prozess_laeuft(pid: int) -> bool:
     return str(pid) in pruefung.stdout
 
 
+@unittest.skipIf(sys.platform != "win32", "PowerShell-Prozessbaum nur unter Windows")
 class BefehlAusfuehrenTest(unittest.TestCase):
     def test_zeitlimit_beendet_haengenden_befehl_ohne_ausgabe(self):
         """Ohne jede Ausgabe darf die Zeitlimit-Pruefung nicht uebersprungen

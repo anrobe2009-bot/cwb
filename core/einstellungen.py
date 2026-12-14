@@ -50,17 +50,17 @@ Groesse, nur Objektnamen, ueber die das Stilblatt zugreift.
 
 import logging
 import os
-import subprocess
 import sys
 import threading
-from datetime import date
+from datetime import date, datetime
 from functools import partial
 from pathlib import Path
 
-from PySide6.QtCore import QObject, QRect, QSize, QTimer, Qt, Signal
-from PySide6.QtGui import QGuiApplication, QKeySequence, QShortcut
+from PySide6.QtCore import QObject, QRect, QSize, QTimer, Qt, QUrl, Signal
+from PySide6.QtGui import QDesktopServices, QGuiApplication, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QApplication,
+    QBoxLayout,
     QCheckBox,
     QComboBox,
     QDialog,
@@ -78,6 +78,9 @@ from PySide6.QtWidgets import (
     QSizePolicy,
     QSpinBox,
     QStackedWidget,
+    QStyle,
+    QStyleOptionButton,
+    QStylePainter,
     QToolButton,
     QVBoxLayout,
     QWidget,
@@ -88,12 +91,13 @@ try:
     from .grundlagen import (
         TAGE_AUFBEWAHRT,
         heutiger_tag,
-        stil_stufe_geaendert,
         stil_verzoegert,
         tagesverbrauch_lesen,
     )
     from .kopfzeile import zahl_lang
-    from . import darstellung, diktat, kontingent, leitstand
+    from . import leitstand
+    from . import schluessel as schluesselmodul
+    from .revolver import SCHLUESSEL_AUS, SCHLUESSEL_REIHENFOLGE, reihenfolge_aus_werten
     from .pfade import (
         LEITSTAND_ZUGANG_DATEI,
         VERSION,
@@ -111,7 +115,9 @@ try:
         zusatzprojekte_lesen,
     )
     from .tastenleiste import KACHELN_SCHALTBAR, KACHELN_VOREINSTELLUNG
+    from .barrierefrei import name_setzen, tab_reihenfolge_setzen
     from .sprache import (
+        MODI,
         STUFEN,
         TON_GRUPPEN_PROBE,
         TON_GRUPPEN_STANDARD,
@@ -123,14 +129,12 @@ except ImportError:
     from grundlagen import (
         TAGE_AUFBEWAHRT,
         heutiger_tag,
-        stil_stufe_geaendert,
         stil_verzoegert,
         tagesverbrauch_lesen,
     )
     from kopfzeile import zahl_lang
-    import darstellung
-    import diktat
-    import kontingent
+    import schluessel as schluesselmodul
+    from revolver import SCHLUESSEL_AUS, SCHLUESSEL_REIHENFOLGE, reihenfolge_aus_werten
     import leitstand
     from pfade import (
         LEITSTAND_ZUGANG_DATEI,
@@ -149,7 +153,9 @@ except ImportError:
         zusatzprojekte_lesen,
     )
     from tastenleiste import KACHELN_SCHALTBAR, KACHELN_VOREINSTELLUNG
+    from barrierefrei import name_setzen, tab_reihenfolge_setzen
     from sprache import (
+        MODI,
         STUFEN,
         TON_GRUPPEN_PROBE,
         TON_GRUPPEN_STANDARD,
@@ -178,7 +184,9 @@ TEMPO_RUHE_MS = 400
 
 AUSGABEWEGE = [
     ("edge", "Edge, natürliche Stimme, braucht Internet"),
-    ("sapi", "SAPI, Windows-Bordstimme, immer verfügbar"),
+    ("sapi", "SAPI, Windows-Bordstimme, immer verfügbar")
+    if sys.platform == "win32" else
+    ("espeak-ng", "eSpeak NG, lokale Stimme, braucht kein Internet"),
 ]
 
 
@@ -243,6 +251,25 @@ def skills_lesen(ordner: Path, herkunft: str) -> list[dict]:
     return gefunden
 
 
+class SchluesselPruefer(QObject):
+    """Fragt bei OpenRouter in einem eigenen Faden ab, ob der gespeicherte
+    Schluessel angenommen wird (kostenlos, kein Token-Verbrauch). Das Signal
+    traegt nur das Kurzergebnis zurueck, nie den Schluessel."""
+
+    fertig = Signal(str)
+
+    def starten(self, datei=None, oeffnen=None) -> None:
+        threading.Thread(target=self._pruefen, args=(datei, oeffnen), daemon=True).start()
+
+    def _pruefen(self, datei, oeffnen) -> None:
+        try:
+            ergebnis = schluesselmodul.testen(datei, oeffnen)
+        except Exception as fehler:  # noqa: BLE001
+            log.error("Schlüsseltest gescheitert: %s", type(fehler).__name__)
+            ergebnis = f"unklar ({type(fehler).__name__})"
+        self.fertig.emit(ergebnis)
+
+
 # ---------------------------------------------------------------------------
 # Stimmenliste im Hintergrund holen
 # ---------------------------------------------------------------------------
@@ -280,6 +307,13 @@ MONATE = (
 )
 
 
+def _sortschluessel(text: str) -> str:
+    """Deutsche Sortierung fuer die Einstellungsseite: Gross-/Kleinschreibung
+    egal, Umlaute wie ae/oe/ue, ss fuer ß."""
+    return (text.casefold().replace("ä", "ae").replace("ö", "oe")
+            .replace("ü", "ue").replace("ß", "ss"))
+
+
 def _tag_lesbar(tag: str) -> str:
     """Aus '2026-09-05' wird '5. September 2026'. Laesst sich der Schluessel
     nicht deuten, bleibt er unveraendert stehen."""
@@ -288,6 +322,128 @@ def _tag_lesbar(tag: str) -> str:
     except (TypeError, ValueError):
         return str(tag)
     return f"{wann.day}. {MONATE[wann.month - 1]} {wann.year}"
+
+
+# ---------------------------------------------------------------------------
+# Schalter, Stufenwahl und Zeilen, die sich der Breite anpassen. Ein
+# QCheckBox/QRadioButton kann seinen Text nicht umbrechen und wird dadurch
+# so breit wie der laengste Satz - die Reiterseite bekaeme eine waagerechte
+# Bildlaufleiste. Die Umbruch-Fassungen zeichnen Kaestchen/Knopf selbst und
+# legen den Text als umbrechende Beschriftung daneben; Name, Zustand,
+# Signale und Tastaturbedienung bleiben die der Qt-Klassen.
+# ---------------------------------------------------------------------------
+
+def _umbruch_klasse(basis, element, inhalt):
+    class Umbruch(basis):
+        def __init__(self, text: str = "", eltern: QWidget | None = None):
+            super().__init__(text, eltern)
+            self._textlabel = QLabel(text, self)
+            self._textlabel.setObjectName("schaltertext")
+            self._textlabel.setWordWrap(True)
+            self._textlabel.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+            regel = QSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+            regel.setHeightForWidth(True)
+            self.setSizePolicy(regel)
+
+        def setText(self, text: str) -> None:
+            super().setText(text)
+            self._textlabel.setText(text)
+
+        def _zusatz(self) -> tuple[int, int]:
+            """Breite und Hoehe, die Kaestchen, Abstaende und Rahmen
+            zusaetzlich zum Text brauchen."""
+            masse = self._textlabel.fontMetrics()
+            einzeln = super().sizeHint()
+            breite = masse.horizontalAdvance(self.text())
+            return (max(0, einzeln.width() - breite),
+                    max(0, einzeln.height() - masse.height()))
+
+        def minimumSizeHint(self) -> QSize:
+            zusatz_b, zusatz_h = self._zusatz()
+            masse = self._textlabel.fontMetrics()
+            return QSize(zusatz_b + masse.averageCharWidth() * 6,
+                         zusatz_h + masse.height())
+
+        def hasHeightForWidth(self) -> bool:
+            return True
+
+        def heightForWidth(self, breite: int) -> int:
+            zusatz_b, zusatz_h = self._zusatz()
+            return zusatz_h + self._textlabel.heightForWidth(max(1, breite - zusatz_b))
+
+        def resizeEvent(self, ereignis) -> None:
+            super().resizeEvent(ereignis)
+            self._text_platzieren()
+
+        def _text_platzieren(self) -> None:
+            zusatz_b, zusatz_h = self._zusatz()
+            optionen = QStyleOptionButton()
+            self.initStyleOption(optionen)
+            links = self.style().subElementRect(inhalt, optionen, self).left()
+            rechts = max(0, zusatz_b - links)
+            self._textlabel.setGeometry(
+                links, zusatz_h // 2,
+                max(1, self.width() - links - rechts),
+                max(1, self.height() - zusatz_h))
+
+        def paintEvent(self, ereignis) -> None:
+            maler = QStylePainter(self)
+            optionen = QStyleOptionButton()
+            self.initStyleOption(optionen)
+            optionen.text = ""
+            maler.drawControl(element, optionen)
+
+    return Umbruch
+
+
+UmbruchSchalter = _umbruch_klasse(
+    QCheckBox, QStyle.CE_CheckBox, QStyle.SE_CheckBoxContents)
+UmbruchWahlknopf = _umbruch_klasse(
+    QRadioButton, QStyle.CE_RadioButton, QStyle.SE_RadioButtonContents)
+
+
+class Umbruchzeile(QWidget):
+    """Mehrere Elemente nebeneinander; wird der Platz knapp (gemessen an der
+    Schriftgroesse, nicht an Pixeln), stehen sie untereinander."""
+
+    def __init__(self, elemente: list[tuple[QWidget, int]], zeichen: int = 34):
+        super().__init__()
+        self.setObjectName("gruppenzeile")
+        self._zeichen = zeichen
+        self._gewichte = tuple(gewicht for _widget, gewicht in elemente)
+        self._aufbau = QBoxLayout(QBoxLayout.LeftToRight, self)
+        self._aufbau.setContentsMargins(0, 0, 0, 0)
+        for widget, gewicht in elemente:
+            self._aufbau.addWidget(widget, gewicht)
+        self._nebeneinander = True
+
+    def _soll_nebeneinander(self, breite: int) -> bool:
+        return breite >= self.fontMetrics().averageCharWidth() * self._zeichen
+
+    def hasHeightForWidth(self) -> bool:
+        return True
+
+    def heightForWidth(self, breite: int) -> int:
+        neben = self._soll_nebeneinander(breite)
+        if neben != self._nebeneinander:
+            self._richtung(neben)
+        return self._aufbau.heightForWidth(breite)
+
+    def resizeEvent(self, ereignis) -> None:
+        super().resizeEvent(ereignis)
+        neben = self._soll_nebeneinander(self.width())
+        if neben != self._nebeneinander:
+            self._richtung(neben)
+
+    def _richtung(self, neben: bool) -> None:
+        self._nebeneinander = neben
+        self._aufbau.setDirection(
+            QBoxLayout.LeftToRight if neben else QBoxLayout.TopToBottom)
+        for index, gewicht in enumerate(self._gewichte):
+            self._aufbau.setStretch(index, gewicht if neben else 0)
+        self._aufbau.invalidate()
+        self.updateGeometry()
+
 
 
 class Gruppe(QFrame):
@@ -319,30 +475,35 @@ class Gruppe(QFrame):
         return widget
 
     def zeile(self, beschriftung: str, widget: QWidget) -> QWidget:
-        """Beschriftung links, Bedienelement rechts. Beide wachsen mit."""
-        halter = QWidget()
-        halter.setObjectName("gruppenzeile")
-        quer = QHBoxLayout(halter)
-        quer.setContentsMargins(0, 0, 0, 0)
-
+        """Beschriftung links, Bedienelement rechts; bei wenig Platz die
+        Beschriftung ueber dem Element. Beide wachsen mit."""
         text = QLabel(beschriftung)
         text.setObjectName("feldname")
         text.setWordWrap(True)
-        quer.addWidget(text, 2)
-        quer.addWidget(widget, 3)
-
-        self.aufbau.addWidget(halter)
+        # Die Beschriftung gehoert zum Bedienelement: Screenreader nennen sie
+        # als Namen, die Zugriffstaste der Beschriftung springt dorthin.
+        text.setBuddy(widget)
+        if not widget.accessibleName():
+            widget.setAccessibleName(beschriftung)
+        self._schmal_erlauben(widget)
+        self.aufbau.addWidget(Umbruchzeile([(text, 2), (widget, 3)]))
         return widget
 
     def nebeneinander(self, links: QWidget, rechts: QWidget) -> None:
-        """Zwei Bedienelemente in einer Zeile, etwa Schalter und Probe."""
-        halter = QWidget()
-        halter.setObjectName("gruppenzeile")
-        quer = QHBoxLayout(halter)
-        quer.setContentsMargins(0, 0, 0, 0)
-        quer.addWidget(links, 3)
-        quer.addWidget(rechts, 1)
-        self.aufbau.addWidget(halter)
+        """Zwei Bedienelemente in einer Zeile, etwa Schalter und Probe; bei
+        wenig Platz untereinander."""
+        self._schmal_erlauben(links)
+        self._schmal_erlauben(rechts)
+        self.aufbau.addWidget(Umbruchzeile([(links, 3), (rechts, 1)]))
+
+    @staticmethod
+    def _schmal_erlauben(widget: QWidget) -> None:
+        """Auswahlfelder duerfen schmaler werden als ihr laengster Eintrag
+        (der Text wird dann gekuerzt), statt die Seite zu verbreitern."""
+        if isinstance(widget, QComboBox):
+            widget.setSizeAdjustPolicy(
+                QComboBox.AdjustToMinimumContentsLengthWithIcon)
+            widget.setMinimumContentsLength(4)
 
 
 # ---------------------------------------------------------------------------
@@ -353,10 +514,13 @@ class Gruppe(QFrame):
 # erreichbar, egal wie klein das Fenster oder wie gross die Systemschrift.
 # ---------------------------------------------------------------------------
 
-class Fliessraster(QLayout):
-    """Reiht seine Kinder nebeneinander und bricht in die naechste Zeile um,
-    sobald die Breite nicht mehr reicht - anders als QHBoxLayout, das Kinder
-    seitlich abschneidet oder gleichmaessig staucht."""
+class Gleichraster(QLayout):
+    """Legt seine Kinder in gleich breiten Spalten und gleich hohen Zeilen
+    aus. Wie viele Spalten es werden, haengt von der Breite ab: bevorzugt
+    eine Zahl, die die Kinder ohne Rest auf volle Zeilen verteilt (bei zehn
+    Reitern also 10, 5, 2 oder 1 Spalte), damit jede Zeile ganz gefuellt ist
+    und rechts kein leerer Rest bleibt. Anders als ein Fliesslayout kennt
+    es keine ungleich breiten Knoepfe."""
 
     def __init__(self, eltern: QWidget | None = None):
         super().__init__(eltern)
@@ -385,6 +549,32 @@ class Fliessraster(QLayout):
     def hasHeightForWidth(self) -> bool:
         return True
 
+    def _zelle(self) -> QSize:
+        """Breite des breitesten und Hoehe des hoechsten Kindes."""
+        zelle = QSize(0, 0)
+        for eintrag in self._eintraege:
+            zelle = zelle.expandedTo(eintrag.sizeHint())
+        return zelle
+
+    def _spalten(self, breite: int) -> int:
+        anzahl = len(self._eintraege)
+        if anzahl == 0:
+            return 1
+        zelle_breite = self._zelle().width()
+        abstand = self.spacing()
+        verfuegbar = breite - self.contentsMargins().left() - self.contentsMargins().right()
+
+        def passt(spalten: int) -> bool:
+            return spalten * zelle_breite + (spalten - 1) * abstand <= verfuegbar
+
+        for zeilen in range(1, anzahl + 1):
+            if anzahl % zeilen == 0 and passt(anzahl // zeilen):
+                return anzahl // zeilen
+        for spalten in range(anzahl, 1, -1):  # kein glatter Teiler passt
+            if passt(spalten):
+                return spalten
+        return 1
+
     def heightForWidth(self, breite: int) -> int:
         return self._auslegen(QRect(0, 0, breite, 0), wirklich=False)
 
@@ -396,30 +586,33 @@ class Fliessraster(QLayout):
         return self.minimumSize()
 
     def minimumSize(self) -> QSize:
-        groesse = QSize()
-        for eintrag in self._eintraege:
-            groesse = groesse.expandedTo(eintrag.minimumSize())
-        links, oben, rechts, unten = self.getContentsMargins()
-        return groesse + QSize(links + rechts, oben + unten)
+        zelle = self._zelle()
+        raender = self.contentsMargins()
+        return QSize(zelle.width() + raender.left() + raender.right(),
+                     zelle.height() + raender.top() + raender.bottom())
 
     def _auslegen(self, rechteck: QRect, wirklich: bool) -> int:
-        links, oben, rechts, unten = self.getContentsMargins()
-        wirksam = rechteck.adjusted(links, oben, -rechts, -unten)
-        x, y = wirksam.x(), wirksam.y()
-        zeilenhoehe = 0
-        for eintrag in self._eintraege:
-            hinweis = eintrag.sizeHint()
-            naechstes_x = x + hinweis.width() + self.spacing()
-            if naechstes_x - self.spacing() > wirksam.right() and zeilenhoehe > 0:
-                x = wirksam.x()
-                y = y + zeilenhoehe + self.spacing()
-                naechstes_x = x + hinweis.width() + self.spacing()
-                zeilenhoehe = 0
-            if wirklich:
-                eintrag.setGeometry(QRect(x, y, hinweis.width(), hinweis.height()))
-            x = naechstes_x
-            zeilenhoehe = max(zeilenhoehe, hinweis.height())
-        return y + zeilenhoehe - rechteck.y() + unten
+        raender = self.contentsMargins()
+        wirksam = rechteck.adjusted(
+            raender.left(), raender.top(), -raender.right(), -raender.bottom())
+        anzahl = len(self._eintraege)
+        if anzahl == 0:
+            return raender.top() + raender.bottom()
+        spalten = self._spalten(rechteck.width())
+        zeilen = -(-anzahl // spalten)
+        abstand = self.spacing()
+        zeilenhoehe = self._zelle().height()
+        if wirklich:
+            for index, eintrag in enumerate(self._eintraege):
+                zeile, spalte = divmod(index, spalten)
+                # Ganzzahlige Aufteilung ohne Luecken: jede Zeile fuellt die
+                # volle Breite, Rundungsreste verteilen sich auf die Spalten.
+                x0 = wirksam.x() + (wirksam.width() - (spalten - 1) * abstand) * spalte // spalten + spalte * abstand
+                x1 = wirksam.x() + (wirksam.width() - (spalten - 1) * abstand) * (spalte + 1) // spalten + spalte * abstand
+                y = wirksam.y() + zeile * (zeilenhoehe + abstand)
+                eintrag.setGeometry(QRect(x0, y, x1 - x0, zeilenhoehe))
+        return (raender.top() + raender.bottom()
+                + zeilen * zeilenhoehe + (zeilen - 1) * abstand)
 
 
 class Reiterleiste(QWidget):
@@ -433,10 +626,16 @@ class Reiterleiste(QWidget):
     def __init__(self, eltern: QWidget | None = None):
         super().__init__(eltern)
         self.setFocusPolicy(Qt.StrongFocus)
+        self.setAccessibleName("Reiter")
         self.setAttribute(Qt.WA_StyledBackground, True)
         self._knoepfe: list[QToolButton] = []
         self._stelle = -1
-        Fliessraster(self)  # setzt sich als Layout dieses Widgets selbst ein
+        Gleichraster(self)  # setzt sich als Layout dieses Widgets selbst ein
+        # Die Leiste behaelt die Hoehe, die ihre Zeilen brauchen; wird es
+        # eng, schrumpft der Seiteninhalt (er rollt), nie die Reiter.
+        regel = QSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
+        regel.setHeightForWidth(True)
+        self.setSizePolicy(regel)
 
     def anzahl(self) -> int:
         return len(self._knoepfe)
@@ -452,15 +651,34 @@ class Reiterleiste(QWidget):
         knopf.setText(titel)
         knopf.setCheckable(True)
         knopf.setFocusPolicy(Qt.NoFocus)
+        knopf.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         knopf.clicked.connect(partial(self._angeklickt, neue_stelle))
         self.layout().addWidget(knopf)
         self._knoepfe.append(knopf)
         if self._stelle < 0:
             self.stelle_setzen(0)
+        self._namen_aktualisieren()
         return neue_stelle
 
     def stelle(self) -> int:
         return self._stelle
+
+    def _namen_aktualisieren(self) -> None:
+        """Jeder Reiter heisst "Titel, Reiter x von y" und ist als ausgewaehlt
+        oder nicht ausgewaehlt erkennbar; die Leiste nennt den aktiven Reiter.
+        Ein Screenreader liest so beim Pfeiltasten-Wechsel den neuen Reiter
+        samt Stelle vor."""
+        try:
+            anzahl = len(self._knoepfe)
+            for index, knopf in enumerate(self._knoepfe):
+                zustand = "ausgewählt" if index == self._stelle else "nicht ausgewählt"
+                name_setzen(knopf, f"{knopf.text()}, Reiter {index + 1} von {anzahl}, "
+                                   f"{zustand}")
+            if 0 <= self._stelle < anzahl:
+                name_setzen(self, f"Reiter: {self._knoepfe[self._stelle].text()}, "
+                                  f"{self._stelle + 1} von {anzahl}, ausgewählt")
+        except Exception as fehler:  # noqa: BLE001
+            log.warning("Reiternamen nicht gesetzt: %s", fehler)
 
     def stelle_setzen(self, stelle: int) -> None:
         if not 0 <= stelle < len(self._knoepfe) or stelle == self._stelle:
@@ -468,11 +686,29 @@ class Reiterleiste(QWidget):
         self._stelle = stelle
         for index, knopf in enumerate(self._knoepfe):
             knopf.setChecked(index == stelle)
+        self._namen_aktualisieren()
         self.aktuelleStelleGewechselt.emit(stelle)
 
     def _angeklickt(self, stelle: int) -> None:
         self.stelle_setzen(stelle)
         self.setFocus()
+
+    def _fokus_markieren(self, hat_fokus: bool) -> None:
+        """Der Fokusrahmen gehoert nur an den aktiven Knopf, nie um die ganze
+        Leiste: stil.qss wertet dazu die Eigenschaft `leistenfokus` aus."""
+        for knopf in self._knoepfe:
+            knopf.setProperty("leistenfokus", bool(hat_fokus))
+            knopf.style().unpolish(knopf)
+            knopf.style().polish(knopf)
+            knopf.update()
+
+    def focusInEvent(self, ereignis) -> None:
+        super().focusInEvent(ereignis)
+        self._fokus_markieren(True)
+
+    def focusOutEvent(self, ereignis) -> None:
+        super().focusOutEvent(ereignis)
+        self._fokus_markieren(False)
 
     def keyPressEvent(self, ereignis) -> None:
         if not self._knoepfe:
@@ -508,6 +744,7 @@ class ReiterAnsicht(QWidget):
         self._leiste.aktuelleStelleGewechselt.connect(self.currentChanged)
 
     def addTab(self, seite: QWidget, titel: str) -> int:
+        seite.setAccessibleName(f"{titel}, Inhalt")
         self._stapel.addWidget(seite)
         return self._leiste.hinzufuegen(titel)
 
@@ -555,8 +792,9 @@ class EinstellungenFenster(QDialog):
         self.setWindowTitle(f"CWB {VERSION} — Einstellungen")
         self.setAccessibleName("Einstellungen")
         self.setAccessibleDescription(
-            "Acht Reiter: Sprache, Töne, Verhalten, Kacheln, Skills, Pfade, "
-            "Projekte, Freigaben. Strg und Tabulator wechselt den Reiter, "
+            "Zehn Reiter: Freigaben, Kacheln, Leitstand, Pfade, Projekte, "
+            "Revolver, Skills, Sprache, Töne, Verhalten. Strg und Tabulator "
+            "wechselt den Reiter, "
             "Escape schließt."
         )
 
@@ -628,20 +866,20 @@ class EinstellungenFenster(QDialog):
         # zweite Zeile um (siehe `Reiterleiste`), statt Reiter zu verstecken.
         self.reiter.tabBar().setObjectName("reiterleiste")
         self.reiter.tabBar().setAccessibleName("Reiter")
+        # Reihenfolge der Reiter: alphabetisch nach der Beschriftung (ae/oe/ue
+        # wie a/o/u einsortiert).
+        self.reiter.addTab(self._reiterseite(self._gruppe_freigaben()), "Freigaben")
+        self.reiter.addTab(self._reiterseite(self._gruppe_kacheln()), "Kacheln")
+        self.reiter.addTab(self._reiterseite(self._gruppe_leitstand()), "Leitstand")
+        self.reiter.addTab(self._reiterseite(self._gruppe_pfade()), "Pfade")
+        self.reiter.addTab(self._reiterseite(self._gruppe_projekte()), "Projekte")
+        self.reiter.addTab(self._reiterseite(self._gruppe_revolver()), "Revolver")
+        self.reiter.addTab(self._reiterseite(self._gruppe_skills()), "Skills")
         self.reiter.addTab(
             self._reiterseite(self._gruppe_stufe(), self._gruppe_sprache()), "Sprache"
         )
         self.reiter.addTab(self._reiterseite(self._gruppe_toene()), "Töne")
-        self.reiter.addTab(
-            self._reiterseite(self._gruppe_verhalten()),
-            "Verhalten",
-        )
-        self.reiter.addTab(self._reiterseite(self._gruppe_leitstand()), "Leitstand")
-        self.reiter.addTab(self._reiterseite(self._gruppe_kacheln()), "Kacheln")
-        self.reiter.addTab(self._reiterseite(self._gruppe_skills()), "Skills")
-        self.reiter.addTab(self._reiterseite(self._gruppe_pfade()), "Pfade")
-        self.reiter.addTab(self._reiterseite(self._gruppe_projekte()), "Projekte")
-        self.reiter.addTab(self._reiterseite(self._gruppe_freigaben()), "Freigaben")
+        self.reiter.addTab(self._reiterseite(self._gruppe_verhalten()), "Verhalten")
         self.reiter.currentChanged.connect(self._reiter_gewechselt)
         aufbau.addWidget(self.reiter, 1)
 
@@ -727,7 +965,7 @@ class EinstellungenFenster(QDialog):
 
         self.stufen_schalter: dict[int, QRadioButton] = {}
         for stufe, titel, erklaerung in STUFEN:
-            schalter = QRadioButton(f"{titel} — {erklaerung}")
+            schalter = UmbruchWahlknopf(f"{titel} — {erklaerung}")
             schalter.setObjectName("stufenwahl")
             schalter.setAccessibleName(titel)
             schalter.setAccessibleDescription(erklaerung)
@@ -736,7 +974,46 @@ class EinstellungenFenster(QDialog):
             schalter.toggled.connect(partial(self._stufe_gewaehlt, stufe, titel))
             gruppe.feld(schalter)
             self.stufen_schalter[stufe] = schalter
+
+        # Neben einem Screenreader (NVDA, Orca) sprechen zwei Stimmen
+        # durcheinander. "Automatisch" lässt CWB dann nur sagen, was der
+        # Screenreader nicht von allein vorliest.
+        self.modus_wahl = QComboBox()
+        self.modus_wahl.setObjectName("moduswahl")
+        self.modus_wahl.setAccessibleName("Eigene Sprachausgabe")
+        self.modus_wahl.setAccessibleDescription(
+            "Automatisch: neben einem Screenreader spricht CWB nur, was dieser nicht "
+            "von allein vorliest. Immer: CWB spricht stets. Aus: CWB spricht nie."
+        )
+        for kennung, titel, erklaerung in MODI:
+            self.modus_wahl.addItem(titel, kennung)
+            self.modus_wahl.setItemData(self.modus_wahl.count() - 1, erklaerung,
+                                        Qt.ToolTipRole)
+        self.modus_wahl.setCurrentIndex(
+            max(0, self.modus_wahl.findData(getattr(self.sprecher, "modus", "automatisch")))
+        )
+        self.modus_wahl.currentIndexChanged.connect(self._modus_gewechselt)
+        gruppe.zeile("Eigene Sprachausgabe", self.modus_wahl)
         return gruppe
+
+    def _modus_gewechselt(self, _stelle: int) -> None:
+        modus = str(self.modus_wahl.currentData())
+        titel = self.modus_wahl.currentText()
+        try:
+            self.sprecher.modus_setzen(modus)
+        except Exception as fehler:  # noqa: BLE001
+            log.exception("Modus der eigenen Sprachausgabe nicht setzbar: %s", fehler)
+            return
+        log.info("Eigene Sprachausgabe gewählt: %s", modus)
+        # Läuft ein Screenreader, liest er die neue Auswahl selbst vor; CWB
+        # spricht dann nicht noch einmal. Ohne ihn bestätigt CWB die Wahl.
+        try:
+            if any(self.sprecher.screenreader_stand()):
+                return
+        except Exception as fehler:  # noqa: BLE001
+            log.warning("Screenreader-Stand nicht lesbar: %s", fehler)
+        if modus != "aus":
+            self.sprecher.sprich(f"Eigene Sprachausgabe: {titel}.", art="immer")
 
     def _stufe_gewaehlt(self, stufe: int, titel: str, an: bool) -> None:
         """Die Ansage geht mit `art="immer"` durch: sonst bliebe gerade die
@@ -763,7 +1040,9 @@ class EinstellungenFenster(QDialog):
         self.weg_wahl.setObjectName("wegwahl")
         self.weg_wahl.setAccessibleName("Ausgabeweg")
         self.weg_wahl.setAccessibleDescription(
-            "Edge klingt natürlicher und braucht Internet, SAPI ist immer da"
+            "Edge klingt natürlicher und braucht Internet. "
+            + ("SAPI ist immer da" if sys.platform == "win32" else
+               "eSpeak NG spricht lokal, wenn es installiert ist")
         )
         for kennung, beschriftung in AUSGABEWEGE:
             self.weg_wahl.addItem(beschriftung, kennung)
@@ -888,7 +1167,7 @@ class EinstellungenFenster(QDialog):
         )
         werte = self._toene_lesen()
 
-        self.toene_aus = QCheckBox("Alle Töne aus")
+        self.toene_aus = UmbruchSchalter("Alle Töne aus")
         self.toene_aus.setObjectName("toeneaus")
         self.toene_aus.setAccessibleName("Alle Töne aus")
         self.toene_aus.setAccessibleDescription(
@@ -899,9 +1178,11 @@ class EinstellungenFenster(QDialog):
         gruppe.feld(self.toene_aus)
 
         self.ton_schalter: dict[str, QCheckBox] = {}
-        for kennung, standard in TON_GRUPPEN_STANDARD.items():
+        for kennung, standard in sorted(
+                TON_GRUPPEN_STANDARD.items(),
+                key=lambda paar: _sortschluessel(TON_GRUPPEN_TITEL[paar[0]])):
             titel = TON_GRUPPEN_TITEL[kennung]
-            schalter = QCheckBox(titel)
+            schalter = UmbruchSchalter(titel)
             schalter.setObjectName("tongruppe")
             schalter.setAccessibleName(titel)
             schalter.setChecked(bool(werte.get(kennung, standard)))
@@ -954,93 +1235,277 @@ class EinstellungenFenster(QDialog):
 
     # -- Bereich Verhalten --------------------------------------------------
 
+    # -- Revolver (Patronen) --------------------------------------------------
+
+    def _gruppe_revolver(self) -> Gruppe:
+        """Reihenfolge der Patronen (Claude, Codex, Kimi, MiniMax, DeepSeek)
+        mit An/Aus je Patrone. Leertaste schaltet die Patrone, Strg+Pfeil
+        hoch/runter verschiebt sie; die Knoepfe tun dasselbe. Jede Aenderung
+        wird sofort gesichert und angesagt."""
+        gruppe = Gruppe(
+            "Revolver",
+            "Welche Patrone einen Auftrag zuerst bekommt und wohin er bei "
+            "erschöpftem Kontingent ausweicht. Leertaste schaltet die Patrone "
+            "an oder aus, Strg und Pfeil nach oben oder unten verschiebt sie.",
+        )
+        werte = self._werte_lesen()
+        reihe, aus = reihenfolge_aus_werten(werte)
+
+        self.revolver_liste = QListWidget()
+        self.revolver_liste.setObjectName("revolverliste")
+        self.revolver_liste.setAccessibleName("Reihenfolge der Patronen")
+        self.revolver_liste.setAccessibleDescription(
+            "Leertaste schaltet die Patrone an oder aus, Strg und Pfeil nach "
+            "oben oder unten verschiebt sie.")
+        self.revolver_liste.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Minimum)
+        for name in reihe:
+            eintrag = QListWidgetItem(name)
+            eintrag.setFlags(eintrag.flags() | Qt.ItemIsUserCheckable)
+            eintrag.setCheckState(Qt.Unchecked if name in aus else Qt.Checked)
+            self.revolver_liste.addItem(eintrag)
+        self.revolver_liste.setCurrentRow(0)
+        gruppe.feld(self.revolver_liste)
+
+        self.revolver_hoch = QPushButton("Nach oben")
+        self.revolver_hoch.setAccessibleName("Patrone nach oben")
+        self.revolver_runter = QPushButton("Nach unten")
+        self.revolver_runter.setAccessibleName("Patrone nach unten")
+        self.revolver_an_aus = QPushButton("An oder aus")
+        self.revolver_an_aus.setAccessibleName("Patrone an oder aus schalten")
+        gruppe.feld(Umbruchzeile(
+            [(self.revolver_hoch, 1), (self.revolver_runter, 1),
+             (self.revolver_an_aus, 1)], zeichen=40))
+        self.revolver_hoch.clicked.connect(partial(self._revolver_verschieben, -1))
+        self.revolver_runter.clicked.connect(partial(self._revolver_verschieben, 1))
+        self.revolver_an_aus.clicked.connect(self._revolver_umschalten)
+        self.revolver_liste.itemChanged.connect(self._revolver_geaendert)
+        for folge, richtung in (("Ctrl+Up", -1), ("Ctrl+Down", 1)):
+            kuerzel = QShortcut(QKeySequence(folge), self.revolver_liste)
+            kuerzel.setContext(Qt.WidgetShortcut)
+            kuerzel.activated.connect(partial(self._revolver_verschieben, richtung))
+
+        self.kontingent_ausweichen_extern = self._schalter(
+            gruppe,
+            "kontingent_ausweichen_extern",
+            "Bei leerem Claude-Kontingent auf andere Patronen ausweichen",
+            "Ist Claude leer, geht der Auftrag an die nächste eingeschaltete "
+            "Patrone, statt zu warten. Dabei geht der Quelltext an den "
+            "jeweiligen Anbieter (OpenAI, OpenRouter). Aus: CWB wartet.",
+            bool(werte.get("kontingent_ausweichen_extern", True)),
+        )
+        self.chat_reserve_punkte = self._grenze_zahl(
+            gruppe,
+            "chat_reserve_punkte_pro_tag",
+            "Chat-Reserve (Punkte pro Tag)",
+            "Prozentpunkte des Claude-Wochenkontingents, die für den Chat "
+            "übrig bleiben. 0 heißt automatisch: CWB misst den Chat-Verbrauch "
+            "(Startwert 5). Ein Wert über 0 gilt fest und hat Vorrang.",
+            0, 20, " Punkte", int(werte.get("chat_reserve_punkte_pro_tag", 0) or 0),
+        )
+        self.chat_reserve_punkte.setSpecialValueText("automatisch (gemessen)")
+        self.claude_woche_manuell = self._grenze_zahl(
+            gruppe,
+            "claude_woche_manuell",
+            "Claude-Woche von Hand (Prozent)",
+            "Verbrauchte Prozent des Claude-Wochenkontingents, wenn du den Wert "
+            "selbst kennst. Er hat Vorrang vor Messung und Schätzung und gilt 24 "
+            "Stunden, danach gilt er als veraltet. 0 heißt kein Wert.",
+            0, 100, " %", int(werte.get("claude_woche_manuell", 0) or 0),
+        )
+        self.claude_woche_manuell.setSpecialValueText("kein Wert")
+        self.claude_woche_manuell.valueChanged.connect(self._woche_manuell_zeit)
+        self.kontingent_leser_an = self._schalter(
+            gruppe,
+            "kontingent_leser_an",
+            "Kontingent von Claude und Codex jede Minute prüfen",
+            "Claude: aus dem Ratenlimit-Ereignis des Claude-Programms, ohne Browser. "
+            "Ohne Messwert wird die Woche nach der Uhr geschätzt (Donnerstag 10 Uhr "
+            "bis Donnerstag 10 Uhr). Codex: aus den Codex-Sitzungsdateien. Danach "
+            "plant CWB Wechsel und Rückkehr. Aus: Claude wartet nach Meldungstext "
+            "oder 30 Minuten.",
+            bool(werte.get("kontingent_leser_an", False)),
+        )
+        self._schluesselfeld_anlegen(gruppe)
+        self.sparmodus_wochenkontingent = self._schalter(
+            gruppe,
+            "sparmodus_wochenkontingent",
+            "Sparmodus bei knappem Wochenkontingent",
+            "Erreicht die Wochenauslastung laut Claude Agent SDK die unten "
+            "eingestellte Schwelle, laufen nur noch Aufträge mit der Zeile "
+            "„Dringend: ja“ sofort; alle anderen warten, bis die Auslastung "
+            "wieder darunter liegt. Steht der Schalter aus, laufen alle "
+            "Aufträge wie gewohnt durch. Ab Werk an.",
+            bool(werte.get("sparmodus_wochenkontingent", True)),
+        )
+        self.sparmodus_schwelle_prozent = self._grenze_zahl(
+            gruppe,
+            "sparmodus_schwelle_prozent",
+            "Schwelle für Sparmodus",
+            "Ab dieser Wochenauslastung (siehe Kontingent-Anzeige in der "
+            "Kopfzeile) hält der Sparmodus neue, nicht dringende Aufträge "
+            "zurück - wirkt nur, wenn der Schalter oben an ist. Ab Werk "
+            "95 %.",
+            50, 99, " %",
+            int(werte.get("sparmodus_schwelle_prozent", 95)),
+        )
+        return gruppe
+
+    # -- OpenRouter-Schluessel (nie angezeigt, nie geloggt) ----------------------
+
+    def _schluesselfeld_anlegen(self, gruppe: Gruppe) -> None:
+        """Maskiertes Eingabefeld, Speichern-Knopf, Statuszeile und
+        Verbindungstest. Der Schluessel verlaesst das Feld nur Richtung
+        Schluesseldatei (Rechte 600) und wird danach sofort geleert."""
+        titel = QLabel("OpenRouter-Schlüssel (für Kimi, MiniMax, DeepSeek)")
+        titel.setObjectName("feldname")
+        titel.setWordWrap(True)
+        gruppe.feld(titel)
+        self.schluessel_feld = QLineEdit()
+        self.schluessel_feld.setObjectName("schluesselfeld")
+        self.schluessel_feld.setEchoMode(QLineEdit.Password)
+        self.schluessel_feld.setAccessibleName("OpenRouter-Schlüssel eingeben")
+        self.schluessel_feld.setAccessibleDescription(
+            "Schlüssel hier einfügen und die Eingabetaste drücken. Er wird nicht "
+            "angezeigt und nicht vorgelesen.")
+        self.schluessel_feld.setPlaceholderText("Schlüssel einfügen, dann Eingabetaste")
+        gruppe.feld(self.schluessel_feld)
+
+        self.schluessel_speichern = QPushButton("Schlüssel speichern")
+        self.schluessel_speichern.setAccessibleName("OpenRouter-Schlüssel speichern")
+        self.schluessel_testen = QPushButton("Verbindung testen")
+        self.schluessel_testen.setAccessibleName("OpenRouter-Verbindung testen")
+        self.schluessel_testen.setAccessibleDescription(
+            "Fragt kostenlos ab, ob OpenRouter den Schlüssel annimmt. Kein Modellaufruf, "
+            "kein Verbrauch.")
+        gruppe.feld(Umbruchzeile(
+            [(self.schluessel_speichern, 1), (self.schluessel_testen, 1)], zeichen=44))
+
+        self.schluessel_status = QLabel(schluesselmodul.status())
+        self.schluessel_status.setObjectName("gruppenhinweis")
+        self.schluessel_status.setWordWrap(True)
+        self.schluessel_status.setAccessibleName("Zustand des OpenRouter-Schlüssels")
+        self.schluessel_status.setAccessibleDescription(self.schluessel_status.text())
+        gruppe.feld(self.schluessel_status)
+
+        self._schluessel_datei = None  # Standardpfad; Tests koennen ihn ersetzen
+        self._schluessel_oeffnen = None
+        self._schluessel_pruefer = SchluesselPruefer(self)
+        self._schluessel_pruefer.fertig.connect(self._schluessel_test_fertig)
+        self.schluessel_speichern.clicked.connect(self._schluessel_speichern)
+        self.schluessel_feld.returnPressed.connect(self._schluessel_speichern)
+        self.schluessel_testen.clicked.connect(self._schluessel_testen)
+
+    def _woche_manuell_zeit(self, *_ignoriert) -> None:
+        """Merkt, wann der Von-Hand-Wert gesetzt wurde (veraltet nach 24 Stunden)."""
+        werte = self._werte_lesen()
+        werte["claude_woche_manuell_zeit"] = datetime.now().astimezone().isoformat(
+            timespec="seconds")
+        self._sichern(werte)
+
+    def _schluessel_melden(self, text: str) -> None:
+        self.schluessel_status.setText(text)
+        self.schluessel_status.setAccessibleDescription(text)
+        self.sprecher.sprich(text + ".")
+
+    def _schluessel_speichern(self, *_ignoriert) -> None:
+        eingabe = self.schluessel_feld.text()
+        ok, meldung = schluesselmodul.speichern(eingabe, self._schluessel_datei)
+        self.schluessel_feld.clear()
+        del eingabe
+        self._schluessel_melden(meldung if ok else f"{meldung} {schluesselmodul.status(self._schluessel_datei)}")
+
+    def _schluessel_testen(self, *_ignoriert) -> None:
+        if schluesselmodul.status(self._schluessel_datei) != schluesselmodul.STATUS_GESPEICHERT:
+            self._schluessel_melden("Schlüssel fehlt")
+            return
+        self.schluessel_testen.setEnabled(False)
+        self.sprecher.sprich("Verbindung wird getestet.")
+        self._schluessel_pruefer.starten(self._schluessel_datei, self._schluessel_oeffnen)
+
+    def _schluessel_test_fertig(self, ergebnis: str) -> None:
+        self.schluessel_testen.setEnabled(True)
+        self._schluessel_melden(f"Verbindung: {ergebnis}")
+
+    def _revolver_sichern(self) -> bool:
+        namen, aus = [], []
+        for zeile in range(self.revolver_liste.count()):
+            eintrag = self.revolver_liste.item(zeile)
+            namen.append(eintrag.text())
+            if eintrag.checkState() != Qt.Checked:
+                aus.append(eintrag.text())
+        werte = self._werte_lesen()
+        werte[SCHLUESSEL_REIHENFOLGE] = namen
+        werte[SCHLUESSEL_AUS] = aus
+        if self._sichern(werte):
+            return True
+        self.sprecher.sprich("Revolver-Einstellung konnte nicht gespeichert werden.")
+        return False
+
+    def _revolver_geaendert(self, eintrag: QListWidgetItem) -> None:
+        an = eintrag.checkState() == Qt.Checked
+        if not self._revolver_sichern():
+            self.revolver_liste.blockSignals(True)
+            eintrag.setCheckState(Qt.Unchecked if an else Qt.Checked)
+            self.revolver_liste.blockSignals(False)
+            return
+        self.sprecher.sprich(f"{eintrag.text()}: {'an' if an else 'aus'}.")
+
+    def _revolver_umschalten(self) -> None:
+        eintrag = self.revolver_liste.currentItem()
+        if eintrag is not None:
+            eintrag.setCheckState(
+                Qt.Unchecked if eintrag.checkState() == Qt.Checked else Qt.Checked)
+
+    def _revolver_verschieben(self, richtung: int, *_ignoriert) -> None:
+        zeile = self.revolver_liste.currentRow()
+        ziel = zeile + richtung
+        if zeile < 0 or not 0 <= ziel < self.revolver_liste.count():
+            self.sprecher.sprich("Ganz oben." if richtung < 0 else "Ganz unten.")
+            return
+        self.revolver_liste.blockSignals(True)
+        eintrag = self.revolver_liste.takeItem(zeile)
+        self.revolver_liste.insertItem(ziel, eintrag)
+        self.revolver_liste.setCurrentRow(ziel)
+        self.revolver_liste.blockSignals(False)
+        if not self._revolver_sichern():
+            self.revolver_liste.blockSignals(True)
+            self.revolver_liste.insertItem(zeile, self.revolver_liste.takeItem(ziel))
+            self.revolver_liste.setCurrentRow(zeile)
+            self.revolver_liste.blockSignals(False)
+            return
+        self.sprecher.sprich(f"{eintrag.text()}: Platz {ziel + 1} von "
+                             f"{self.revolver_liste.count()}.")
+
     def _gruppe_verhalten(self) -> Gruppe:
         gruppe = Gruppe("Verhalten", "Was CWB von sich aus tut.")
         werte = self._werte_lesen()
 
-        self.darstellung_wahl = QComboBox()
-        self.darstellung_wahl.setObjectName("darstellungswahl")
-        self.darstellung_wahl.setAccessibleName("Darstellung")
-        self.darstellung_wahl.setAccessibleDescription(
-            "Größe von Schrift, Knöpfen und Abständen: Standard, Groß oder "
-            "Sehr groß. Wirkt sofort. Statusbalken, Not-Aus, Orchestrator, "
-            "Neu starten, Zurück zu Claude Code und das Wächter-Quadrat "
-            "bleiben immer groß. Ab Werk Groß."
-        )
-        for kennung in darstellung.STUFEN:
-            self.darstellung_wahl.addItem(darstellung.STUFEN_NAMEN[kennung], kennung)
-        self.darstellung_wahl.setCurrentIndex(
-            self.darstellung_wahl.findData(darstellung.stufe_lesen()))
-        self.darstellung_wahl.currentIndexChanged.connect(self._darstellung_gewechselt)
-        gruppe.zeile("Darstellung", self.darstellung_wahl)
+        if sys.platform == "win32":
+            self._schalter(
+                gruppe, "windows_autostart", "Autostart bei der Windows-Anmeldung",
+                "Speichert die gewünschte Einstellung für die spätere Einrichtung.",
+                bool(werte.get("windows_autostart", False)),
+            )
 
-        self.gedaechtnis_vor_jedem_auftrag = self._schalter(
+        self.mauszeiger_ansage = self._schalter(
             gruppe,
-            "gedaechtnis_vor_jedem_auftrag",
-            "Gedächtnis vor jedem Auftrag",
-            "CWB sucht vor jedem Auftrag selbst im Memory Hub und im Code-Index "
-            "nach passenden Stichworten und stellt Treffer voran, statt darauf "
-            "zu warten, dass Claude Code memory_search/code_suchen selbst aufruft.",
-            bool(werte.get("gedaechtnis_vor_jedem_auftrag", True)),
+            "mauszeiger_ansage",
+            "Ansage bei Mauszeiger",
+            "Sagt jedes Bedien- und Anzeigefeld an, sobald der Mauszeiger kurz "
+            "darauf ruht — im ganzen Fenster und auf dieser Seite.",
+            bool(werte.get("mauszeiger_ansage", False)),
         )
-        self.suchpflicht_vor_aenderungen = self._schalter(
+        self.auto_projektwechsel = self._schalter(
             gruppe,
-            "suchpflicht_vor_aenderungen",
-            "Suchpflicht vor Änderungen",
-            "Solange Claude Code in einem Auftrag weder memory_search noch "
-            "code_suchen aufgerufen hat, wird der erste Schreibversuch "
-            "abgelehnt (nur im Auftragsprotokoll vermerkt, nicht gesprochen). "
-            "Gilt nur, wenn diese Werkzeuge in der Sitzung verbunden sind. Ob "
-            "Claude Code selbst gesucht hat, steht im Auftragsprotokoll auch "
-            "bei ausgeschaltetem Schalter (Block C7: Messung, ob das "
-            "Mitliefern des Gedächtnisses allein reicht).",
-            bool(werte.get("suchpflicht_vor_aenderungen", False)),
-        )
-        self.ablage_waechter = self._schalter(
-            gruppe,
-            "ablage_waechter",
-            "Zwischenablage überwachen",
-            "Schickt kopierten Text automatisch ab, wenn seine erste Zeile die "
-            "Code-Markierung ist. Alles andere bleibt unberührt.",
-            bool(werte.get("ablage_waechter", True)),
-        )
-        self.ergebnis_enter = self._schalter(
-            gruppe,
-            "ergebnis_enter",
-            "Ergebnis nach dem Einfügen abschicken",
-            "Nach dem Einfügen eines #RUN#- oder #ADMIN#-Ergebnisses drückt CWB "
-            "selbst Enter, aber nur im Claude-Chat im Browser. In Terminals und "
-            "anderen Fenstern wird nur eingefügt.",
-            bool(werte.get("ergebnis_enter", True)),
-        )
-        self.pause_screenshot = self._schalter(
-            gruppe,
-            "pause_screenshot",
-            "Pause-Taste holt Screenshot",
-            "Drückst du irgendwo in Windows die Pause-Taste oder Strg+Umschalt+B, "
-            "holt CWB denselben Android-Screenshot wie ein #BILD#-Auftrag — ohne "
-            "Umweg über den Chat. Standard aus, seit das eigenständige Werkzeug "
-            "„Pausetaste“ die Taste übernimmt.",
-            bool(werte.get("pause_screenshot", False)),
-        )
-        gruppe.feld(self._pausetaste_status_zeile(bool(werte.get("pause_screenshot", False))))
-        self.bericht_kopieren = self._schalter(
-            gruppe,
-            "bericht_kopieren",
-            "Bericht nach jedem Auftrag kopieren",
-            "Legt Auftrag, Antwort, geänderte Dateien und Tokenverbrauch in die "
-            "Zwischenablage.",
-            bool(werte.get("bericht_kopieren", True)),
-        )
-        self.bericht_voll_im_chat = self._schalter(
-            gruppe,
-            "bericht_voll_im_chat",
-            "Berichte vollständig in den Chat einfügen",
-            "Steht der Schalter aus, geht nach einem Brückenauftrag nur eine "
-            "kurze Meldung in den Chat; der ganze Bericht liegt im Ablagefach "
-            "der Brücke. Steht er an, wird der Bericht wie früher vollständig "
-            "eingefügt.",
-            bool(werte.get("bericht_voll_im_chat", False)),
+            "auto_projektwechsel",
+            "Automatisch Projekt wechseln",
+            "Steht dieser Schalter an, wechselt CWB im Leerlauf von selbst zu "
+            "einem anderen bekannten Projekt, sobald dort ein Auftrag aus dem "
+            "Eingangsordner oder der Brücke wartet - wie F9, nur ohne "
+            "eigenes Zutun (Block 70, Teil C). Kein Wechsel, solange ein "
+            "eigener Auftrag läuft, die Warteschlange nicht leer ist oder "
+            "eine Kontingent-Pause läuft. Ab Werk an.",
+            bool(werte.get("auto_projektwechsel", True)),
         )
         self.bericht_als_zip = self._schalter(
             gruppe,
@@ -1053,13 +1518,55 @@ class EinstellungenFenster(QDialog):
             "Textdatei direkt abgelegt.",
             bool(werte.get("bericht_als_zip", True)),
         )
-        self.mauszeiger_ansage = self._schalter(
+        self.bericht_kopieren = self._schalter(
             gruppe,
-            "mauszeiger_ansage",
-            "Ansage bei Mauszeiger",
-            "Sagt jedes Bedien- und Anzeigefeld an, sobald der Mauszeiger kurz "
-            "darauf ruht — im ganzen Fenster und auf dieser Seite.",
-            bool(werte.get("mauszeiger_ansage", False)),
+            "bericht_kopieren",
+            "Bericht nach jedem Auftrag kopieren",
+            "Legt Auftrag, Antwort, geänderte Dateien und Tokenverbrauch in die "
+            "Zwischenablage.",
+            bool(werte.get("bericht_kopieren", True)),
+        )
+        self.bruecke_aktiv = self._schalter(
+            gruppe,
+            "bruecke_aktiv",
+            "Brücke zu claude.ai im Browser",
+            "Fragt alle fünf Sekunden einen eigenen Server-Dienst ab und "
+            "nimmt so Aufträge von Claude im Browser an, ohne dass Blöcke "
+            "von Hand kopiert werden müssen (Vorhaben „Brücke“, siehe "
+            "wissen/plan_bruecke.md). #ADMIN# ist über die Brücke immer "
+            "gesperrt. Auch über die Kachel „Brücke“ und Umschalt+F8 "
+            "schaltbar; Not-Aus (F8) schaltet die Brücke zusätzlich aus. "
+            "Ab Werk aus.",
+            bool(werte.get("bruecke_aktiv", False)),
+        )
+        self.dubletten_pruefung = self._schalter(
+            gruppe,
+            "dubletten_pruefung",
+            "Doppelte Aufträge nachfragen",
+            "Steht dieser Schalter an, wird ein Auftrag abgewiesen, der "
+            "innerhalb von zehn Minuten schon einmal genauso ankam. Steht "
+            "er aus, läuft jeder Auftrag durch, auch wenn er einem "
+            "vorherigen aufs Wort gleicht.",
+            bool(werte.get("dubletten_pruefung", False)),
+        )
+        self.gedaechtnis_vor_jedem_auftrag = self._schalter(
+            gruppe,
+            "gedaechtnis_vor_jedem_auftrag",
+            "Gedächtnis vor jedem Auftrag",
+            "CWB sucht vor jedem Auftrag selbst im Memory Hub und im Code-Index "
+            "nach passenden Stichworten und stellt Treffer voran, statt darauf "
+            "zu warten, dass Claude Code memory_search/code_suchen selbst aufruft.",
+            bool(werte.get("gedaechtnis_vor_jedem_auftrag", True)),
+        )
+        self.installieren_ohne_rueckfrage = self._schalter(
+            gruppe,
+            "installieren_ohne_rueckfrage",
+            "Installieren ohne Rückfrage erlauben",
+            "Pip, npm und ähnliche Installationen laufen ohne Rückfrage, "
+            "auch außerhalb des Projekts. Löschen außerhalb des Projekts, "
+            "fremde Programme starten und Git-Push wird weiter gefragt. "
+            "In der Kopfzeile erscheint dafür ein Zeichen.",
+            bool(werte.get("installieren_ohne_rueckfrage", False)),
         )
         self.internet_ohne_rueckfrage = self._schalter(
             gruppe,
@@ -1079,188 +1586,91 @@ class EinstellungenFenster(QDialog):
             "wird weiter gefragt. In der Kopfzeile erscheint dafür ein Zeichen.",
             bool(werte.get("loeschen_ohne_rueckfrage", False)),
         )
-        self.installieren_ohne_rueckfrage = self._schalter(
+        self.pause_screenshot = self._schalter(
             gruppe,
-            "installieren_ohne_rueckfrage",
-            "Installieren ohne Rückfrage erlauben",
-            "Pip, npm und ähnliche Installationen laufen ohne Rückfrage, "
-            "auch außerhalb des Projekts. Löschen außerhalb des Projekts, "
-            "fremde Programme starten und Git-Push wird weiter gefragt. "
-            "In der Kopfzeile erscheint dafür ein Zeichen.",
-            bool(werte.get("installieren_ohne_rueckfrage", False)),
+            "pause_screenshot",
+            "Pause-Taste holt Screenshot",
+            ("Drückst du irgendwo in Windows " if sys.platform == "win32" else
+             "Drückst du im CWB-Fenster ")
+            + "die Pause-Taste oder Strg+Umschalt+B, "
+            "holt CWB denselben Android-Screenshot wie ein #BILD#-Auftrag — ohne "
+            "Umweg über den Chat. Standard aus, seit das eigenständige Werkzeug "
+            "„Pausetaste“ die Taste übernimmt.",
+            bool(werte.get("pause_screenshot", False)),
         )
+        gruppe.feld(self._pausetaste_status_zeile(bool(werte.get("pause_screenshot", False))))
         self.rueckfrage_bei_befehl = self._schalter(
             gruppe,
             "rueckfrage_bei_befehl",
             "Sicherheitsrückfrage bei Befehlen",
-            "Steht dieser Schalter an, wird vor jedem rückfragepflichtigen "
-            "Befehl wie bisher nachgefragt. Steht er aus, laufen solche "
-            "Befehle ohne Rückfrage durch - verbotene Befehle bleiben immer "
-            "gesperrt.",
-            bool(werte.get("rueckfrage_bei_befehl", False)),
+            "Steht dieser Schalter an, fragt CWB vor jedem Befehl nach, der "
+            "nicht auf der kurzen Liste harmloser Befehle steht (ls, cat im "
+            "Projekt, git status und ähnliche). Git-Push, scp, rsync und ssh "
+            "werden immer gefragt. Steht er aus, laufen solche Befehle ohne "
+            "Rückfrage durch - verbotene Befehle bleiben immer gesperrt. "
+            "Ab Werk an.",
+            bool(werte.get("rueckfrage_bei_befehl", True)),
         )
-        self.dubletten_pruefung = self._schalter(
+        self.auto_push_bei_sicherung = self._schalter(
             gruppe,
-            "dubletten_pruefung",
-            "Doppelte Aufträge nachfragen",
-            "Steht dieser Schalter an, wird ein Auftrag abgewiesen, der "
-            "innerhalb von zehn Minuten schon einmal genauso ankam. Steht "
-            "er aus, läuft jeder Auftrag durch, auch wenn er einem "
-            "vorherigen aufs Wort gleicht.",
-            bool(werte.get("dubletten_pruefung", False)),
+            "auto_push_bei_sicherung",
+            "Sicherungspunkt automatisch nach GitHub schieben",
+            "Steht dieser Schalter an, schiebt CWB nach jedem Sicherungspunkt "
+            "den Stand ins Netz, wenn das Projekt eine Fernadresse hat. Steht "
+            "er aus, bleibt der Sicherungspunkt lokal, es geht nichts ins "
+            "Netz. Ab Werk aus.",
+            bool(werte.get("auto_push_bei_sicherung", False)),
         )
-        self.herzschlag_ansage = self._schalter(
+        self.suchpflicht_vor_aenderungen = self._schalter(
             gruppe,
-            "herzschlag_ansage",
-            "Alle 60 Sekunden ansagen, dass es noch läuft",
-            "Steht dieser Schalter an, sagt CWB während eines Auftrags jede "
-            "Minute kurz an, seit wann er läuft und was zuletzt passiert ist. "
-            "Steht er aus, bleibt es still bis zum Ergebnis.",
-            bool(werte.get("herzschlag_ansage", True)),
+            "suchpflicht_vor_aenderungen",
+            "Suchpflicht vor Änderungen",
+            "Solange Claude Code in einem Auftrag weder memory_search noch "
+            "code_suchen aufgerufen hat, wird der erste Schreibversuch "
+            "abgelehnt (nur im Auftragsprotokoll vermerkt, nicht gesprochen). "
+            "Gilt nur, wenn diese Werkzeuge in der Sitzung verbunden sind. Ob "
+            "Claude Code selbst gesucht hat, steht im Auftragsprotokoll auch "
+            "bei ausgeschaltetem Schalter (Block C7: Messung, ob das "
+            "Mitliefern des Gedächtnisses allein reicht).",
+            bool(werte.get("suchpflicht_vor_aenderungen", False)),
         )
-        self.bruecke_aktiv = self._schalter(
+        self.ordnergrenze_streng = self._schalter(
             gruppe,
-            "bruecke_aktiv",
-            "Brücke zu claude.ai im Browser",
-            "Fragt alle fünf Sekunden einen eigenen Server-Dienst ab und "
-            "nimmt so Aufträge von Claude im Browser an, ohne dass Blöcke "
-            "von Hand kopiert werden müssen (Vorhaben „Brücke“, siehe "
-            "wissen/plan_bruecke.md). #ADMIN# ist über die Brücke immer "
-            "gesperrt. Auch über die Kachel „Brücke“ und Umschalt+F8 "
-            "schaltbar; Not-Aus (F8) pausiert die Brücke nur kurz. "
-            "Läuft ab Werk immer mit; hier bewusst ausschaltbar.",
-            bool(werte.get("bruecke_aktiv", True)),
+            "ordnergrenze_streng",
+            "Vor Zugriff außerhalb des Projekts fragen",
+            "Steht dieser Schalter an, fragt CWB vor jedem Zugriff auf einen "
+            "Ordner außerhalb des Projekts und der Freigaben nach. Steht er "
+            "aus, ist so ein Zugriff nur für den laufenden Auftrag erlaubt "
+            "und wird einmal angesagt. Ab Werk an.",
+            bool(werte.get("ordnergrenze_streng", True)),
         )
-        self.notaus_pause_minuten = self._grenze_zahl(
+        self.sperrliste_auch_bei_befehlen = self._schalter(
             gruppe,
-            "notaus_pause_minuten",
-            "Not-Aus-Pause in Minuten",
-            "So lange ruhen Brücke und Leitstand nach einem Not-Aus (F8), "
-            "danach schalten sie sich von selbst wieder ein. Gültig 1 bis 60; "
-            "0 heißt keine Pause. Ein Neustart beendet die Pause.",
-            0, 60, " min",
-            int(werte.get("notaus_pause_minuten", 5)),
+            "sperrliste_auch_bei_befehlen",
+            "Zugangsdaten auch in Terminalbefehlen sperren",
+            "Steht dieser Schalter an, sind Dateien mit Zugangsdaten (etwa "
+            ".env, SSH-Schlüssel, Tokens, Zertifikate) auch in "
+            "Terminalbefehlen gesperrt, ebenso bei #RUN#. Steht er aus, "
+            "gilt die Sperre nur für Dateizugriffe der KI. Ab Werk an.",
+            bool(werte.get("sperrliste_auch_bei_befehlen", True)),
         )
-        self.orchestrator_an = self._schalter(
-            gruppe,
-            "orchestrator",
-            "Orchestrator (zweite Claude-Sitzung)",
-            "Schaltet eine zweite, schlanke Claude-Sitzung zu, die Aufträge an "
-            "Claude Code vergibt und deren Berichte direkt bekommt. Umschalten "
-            "zwischen beiden Ansichten mit Strg+O. Wirkt erst nach dem Neustart "
-            "mit Strg+F4. Ab Werk aus; ist er aus, verhält sich CWB wie bisher.",
-            bool(werte.get("orchestrator", False)),
-        )
-        self.orchestrator_befehle = self._schalter(
-            gruppe,
-            "orchestrator_befehle_anzeigen",
-            "Befehle des Orchestrators anzeigen",
-            "Zeigt in der Orchestrator-Ansicht jeden Werkzeugaufruf als stille "
-            "Zeile im Verlauf, mit Pfeil davor und dem Ergebnis danach. Die "
-            "Zeilen werden nicht vorgelesen. Schlüssel und Kennwörter erscheinen "
-            "nie. Ab Werk an.",
-            bool(werte.get("orchestrator_befehle_anzeigen", True)),
-        )
-        self.orchestrator_modell = QComboBox()
-        self.orchestrator_modell.setObjectName("orchestratormodell")
-        self.orchestrator_modell.setAccessibleName("Modell des Orchestrators")
-        self.orchestrator_modell.setAccessibleDescription(
-            "Welches Modell die Orchestrator-Sitzung nutzt. Wirkt nach dem "
-            "Neustart mit Strg+F4. Ab Werk Sonnet."
-        )
-        for kennung, beschriftung in (("sonnet", "Sonnet"), ("opus", "Opus"),
-                                      ("haiku", "Haiku")):
-            self.orchestrator_modell.addItem(beschriftung, kennung)
-        aktuell = str(werte.get("orchestrator_modell") or "sonnet").strip() or "sonnet"
-        stelle = self.orchestrator_modell.findData(aktuell)
-        if stelle < 0:
-            self.orchestrator_modell.addItem(f"{aktuell}, unverändert lassen", aktuell)
-            stelle = self.orchestrator_modell.count() - 1
-        self.orchestrator_modell.setCurrentIndex(stelle)
-        self.orchestrator_modell.currentIndexChanged.connect(self._orchestrator_modell_gewechselt)
-        gruppe.zeile("Modell des Orchestrators", self.orchestrator_modell)
-        self._diktat_felder_anlegen(gruppe, werte)
-        self.auto_projektwechsel = self._schalter(
-            gruppe,
-            "auto_projektwechsel",
-            "Automatisch Projekt wechseln",
-            "Steht dieser Schalter an, wechselt CWB im Leerlauf von selbst zu "
-            "einem anderen bekannten Projekt, sobald dort ein Auftrag aus dem "
-            "Eingangsordner oder der Brücke wartet - wie F9, nur ohne "
-            "Zutun des Nutzers (Block 70, Teil C). Kein Wechsel, solange ein "
-            "eigener Auftrag läuft, die Warteschlange nicht leer ist oder "
-            "eine Kontingent-Pause läuft. Ab Werk an.",
-            bool(werte.get("auto_projektwechsel", True)),
-        )
-        self.sparmodus_wochenkontingent = self._schalter(
-            gruppe,
-            "sparmodus_wochenkontingent",
-            "Sparmodus bei knappem Wochenkontingent",
-            "Erreicht die Wochenauslastung laut Claude Agent SDK die unten "
-            "eingestellte Schwelle, laufen nur noch Aufträge mit der Zeile "
-            "„Dringend: ja“ sofort; alle anderen warten, bis die Auslastung "
-            "wieder darunter liegt. Steht der Schalter aus, laufen alle "
-            "Aufträge wie gewohnt durch. Ab Werk an.",
-            bool(werte.get("sparmodus_wochenkontingent", True)),
-        )
-        self.kontingentsperre = self._schalter(
-            gruppe,
-            "kontingentsperre",
-            "Kontingentsperre aktiv",
-            "Ist das Kontingent laut gemerktem Stand knapp, startet kein neuer "
-            "Code-Auftrag; er wartet in der Warteschlange und startet nach dem "
-            "Reset von selbst. Im Sparmodus laufen nur Sonnet und Haiku. Ein "
-            "laufender Auftrag wird nie angehalten. Einmal trotzdem starten: "
-            "Strg+Umschalt+K. Aus: alles läuft wie ohne Sperre. Ab Werk an.",
-            bool(werte.get("kontingentsperre", True)),
-        )
-        self.sparmodus_schwelle_prozent = self._grenze_zahl(
-            gruppe,
-            "sparmodus_schwelle_prozent",
-            "Schwelle für Sparmodus",
-            "Ab dieser Wochenauslastung (siehe Kontingent-Anzeige in der "
-            "Kopfzeile) hält der Sparmodus neue, nicht dringende Aufträge "
-            "zurück - wirkt nur, wenn der Schalter oben an ist. Ab Werk "
-            "95 %.",
-            50, 99, " %",
-            int(werte.get("sparmodus_schwelle_prozent", 95)),
-        )
-        self.kontingent_spar_prozent = self._grenze_zahl(
-            gruppe,
-            kontingent.SCHLUESSEL_SPAR,
-            "Orchestrator: Schwelle Sparmodus",
-            "Kontingent-Stand des Orchestrators (Woche, Foto der Nutzungsseite): "
-            "Ab diesem Wochenstand, oder bei fünf Punkten mehr in der "
-            "Hochrechnung, gilt Sparmodus. Ab Werk 80 %.",
-            1, 100, " %", kontingent.spar_schwelle(),
-        )
-        self.kontingent_knapp_prozent = self._grenze_zahl(
-            gruppe,
-            kontingent.SCHLUESSEL_KNAPP,
-            "Orchestrator: Schwelle knapp",
-            "Ab diesem Wochen- oder Sitzungsstand gilt das Kontingent als "
-            "knapp; der Orchestrator vergibt dann keine CODE-Aufträge mehr. "
-            "Ab Werk 90 %.",
-            1, 100, " %", kontingent.knapp_schwelle(),
-        )
-        self.kontingent_woche_reset = QLineEdit(kontingent.woche_reset_einstellung())
-        self.kontingent_woche_reset.setObjectName("pfadfeld")
-        self.kontingent_woche_reset.setAccessibleName("Wochenreset des Kontingents")
-        self.kontingent_woche_reset.setAccessibleDescription(
-            "Wochentag und Uhrzeit, an denen das Wochenkontingent neu beginnt, "
-            "zum Beispiel Do 10:00. Ab Werk Donnerstag 10:00.")
-        self.kontingent_woche_reset.editingFinished.connect(
-            self._kontingent_woche_reset_geaendert)
-        gruppe.zeile("Wochenreset des Kontingents", self.kontingent_woche_reset)
-
         self._verbrauchsliste_anlegen(gruppe)
+        self.ablage_waechter = self._schalter(
+            gruppe,
+            "ablage_waechter",
+            "Zwischenablage überwachen",
+            "Schickt kopierten Text automatisch ab, wenn seine erste Zeile die "
+            "Code-Markierung ist. Alles andere bleibt unberührt.",
+            bool(werte.get("ablage_waechter", True)),
+        )
+
         return gruppe
 
     # -- Bereich Leitstand ----------------------------------------------------
 
     def _gruppe_leitstand(self) -> Gruppe:
         """Block 72/73 (siehe wissen/plan_leitstand.md, core/leitstand.py):
-        nachts oder wenn der Nutzer nicht da ist, fragt Leitstand nach jedem
+        nachts oder wenn niemand da ist, fragt Leitstand nach jedem
         abgeschlossenen #CODE#-Auftrag eines Projekts mit wissen/nachtplan.md
         einen waehlbaren Anbieter (Gemini oder Anthropic) um die naechste
         Entscheidung. Ab Werk aus, Anbieter ab Werk Gemini."""
@@ -1283,8 +1693,8 @@ class EinstellungenFenster(QDialog):
             "selbst den nächsten #CODE#-Block ab. Ohne passenden Schlüssel in "
             f"{LEITSTAND_ZUGANG_DATEI.name} bleibt er wirkungslos. Auch über "
             "die Kachel „Leitstand“ und Umschalt+F9 schaltbar; Not-Aus (F8) "
-            "pausiert Leitstand nur kurz. Läuft ab Werk mit, aber nur, wenn ein Schlüssel eingetragen ist.",
-            bool(werte.get("leitstand_aktiv", True)),
+            "schaltet Leitstand zusätzlich aus. Ab Werk aus.",
+            bool(werte.get("leitstand_aktiv", False)),
         )
 
         self._leitstand_anbieter_gruppe_anlegen(gruppe, werte)
@@ -1343,8 +1753,8 @@ class EinstellungenFenster(QDialog):
              f"{LEITSTAND_ZUGANG_DATEI.name} fällt Leitstand auf Gemini zurück."),
         )
         self.leitstand_anbieter_schalter: dict[str, QRadioButton] = {}
-        for wert, titel, erklaerung in angaben:
-            schalter = QRadioButton(f"{titel} — {erklaerung}")
+        for wert, titel, erklaerung in sorted(angaben, key=lambda a: _sortschluessel(a[1])):
+            schalter = UmbruchWahlknopf(f"{titel} — {erklaerung}")
             schalter.setObjectName("leitstandanbieter")
             schalter.setAccessibleName(titel)
             schalter.setAccessibleDescription(erklaerung)
@@ -1431,7 +1841,7 @@ class EinstellungenFenster(QDialog):
 
     def _schalter(self, gruppe: Gruppe, schluessel: str, titel: str,
                   erklaerung: str, an: bool) -> QCheckBox:
-        schalter = QCheckBox(titel)
+        schalter = UmbruchSchalter(titel)
         schalter.setObjectName("verhaltensschalter")
         schalter.setAccessibleName(titel)
         schalter.setAccessibleDescription(erklaerung)
@@ -1440,117 +1850,6 @@ class EinstellungenFenster(QDialog):
         schalter.toggled.connect(partial(self._verhalten_geschaltet, schluessel, titel))
         gruppe.feld(schalter)
         return schalter
-
-    def _darstellung_gewechselt(self, _stelle: int) -> None:
-        kennung = self.darstellung_wahl.currentData()
-        if not kennung:
-            return
-        darstellung.stufe_setzen(str(kennung))
-        stil_stufe_geaendert()
-        self.sprecher.sprich(f"Darstellung: {self.darstellung_wahl.currentText()}.")
-
-    def _diktat_felder_anlegen(self, gruppe: Gruppe, werte: dict) -> None:
-        """Diktat im Orchestrator (core/diktat.py): Erkennungsmodell, Bereinigung,
-        Sendewort und die Wortliste."""
-        self.diktat_modell = QComboBox()
-        self.diktat_modell.setObjectName("orchestratormodell")
-        self.diktat_modell.setAccessibleName("Diktat-Modell")
-        self.diktat_modell.setAccessibleDescription(
-            "Whisper-Modell für das Diktat im Orchestrator. Small ist schneller, "
-            "medium genauer. Wirkt beim nächsten Neustart.")
-        for kennung, beschriftung in (("small", "Small, schneller"), ("medium", "Medium, genauer")):
-            self.diktat_modell.addItem(beschriftung, kennung)
-        aktuell = str(werte.get("diktat_modell") or diktat.STANDARD_MODELL).strip().lower()
-        self.diktat_modell.setCurrentIndex(max(0, self.diktat_modell.findData(aktuell)))
-        self.diktat_modell.currentIndexChanged.connect(self._diktat_modell_gewechselt)
-        gruppe.zeile("Diktat-Modell", self.diktat_modell)
-        self.diktat_bereinigung = self._schalter(
-            gruppe,
-            "diktat_bereinigung",
-            "Diktat bereinigen (Gemini)",
-            "Schickt den erkannten Text, nie Audio, an Gemini, das nur Satzzeichen, "
-            "Groß- und Kleinschreibung und Füllwörter bereinigt. Bei Fehler oder "
-            "auffälliger Abweichung gilt der Originaltext. Ohne Gemini-Schlüssel "
-            "bleibt der Schalter wirkungslos. Ab Werk an, wenn ein Schlüssel da ist.",
-            diktat.bereinigung_aktiv() if werte.get("diktat_bereinigung") is None
-            else bool(werte.get("diktat_bereinigung")),
-        )
-        self.diktat_sendewort = QLineEdit(diktat.sendewort())
-        self.diktat_sendewort.setObjectName("pfadfeld")
-        self.diktat_sendewort.setAccessibleName("Sendewort fürs Diktat")
-        self.diktat_sendewort.setAccessibleDescription(
-            "Endet das Diktat mit diesem Wort, wird es entfernt und die Nachricht "
-            "sofort gesendet. Ab Werk Eingabetaste.")
-        self.diktat_sendewort.editingFinished.connect(self._diktat_sendewort_geaendert)
-        gruppe.zeile("Sendewort fürs Diktat", self.diktat_sendewort)
-        woerter = QPushButton("Wortliste fürs Diktat öffnen")
-        woerter.setObjectName("probe")
-        woerter.setAccessibleName("Wortliste fürs Diktat öffnen")
-        woerter.setAccessibleDescription(
-            "Öffnet die Datei diktat_woerter.txt, eine Zeile pro Wort. "
-            "Whisper hört diese Wörter lieber.")
-        woerter.clicked.connect(self._diktat_woerter_oeffnen)
-        gruppe.feld(woerter)
-
-    def _diktat_modell_gewechselt(self, _stelle: int) -> None:
-        kennung = self.diktat_modell.currentData()
-        if not kennung:
-            return
-        werte = self._werte_lesen()
-        werte["diktat_modell"] = str(kennung)
-        self._sichern(werte)
-        self.sprecher.sprich(f"Diktat-Modell: {self.diktat_modell.currentText()}.")
-
-    def _kontingent_woche_reset_geaendert(self) -> None:
-        text = self.kontingent_woche_reset.text().strip()
-        try:
-            wert = kontingent.wochenreset_text(*kontingent.wochenreset_lesen(text))
-        except ValueError:
-            wert = kontingent.woche_reset_einstellung()
-            self.kontingent_woche_reset.setText(wert)
-            self.sprecher.sprich("Wochenreset nicht verstanden. Beispiel: Do 10:00.")
-            return
-        self.kontingent_woche_reset.setText(wert)
-        werte = self._werte_lesen()
-        if werte.get(kontingent.SCHLUESSEL_WOCHE_RESET) == wert:
-            return
-        werte[kontingent.SCHLUESSEL_WOCHE_RESET] = wert
-        self._sichern(werte)
-        self.sprecher.sprich(f"Wochenreset: {wert}.")
-
-    def _diktat_sendewort_geaendert(self) -> None:
-        wort = self.diktat_sendewort.text().strip() or diktat.STANDARD_SENDEWORT
-        werte = self._werte_lesen()
-        if werte.get("diktat_sendewort") == wort:
-            return
-        werte["diktat_sendewort"] = wort
-        self._sichern(werte)
-        self.sprecher.sprich(f"Sendewort: {wort}.")
-
-    def _diktat_woerter_oeffnen(self) -> None:
-        datei = diktat.woerter_anlegen()
-        try:
-            if sys.platform == "win32":
-                os.startfile(str(datei))  # noqa: S606
-            else:
-                subprocess.Popen(["xdg-open", str(datei)],
-                                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                                 stderr=subprocess.DEVNULL)
-        except OSError as fehler:
-            log.exception("Wortliste nicht zu öffnen: %s", fehler)
-            self.sprecher.sprich(f"Die Wortliste liegt unter {datei}.")
-            return
-        self.sprecher.sprich("Wortliste geöffnet.")
-
-    def _orchestrator_modell_gewechselt(self, _stelle: int) -> None:
-        kennung = self.orchestrator_modell.currentData()
-        if not kennung:
-            return
-        werte = self._werte_lesen()
-        werte["orchestrator_modell"] = str(kennung)
-        self._sichern(werte)
-        self.sprecher.sprich(
-            f"Modell des Orchestrators: {self.orchestrator_modell.currentText()}.")
 
     def _verhalten_geschaltet(self, schluessel: str, titel: str, an: bool) -> None:
         werte = self._werte_lesen()
@@ -1562,7 +1861,7 @@ class EinstellungenFenster(QDialog):
         """Reine Anzeige, welche der beiden Screenshot-Tasten dieser
         laufende CWB-Prozess tatsaechlich bekommen hat (core/pausetaste.py) -
         haelt eine Taste schon ein anderes Programm oder ein vergessenes
-        altes CWB-Fenster, steht das hier, statt dass der Nutzer es erst beim
+        altes CWB-Fenster, steht das hier, statt dass man es erst beim
         erfolglosen Druecken merkt. Ist der Schalter aus, wird gar nicht
         erst angemeldet (core/fenster.py, `_pausetaste_zustand_anwenden`) -
         das hier als "belegt" zu melden waere irrefuehrend."""
@@ -1593,14 +1892,14 @@ class EinstellungenFenster(QDialog):
         unabhaengig von der Sichtbarkeit immer weiter."""
         gruppe = Gruppe(
             "Kacheln",
-            "Welche kleinen Befehle als Kachel unter dem Balken erscheinen. "
-            "Orchestrator, Not-Aus und Neu starten bleiben immer sichtbar. Tastenkürzel "
+            "Welche Befehle als Kachel unter dem Balken erscheinen. Not-Aus "
+            "und die Zugriffsplakette bleiben immer sichtbar. Tastenkürzel "
             "wirken immer, auch bei ausgeblendeter Kachel.",
         )
         sichtbare = self._kacheln_lesen()
         self.kachel_schalter: dict[str, QCheckBox] = {}
-        for name in KACHELN_SCHALTBAR:
-            schalter = QCheckBox(name)
+        for name in sorted(KACHELN_SCHALTBAR, key=_sortschluessel):
+            schalter = UmbruchSchalter(name)
             schalter.setObjectName("verhaltensschalter")
             schalter.setAccessibleName(f"Kachel {name}")
             schalter.setAccessibleDescription(
@@ -1668,7 +1967,7 @@ class EinstellungenFenster(QDialog):
         oeffnen.setObjectName("probe")
         oeffnen.setAccessibleName("Skill-Ordner öffnen")
         oeffnen.setAccessibleDescription(
-            "Öffnet im Explorer den Ordner des gewählten Skills, sonst den "
+            "Öffnet in der Dateiverwaltung den Ordner des gewählten Skills, sonst den "
             "Skill-Ordner im Benutzerverzeichnis"
         )
         oeffnen.clicked.connect(self._skill_ordner_oeffnen)
@@ -1684,23 +1983,26 @@ class EinstellungenFenster(QDialog):
 
     def _skill_ordner_oeffnen(self) -> None:
         zeile = self.skill_liste.currentRow()
-        if 0 <= zeile < len(self._skills):
-            ordner = Path(self._skills[zeile]["ordner"])
-        else:
-            ordner = skill_ordner()
-        if not ordner.is_dir():
-            log.warning("Skill-Ordner fehlt: %s", ordner)
-            self.sprecher.sprich("Diesen Ordner gibt es nicht.")
-            return
         try:
+            wert = (self._skills[zeile]["ordner"]
+                    if 0 <= zeile < len(self._skills) else skill_ordner())
+            if wert is None or not str(wert).strip():
+                log.warning("Kein Skill-Ordner angegeben")
+                self.sprecher.sprich("Diesen Ordner gibt es nicht.")
+                return
+            ordner = Path(wert)
+            if not ordner.is_dir():
+                log.warning("Skill-Ordner fehlt: %s", ordner)
+                self.sprecher.sprich("Diesen Ordner gibt es nicht.")
+                return
             if sys.platform == "win32":
                 os.startfile(str(ordner))  # noqa: S606
-            else:
-                subprocess.Popen(["xdg-open", str(ordner)],
-                                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                                 stderr=subprocess.DEVNULL)
-        except OSError as fehler:
-            log.exception("Explorer nicht zu öffnen (%s): %s", ordner, fehler)
+            elif not QDesktopServices.openUrl(QUrl.fromLocalFile(str(ordner))):
+                log.error("Dateiverwaltung nicht zu öffnen: %s", ordner)
+                self.sprecher.sprich("Der Ordner ließ sich nicht öffnen.")
+                return
+        except (OSError, TypeError, ValueError) as fehler:
+            log.exception("Skill-Ordner nicht zu öffnen: %s", fehler)
             self.sprecher.sprich("Der Ordner ließ sich nicht öffnen.")
             return
         log.info("Skill-Ordner geöffnet: %s", ordner)
@@ -2046,11 +2348,12 @@ class EinstellungenFenster(QDialog):
             return {}
         return werte if isinstance(werte, dict) else {}
 
-    def _sichern(self, werte: dict) -> None:
+    def _sichern(self, werte: dict) -> bool:
         try:
-            self._schreiben(werte)
+            return self._schreiben(werte) is not False
         except Exception as fehler:  # noqa: BLE001
             log.exception("Einstellungen nicht schreibbar: %s", fehler)
+            return False
 
     # -- Ansage beim Anspringen ---------------------------------------------
 
@@ -2102,7 +2405,11 @@ class EinstellungenFenster(QDialog):
             eintrag = widget.currentItem()
             teile.append(eintrag.text() if eintrag else "leer")
         elif isinstance(widget, QLineEdit):
-            teile.append(widget.text() or "leer")
+            if widget.echoMode() == QLineEdit.Password:
+                # Geheimnisfeld: nie den Inhalt vorlesen, nur ob etwas drinsteht.
+                teile.append("gefüllt" if widget.text() else "leer")
+            else:
+                teile.append(widget.text() or "leer")
         elif isinstance(widget, QPushButton):
             teile.append("Schaltfläche")
         erklaerung = str(widget.accessibleDescription())

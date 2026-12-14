@@ -39,7 +39,7 @@ log = logging.getLogger("cwb.aufraeumen")
 
 PAPIERKORB = os.path.join(os.path.dirname(db.DB_PATH), "aufraeum_papierkorb.jsonl")
 
-# Sicherheitsstufen: "hoch" darf auf Zuruf weg, "mittel" soll der Nutzer hoeren
+# Sicherheitsstufen: "hoch" darf auf Zuruf weg, "mittel" soll man hoeren
 # und bestaetigen, "niedrig" ist nur ein Hinweis ohne Vorschlag.
 HOCH, MITTEL, NIEDRIG = "hoch", "mittel", "niedrig"
 

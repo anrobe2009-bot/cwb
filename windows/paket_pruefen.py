@@ -1,0 +1,97 @@
+"""Prüft die Pfade im entpackten CWB-Paket oder im entsprechenden ZIP."""
+
+import argparse
+import re
+from pathlib import Path
+from zipfile import ZipFile
+
+
+PROJEKT = Path(__file__).resolve().parents[1]
+PROGRAMMDATEIEN = {
+    "README.md", "LICENSE", "DRITTLIZENZEN.md", "BARRIEREFREIHEIT.md", "VERSION",
+    "docs/ANLEITUNG.md", "einstellungen.beispiel.json", "bilder/haken.svg",
+    "stil.qss", "verlauf.css", "waechter.qss",
+}
+PROGRAMMDATEIEN.update(
+    datei.relative_to(PROJEKT).as_posix()
+    for datei in (PROJEKT / "core").glob("*.py")
+    if not datei.name.startswith("test_")
+)
+ERWARTET = PROGRAMMDATEIEN | {
+    "cwb_starten_windows.exe",
+    "python/python.exe", "python/pythonw.exe", "python/python312.dll",
+    "python/python312.zip", "python/python312._pth", "python/LICENSE.txt",
+    *(
+        f"python/Lib/site-packages/{datei}"
+        for datei in (
+            "PySide6/QtWidgets.pyd", "PySide6/plugins/platforms/qwindows.dll",
+            "claude_agent_sdk/__init__.py", "edge_tts/__init__.py",
+            "requests/__init__.py", "win32/win32clipboard.pyd",
+            "win32com/client/__init__.py", "pywin32.pth",
+        )
+    ),
+}
+GESPERRT = re.compile(
+    r"^(?:\.env(?:\..*)?|config\.json|schluessel\.key|"
+    r"einstellungen(?!\.beispiel\.json$).*\.json|"
+    r"\.sicherung|\.cwb(?:_sicherung)?|\.git|__pycache__|"
+    r"tests?|test_.*|.*_test\.py|\.venv|venv|"
+    r"(?:chromadb|sentence[_-]transformers|transformers|torch|torchgen|functorch|pytorch|"
+    r"pyside6[_-]addons)(?:[-_.].*)?|"
+    r".*\.(?:db3?|sqlite3?)(?:[-.].*)?|.*\.(?:key|pem|pfx|p12|pyc)|"
+    r"credentials\.json)$",
+    re.IGNORECASE,
+)
+# Requests benötigt das CA-Bundle von certifi für HTTPS.
+CA_BUNDLE = "python/lib/site-packages/certifi/cacert.pem"
+
+
+def pruefe(paket: Path) -> list[str]:
+    if paket.is_dir():
+        eintraege = [
+            (pfad.relative_to(paket).as_posix(), pfad.is_file(), pfad.is_symlink())
+            for pfad in paket.rglob("*")
+        ]
+    else:
+        with ZipFile(paket) as archiv:
+            eintraege = [
+                (info.filename, not info.is_dir(), info.external_attr >> 28 == 0xA)
+                for info in archiv.infolist()
+            ]
+
+    fehler = []
+    vorhanden = set()
+    gesehen = set()
+    for name, ist_datei, ist_link in eintraege:
+        name = name.removesuffix("/")
+        teile = name.split("/")
+        normalisiert = name.casefold()
+        if (
+            ist_link or any(teil in {"", ".", ".."} for teil in teile)
+            or "\\" in name or ":" in name or normalisiert in gesehen
+        ):
+            fehler.append(f"Unsicherer oder doppelter Pfad: {name}")
+        gesehen.add(normalisiert)
+        if normalisiert != CA_BUNDLE and any(GESPERRT.fullmatch(teil) for teil in teile):
+            fehler.append(f"Verbotener Eintrag: {name}")
+        if ist_datei:
+            vorhanden.add(name)
+            if name not in ERWARTET and teile[0] != "python":
+                fehler.append(f"Unerwartete Programmdatei: {name}")
+
+    fehler.extend(f"Fehlt: {name}" for name in sorted(ERWARTET - vorhanden))
+    return fehler
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("paket", type=Path)
+    args = parser.parse_args()
+    fehler = pruefe(args.paket)
+    if fehler:
+        parser.exit(1, "\n".join(fehler) + "\n")
+    print(f"Paketinhalt geprüft: {args.paket}")
+
+
+if __name__ == "__main__":
+    main()

@@ -2,7 +2,8 @@
 CWB - Code Workbench
 Waechter ueber der Zwischenablage.
 
-Sieht alle zwei Sekunden nach, ob in der Zwischenablage ein Text steht,
+Sieht unter Windows alle zwei Sekunden, unter Linux bei Qt-dataChanged nach,
+ob in der Zwischenablage ein Text steht,
 dessen erste Zeile eine der vier Markierungen ist (#code#, #run#, #admin#,
 #bild#). Nur dann wird der Text uebernommen und abgeschickt. #bild# braucht
 keinen Inhalt dahinter - die Markierung allein loest schon aus.
@@ -58,7 +59,7 @@ _CF_UNICODETEXT = 13
 
 
 def _text_liegt_an() -> bool:
-    """Fragt nur die Formatliste der Zwischenablage ab, ohne sie zu oeffnen.
+    """Prueft unter Qt die MIME-Daten, unter Windows nur die Formatliste.
 
     IsClipboardFormatAvailable() braucht laut MSDN keinen exklusiven
     Zugriff - anders als QClipboard.text(), das intern immer OleGetClipboard()
@@ -66,7 +67,11 @@ def _text_liegt_an() -> bool:
     ohne die Zwischenablage anzufassen, wenn dort zum Beispiel ein Bild
     liegt."""
     if sys.platform != "win32":
-        return True  # Formatpruefung gibt es nur unter Windows; Qt liest selbst
+        zwischenablage = QGuiApplication.clipboard()
+        if zwischenablage is None:
+            return False
+        formate = zwischenablage.mimeData()
+        return formate is not None and formate.hasText()
     try:
         pruefen = ctypes.windll.user32.IsClipboardFormatAvailable
         return bool(pruefen(_CF_UNICODETEXT) or pruefen(_CF_TEXT))
@@ -93,17 +98,41 @@ class Zwischenablagewaechter(QObject):
         # Fehler beim Lesen der Ablage nur einmal ins Log, nicht alle zwei
         # Sekunden erneut.
         self._lesefehler_gemeldet = False
-        self._uhr = QTimer(self)
-        self._uhr.setInterval(PRUEF_ABSTAND_MS)
-        self._uhr.timeout.connect(self._nachsehen)
+        self._zwischenablage = None
+        self._uhr = None
+        if sys.platform == "win32":
+            self._uhr = QTimer(self)
+            self._uhr.setInterval(PRUEF_ABSTAND_MS)
+            self._uhr.timeout.connect(self._nachsehen)
 
     def starten(self) -> None:
-        if not self._uhr.isActive():
-            self._uhr.start()
-            log.info("Zwischenablage-Wächter läuft, Abstand %d ms", PRUEF_ABSTAND_MS)
+        if sys.platform == "win32":
+            if not self._uhr.isActive():
+                self._uhr.start()
+                log.info("Zwischenablage-Wächter läuft, Abstand %d ms", PRUEF_ABSTAND_MS)
+            return
+        if self._zwischenablage is not None:
+            return
+        try:
+            zwischenablage = QGuiApplication.clipboard()
+            if zwischenablage is None:
+                log.warning("Zwischenablage nicht erreichbar")
+                return
+            zwischenablage.dataChanged.connect(self._nachsehen)
+            self._zwischenablage = zwischenablage
+        except Exception:  # noqa: BLE001
+            log.exception("Zwischenablage-Beobachtung nicht startbar")
+            return
+        log.info("Zwischenablage-Wächter läuft über Qt-dataChanged")
+        # Auch Text übernehmen, der vor dem Start oder während einer Pause kam.
+        self._nachsehen()
 
     def anhalten(self) -> None:
-        self._uhr.stop()
+        if self._uhr is not None:
+            self._uhr.stop()
+        if self._zwischenablage is not None:
+            self._zwischenablage.dataChanged.disconnect(self._nachsehen)
+            self._zwischenablage = None
         log.info("Zwischenablage-Wächter angehalten")
 
     def _eingeschaltet(self) -> bool:
@@ -117,12 +146,10 @@ class Zwischenablagewaechter(QObject):
         """Ein Blick in die Zwischenablage. Ohne Markierung endet er still."""
         if not self._eingeschaltet():
             return
-        if not _text_liegt_an():
-            # Kein Textformat gemeldet - liegt dort z.B. gerade ein Bild
-            # eines anderen Programms, wird die Zwischenablage in diesem
-            # Durchlauf gar nicht erst angefasst.
-            return
         try:
+            if not _text_liegt_an():
+                # Ohne Textformat keine Textabfrage (unter Windows kein OLE).
+                return
             zwischenablage = QGuiApplication.clipboard()
             text = zwischenablage.text()
         except Exception as fehler:  # noqa: BLE001
@@ -149,7 +176,7 @@ class Zwischenablagewaechter(QObject):
         log.info("Wächter: markierter Auftrag erkannt (%s), %d Zeichen", art, len(inhalt))
         # Erst die Zwischenablage leeren, dann ausfuehren: so kann derselbe
         # Text nicht ein zweites Mal auslösen, auch wenn der Auftrag laenger
-        # braucht als der naechste Blick des Timers.
+        # braucht als das naechste Signal oder der naechste Blick des Timers.
         try:
             zwischenablage.clear()
         except Exception as fehler:  # noqa: BLE001

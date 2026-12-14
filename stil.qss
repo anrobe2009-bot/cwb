@@ -37,12 +37,6 @@ QToolTip {
     background-color: #101216;
 }
 
-/* Rollbereich um die Arbeitsflaeche: rollt nur, wenn der Platz nicht reicht. */
-#arbeitsrolle {
-    background-color: #101216;
-    border: none;
-}
-
 /* --------------------------------------------------------------------
    Aktivitaetsanzeige: Balken oben.
    Die Farbe zeigt den Zustand, zusaetzlich zur Ansage.
@@ -66,6 +60,7 @@ QToolTip {
 #balken[zustand="netz"]        { background-color: #00d0ff; }  /* Cyan        */
 #balken[zustand="wartet"]      { background-color: #ff4fd8; }  /* Magenta     */
 #balken[zustand="wartet_kontingent"] { background-color: #5566ff; }  /* Indigo - Kontingent erschoepft */
+#balken[zustand="arbeitet"],
 #balken[zustand="fertig"]      { background-color: #ffffff; }  /* Weiss       */
 #balken[zustand="abgebrochen"] { background-color: #8892a4; }  /* Grau        */
 #balken[zustand="fehler"]      { background-color: #ff2d2d; }  /* Rot         */
@@ -175,6 +170,31 @@ QToolTip {
     border-radius: 6px;
 }
 
+/* Brücke: Zustand an Farbe UND Form (Symbol Haken/Kreuz setzt das Python):
+   an = gruen, aus = rot, "aus mit wartenden Aufträgen" = kräftig rot auf
+   dunkelroter Fläche, Not-Aus = orange. */
+#brueckenanzeige[bruecke_zustand="an"]      { border-color: #3f9b5a; color: #b9f0c6; }
+#brueckenanzeige[bruecke_zustand="aus"]     { border-color: #c04848; color: #ffb0b0; }
+#brueckenanzeige[bruecke_zustand="not_aus"] { border-color: #e0903a; color: #ffd9a8; }
+#brueckenanzeige[bruecke_zustand="warnung"] {
+    background-color: #8f1d1d;
+    border-color: #ff5a5a;
+    color: #ffffff;
+    font-weight: bold;
+}
+
+/* Rückfrage "Brücke wirklich ausschalten?" */
+#bruecke_frage_text { font-size: 20pt; font-weight: bold; }
+#bruecke_frage_nein, #bruecke_frage_ja {
+    font-size: 18pt;
+    padding: 0.6em 1.2em;
+    border: 3px solid #333a47;
+    border-radius: 8px;
+}
+#bruecke_frage_nein { background-color: #1d4a2c; color: #ffffff; border-color: #3f9b5a; }
+#bruecke_frage_ja   { background-color: #4a1d1d; color: #ffffff; border-color: #c04848; }
+#bruecke_frage_nein:focus, #bruecke_frage_ja:focus { border-color: #ffcc33; }
+
 /* Warteanzeige: wie viele Auftraege hinter dem laufenden stehen. Sie faellt
    durch warme Schrift auf, ohne zu schreien, und ist leer, solange keiner
    wartet. Breite und Hoehe legt das Python fest. */
@@ -186,6 +206,17 @@ QToolTip {
     padding: 0.25em 0.7em;
     border: 2px solid #333a47;
     border-radius: 6px;
+}
+
+/* Fokus der anklickbaren Statusfelder (per Tabulator erreichbar): goldener
+   Rand beziehungsweise goldene Flaeche, Kontrast zum Fenster ueber 12:1. */
+#warteanzeige:focus {
+    border: 2px solid #ffcc33;
+}
+
+#such_effizienz:focus {
+    background-color: #ffcc33;
+    color: #101216;
 }
 
 /* "Such-Effizienz" (Block C10): eine ruhige Kennzahl in der Kopfzeile, kein
@@ -228,18 +259,16 @@ QToolTip {
 }
 
 /* Reine Platzflaeche fuer den angedockten Waechter (core/fenster.py,
-   Werkbank._waechter_platzhalter_geometrie): quadratisch, genau so hoch
-   wie der Statusbalken (#balken, 64 px, wie dieser von der Stufe unabhaengig). Ruhiger Rahmen als Fallback, falls der
+   Werkbank._waechter_platzhalter_geometrie): quadratisch anhand der
+   Zeilenhoehe, kein fester Pixelwert. Ruhiger Rahmen als Fallback, falls der
    Waechter-Prozess (noch) nicht laeuft - sonst liegt seine Farbflaeche
    deckungsgleich darauf. */
 #waechter_platzhalter {
     background-color: #171b22;
     border: 2px solid #333a47;
-    border-radius: 6px;
-    min-width: 64px;
-    max-width: 64px;
-    min-height: 64px;
-    max-height: 64px;
+    border-radius: 50%;
+    min-width: 1.6em;
+    max-width: 1.6em;
 }
 
 #laeuft_anzeige,
@@ -311,7 +340,7 @@ QPushButton#kopieren:focus {
    fenster.py), das Eingabefeld bleibt flach bei rund anderthalb Zeilen.
    -------------------------------------------------------------------- */
 
-#verlauf, #terminal_verlauf, #eingabe {
+#verlauf, #eingabe {
     background-color: #0b0d10;
     color: #f2f4f8;
     font-family: "Consolas", "Courier New", monospace;
@@ -324,19 +353,10 @@ QPushButton#kopieren:focus {
 /* Ausgabefeld: ruhige dunkle Flaeche, deutlich abgesetzter Rahmen in der
    Farbe der Kopfzeile. Die Farben der einzelnen Textarten - Auftrag,
    Antwort, Rueckfrage - stehen in verlauf.css. */
-#verlauf, #terminal_verlauf {
+#verlauf {
     background-color: #080a0d;
     border: 3px solid #3c4657;
     padding: 14px;
-}
-
-/* Ueberschrift und Zustandsanzeige je Ausgabebereich ("Claude: ...",
-   "Terminal: ..."). */
-#bereichstitel {
-    color: #c7d0e0;
-    font-size: 13pt;
-    font-weight: bold;
-    padding: 2px 4px;
 }
 
 #eingabezeile {
@@ -350,7 +370,7 @@ QPushButton#kopieren:focus {
     max-height: 2.2em;
 }
 
-#verlauf:focus, #terminal_verlauf:focus, #eingabe:focus {
+#verlauf:focus, #eingabe:focus {
     border: 4px solid #ffcc33;
     background-color: #1a1f29;
 }
@@ -466,47 +486,6 @@ QPushButton#kopieren:focus {
 #kachel[farbe="7"] { background-color: #ffd6e0; }  /* Rosa     */
 #kachel[farbe="8"] { background-color: #eaffd6; }  /* Limette  */
 
-/* Kleine Kacheln ohne Zustand: alle gleich, ruhiges Blaugrau. Zustands-
-   kacheln behalten ihre Farben (Nummern, nurlesen); die grossen Kacheln
-   Orchestrator, Neu starten und Not-Aus haben eigene Farben. */
-#kachel[farbe="ruhig"] { background-color: #dfe4ee; }
-
-/* Grosse Kacheln der ersten Zeile: niedrig (Statusbalken 64 px plus ein
-   Drittel), Symbol und Text nebeneinander, Hoehe waechst mit dem Inhalt. */
-#kachel[groesse="gross"] {
-    min-height: 85px;
-    padding: 2px 4px;
-}
-
-#kachel[groesse="gross"] #kachelsymbol {
-    font-size: 20pt;
-    padding-right: 6px;
-}
-
-#kachel[groesse="gross"] #kacheltext {
-    font-size: 14pt;
-}
-
-/* Neu starten: helles Blau, dunkle Schrift (Kontrast ueber 12 zu 1). */
-#kachel[farbe="neustart"] {
-    background-color: #8fd0ff;
-    border: 3px solid #1b4f7a;
-}
-
-#kachel[farbe="neustart"]:hover {
-    background-color: #b5e0ff;
-    border: 3px solid #ffffff;
-}
-
-#kachel[farbe="neustart"]:pressed {
-    background-color: #5fb0ee;
-    border: 3px solid #ffffff;
-}
-
-#kachel[farbe="neustart"]:focus {
-    border: 4px solid #ffcc33;
-}
-
 /* Nur-Lesen-Kachel: solange nur gelesen wird, faellt sie mit Bernstein und
    kraeftigem Rand deutlich aus der Reihe. Steht sie auf "Lesen und
    Schreiben", traegt sie die gewoehnliche Fliederfarbe (farbe="4"). */
@@ -559,45 +538,9 @@ QPushButton#kopieren:focus {
     border: 4px solid #ffcc33;
 }
 
-/* Orchestrator-Kachel: kraeftiges Korallrosa, gehoert zu keiner Zustandsfarbe
-   (Balken und Orchestrator-Titel). Schrift dunkel, Kontrast rund 7 zu 1.
-   Etwas groesser als die uebrigen Kacheln. Dieselbe Farbe traegt der
-   Zurueck-Knopf in der Orchestrator-Ansicht. */
-
-#kachel[farbe="orchestrator"] {
-    background-color: #ff7fa8;
-    border: 3px solid #7a1f3d;
-}
-
-#kachel[farbe="orchestrator"] QLabel {
-    color: #101216;
-}
-
-#kachel[farbe="orchestrator"] #kachelsymbol {
-    font-size: 24pt;
-}
-
-#kachel[farbe="orchestrator"] #kacheltext {
-    font-size: 13pt;
-}
-
-#kachel[farbe="orchestrator"]:hover {
-    background-color: #ffa3c0;
-    border: 3px solid #ffffff;
-}
-
-#kachel[farbe="orchestrator"]:pressed {
-    background-color: #e0507f;
-    border: 3px solid #ffffff;
-}
-
-#kachel[farbe="orchestrator"]:focus {
-    border: 4px solid #ffcc33;
-}
-
 /* --------------------------------------------------------------------
-   Einstellungsseite (F12): fuenf Reiter Sprache, Toene, Verhalten, Skills,
-   Pfade. Je Reiter eine oder mehrere flache Karten in einem Rollbereich -
+   Einstellungsseite (F12): zehn Reiter von A bis Z (Freigaben, Kacheln, Leitstand,
+   Pfade, Projekte, Revolver, Skills, Sprache, Toene, Verhalten). Je Reiter eine oder mehrere flache Karten in einem Rollbereich -
    reicht die Fensterhoehe nicht, wird dort gerollt statt abgeschnitten.
    Schriftstufen: Seitentitel 24pt, Reiter 17pt, Gruppentitel 19pt,
    Fliesstext 17pt, Nebentext 14pt. Alle Abstaende sind Vielfache von 8px,
@@ -621,23 +564,24 @@ QPushButton#kopieren:focus {
     padding-bottom: 8px;
 }
 
-/* Reiterleiste: breite Schaltflaechen, der aktive Reiter deutlich abgesetzt.
-   Reicht die Breite nicht fuer alle Reiter, bricht `Reiterleiste`
-   (core/einstellungen.py) die Zeile um, statt Reiter seitlich zu
-   verstecken - deshalb keine feste Breite und kein Rollpfeil-Stil. */
+/* Reiterleiste: gleich breite Schaltflaechen in vollen Zeilen
+   (`Gleichraster`, core/einstellungen.py). Der Fokusrahmen sitzt nie um die
+   ganze Leiste, sondern nur um den aktiven Knopf (Eigenschaft
+   `leistenfokus`, gesetzt von `Reiterleiste`). Alle Knoepfe haben dieselben
+   Randstaerken, damit sich beim Wechsel nichts verschiebt; der aktive Reiter
+   erkennt man an Schrift (fett), Farbe und dem kraeftigen unteren Balken. */
 
-#reiterleiste:focus {
-    border: 4px solid #ffcc33;
-    border-radius: 10px;
+#reiterleiste {
+    border: none;
 }
 
 #reiterleiste QToolButton {
     background-color: #1a1d23;
     color: #d6dcea;
     font-size: 17pt;
-    padding: 12px 24px;
-    min-width: 6em;
-    border: 2px solid #333a47;
+    padding: 10px 6px;
+    border: 4px solid #333a47;
+    border-bottom: 8px solid #333a47;
     border-radius: 10px;
 }
 
@@ -650,7 +594,12 @@ QPushButton#kopieren:focus {
     background-color: #262c36;
     color: #ffcc33;
     font-weight: bold;
-    border: 2px solid #4a5160;
+    border-color: #4a5160;
+    border-bottom-color: #ffcc33;
+}
+
+#reiterleiste QToolButton[leistenfokus="true"]:checked {
+    border-color: #ffcc33;
 }
 
 #reiterstapel {
@@ -830,6 +779,15 @@ QCheckBox {
     font-size: 16pt;
     padding: 12px 6px;
     spacing: 14px;
+    border: 4px solid transparent;
+    border-radius: 5px;
+}
+
+QCheckBox QLabel#schaltertext, QRadioButton QLabel#schaltertext {
+    color: #ffffff;
+    font-size: 16pt;
+    background: transparent;
+    padding: 0;
 }
 
 QCheckBox::indicator {
@@ -847,7 +805,7 @@ QCheckBox::indicator:checked {
 }
 
 QCheckBox:focus {
-    border: 3px solid #ffcc33;
+    border: 4px solid #ffcc33;
     border-radius: 5px;
 }
 
@@ -859,6 +817,8 @@ QRadioButton {
     font-size: 16pt;
     padding: 12px 6px;
     spacing: 14px;
+    border: 4px solid transparent;
+    border-radius: 5px;
 }
 
 QRadioButton::indicator {
@@ -875,7 +835,7 @@ QRadioButton::indicator:checked {
 }
 
 QRadioButton:focus {
-    border: 3px solid #ffcc33;
+    border: 4px solid #ffcc33;
     border-radius: 5px;
 }
 
@@ -974,6 +934,19 @@ QLineEdit:focus, QComboBox:focus {
     border: 4px solid #ffcc33;
 }
 
+/* Zentrale Fokusregel fuer alles, was keinen eigenen Objektnamen hat (etwa
+   die Listen im Warteschlangen-Fenster und die Revolver-Liste): derselbe
+   Rahmen wie ueberall - 4 px Gold, innerhalb des Elements, nie um eine
+   Gruppe. Der Grundrand hat dieselbe Breite, damit nichts springt. */
+QListWidget, QPlainTextEdit, QTextEdit, QSpinBox {
+    border: 4px solid #333a47;
+    border-radius: 6px;
+}
+
+QListWidget:focus, QPlainTextEdit:focus, QTextEdit:focus, QSpinBox:focus {
+    border: 4px solid #ffcc33;
+}
+
 /* Sendeknopf neben dem Eingabefeld.
    Der Pfeil zeigt nach oben, wie in ueblichen Chatoberflaechen. Die Hoehe
    steht hier bewusst nicht: sie kommt aus der Zeile und damit aus dem
@@ -1004,251 +977,11 @@ QPushButton#senden:pressed {
 
 QPushButton#senden:focus {
     background-color: #33506e;
-    border: 5px solid #ffcc33;
+    border: 4px solid #ffcc33;
 }
 
 QPushButton#senden:disabled {
     background-color: #1a1d23;
     color: #6c7484;
     border: 3px solid #333a47;
-}
-
-/* --------------------------------------------------------------------
-   Orchestrator-Ansicht (core/orchestrator_ansicht.py, Strg+O, nur mit
-   Schalter "orchestrator"): gleiche Gestalt wie Claude-Verlauf und
-   Eingabefeld, eigene Namen, damit die normale Ansicht unberuehrt bleibt.
-   Der Titel traegt den Zustand als Farbe UND als Wort ("Orchestrator: ...").
-   -------------------------------------------------------------------- */
-
-#orch_ansicht {
-    background-color: #101216;
-}
-
-#orch_titel {
-    color: #101216;
-    background-color: #3fa9f5;
-    font-size: 17pt;
-    font-weight: bold;
-    padding: 0.3em 0.6em;
-    border-radius: 6px;
-}
-
-/* Orchestrator-Palette (bewusst anders als #balken oben): bereit blau,
-   liest lila, denkt/schreibt gelb, fertig gruen, Fehler rot, gestoppt grau.
-   Schrift ueberall dunkel (#101216): Kontrast 5,1 bis 13,3 zu 1 - auf Rot
-   waere Weiss mit 3,7 zu 1 zu schwach. */
-#orch_titel[zustand="liest"]    { background-color: #b08cff; }  /* Lila   */
-#orch_titel[zustand="denkt"]    { background-color: #ffd633; }  /* Gelb   */
-#orch_titel[zustand="wartet"]   { background-color: #ff4fd8; }  /* Magenta - Rueckfrage */
-#orch_titel[zustand="fertig"]   { background-color: #4dd964; }  /* Gruen  */
-#orch_titel[zustand="fehler"]   { background-color: #ff2d2d; }  /* Rot    */
-#orch_titel[zustand="gestoppt"] { background-color: #8892a4; }  /* Grau   */
-
-#orch_status {
-    color: #c7d0e0;
-    font-size: 13pt;
-    padding: 2px 4px;
-}
-
-#orch_kontingent {
-    color: #c7d0e0;
-    font-size: 13pt;
-    padding: 2px 4px;
-}
-
-#orch_verlauf, #orch_eingabe {
-    background-color: #080a0d;
-    color: #f2f4f8;
-    font-family: "Consolas", "Courier New", monospace;
-    font-size: 17pt;
-    padding: 14px;
-    border: 3px solid #3c4657;
-    border-radius: 6px;
-}
-
-#orch_eingabe {
-    background-color: #151922;
-    color: #ffffff;
-    padding: 0.2em 0.5em;
-    min-height: 1.5em;
-    max-height: 3.4em;
-}
-
-#orch_verlauf:focus, #orch_eingabe:focus {
-    border: 4px solid #ffcc33;
-    background-color: #1a1f29;
-}
-
-QPushButton#orch_senden, /* Diktat-Knopf: Zustand als Farbe und Wort. Bereit tuerkis, Aufnahme deutlich
-   rot, Erkennung gelb; Schrift dunkel (Kontrast ueber 5 zu 1). */
-QPushButton#orch_aufnahme {
-    color: #101216;
-    background-color: #00c2b2;
-    font-size: 20pt;
-    font-weight: bold;
-    border: 3px solid #4a5160;
-    border-radius: 10px;
-    padding: 0.05em 0.6em;
-}
-
-QPushButton#orch_aufnahme[zustand="aufnahme"] { background-color: #ff2d2d; }
-QPushButton#orch_aufnahme[zustand="erkennt"]  { background-color: #ffd633; }
-QPushButton#orch_aufnahme:hover { border: 3px solid #ffffff; }
-QPushButton#orch_aufnahme:focus { border: 3px solid #ffffff; }
-
-QPushButton#orch_stopp {
-    background-color: #262c36;
-    color: #ffffff;
-    font-weight: bold;
-    border: 3px solid #4a5160;
-    border-radius: 10px;
-    padding: 0.2em 0.8em;
-}
-
-/* Senden gruen, Stopp rot: an der Farbe zu unterscheiden. Schrift dunkel. */
-QPushButton#orch_senden {
-    background-color: #4dd964;
-    color: #101216;
-    font-size: 20pt;
-    min-width: 2em;
-    padding: 0.05em 0.6em;
-}
-
-QPushButton#orch_stopp {
-    background-color: #ff6b6b;
-    color: #101216;
-    font-size: 15pt;
-    padding: 0.05em 0.6em;
-}
-
-/* Bilder anhaengen und entfernen: Tuerkis, klein, flach. */
-QPushButton#orch_bild_weg {
-    background-color: #5fd0e0;
-    color: #101216;
-    font-size: 14pt;
-    font-weight: bold;
-    border: 3px solid #1b5f6b;
-    border-radius: 10px;
-    padding: 0.1em 0.7em;
-}
-
-QPushButton#orch_bild_weg:hover {
-    background-color: #8fe3ee;
-    border: 3px solid #ffffff;
-}
-
-QPushButton#orch_bild_weg:pressed {
-    background-color: #c4f3f8;
-    border: 3px solid #ffffff;
-}
-
-QPushButton#orch_bild_weg:focus {
-    border: 5px solid #ffcc33;
-}
-
-#orch_bildanzeige {
-    color: #c7d0e0;
-    font-size: 13pt;
-    padding: 2px 4px;
-}
-
-/* Neustart in der Orchestrator-Ansicht: dieselbe Farbe wie die grosse
-   Neustart-Kachel im Hauptfenster. */
-QPushButton#orch_neustart {
-    background-color: #8fd0ff;
-    color: #101216;
-    font-size: 17pt;
-    font-weight: bold;
-    border: 3px solid #1b4f7a;
-    border-radius: 10px;
-    padding: 0.3em 0.8em;
-}
-
-QPushButton#orch_neustart:hover {
-    background-color: #b5e0ff;
-    border: 3px solid #ffffff;
-}
-
-QPushButton#orch_neustart:pressed {
-    background-color: #5fb0ee;
-    border: 3px solid #ffffff;
-}
-
-QPushButton#orch_neustart:focus {
-    border: 5px solid #ffcc33;
-}
-
-/* Vorlesen: Orange, sonst nirgends in der Orchestrator-Ansicht. Dunkle Schrift,
-   Kontrast rund 8 zu 1. Gleiche Beschriftungsgroesse wie "Stopp"; die Breite
-   kommt nicht von hier, sondern aus der Schriftmetrik (orchestrator_ansicht.py,
-   _knopfbreite_angleichen): beide Knoepfe so breit wie die laengste Beschriftung. */
-QPushButton#orch_vorlesen {
-    background-color: #ff8c1a;
-    color: #101216;
-    font-size: 17pt;
-    font-weight: bold;
-    border: 3px solid #4a5160;
-    border-radius: 10px;
-    padding: 0.2em 0.8em;
-}
-
-QPushButton#orch_vorlesen:hover {
-    background-color: #ffa64d;
-    border: 3px solid #ffffff;
-}
-
-QPushButton#orch_vorlesen:pressed {
-    background-color: #ffd9b0;
-    border: 3px solid #ffffff;
-}
-
-QPushButton#orch_vorlesen:focus {
-    background-color: #ffa64d;
-    border: 5px solid #ffffff;
-}
-
-QPushButton#orch_senden:hover {
-    background-color: #7df08f;
-    border: 3px solid #ffffff;
-}
-
-QPushButton#orch_stopp:hover {
-    background-color: #ff9a9a;
-    border: 3px solid #ffffff;
-}
-
-QPushButton#orch_senden:pressed, QPushButton#orch_stopp:pressed {
-    background-color: #ffcc33;
-    color: #101216;
-    border: 3px solid #ffffff;
-}
-
-QPushButton#orch_senden:focus, QPushButton#orch_stopp:focus {
-    border: 5px solid #ffcc33;
-}
-
-/* Zurueck zu Claude Code (Orchestrator-Ansicht): gleiche Korallrosa-Farbe wie
-   die Orchestrator-Kachel im Hauptfenster, ueber die ganze Breite. */
-QPushButton#orch_zurueck {
-    background-color: #ff7fa8;
-    color: #101216;
-    font-size: 17pt;
-    font-weight: bold;
-    border: 3px solid #7a1f3d;
-    border-radius: 10px;
-    padding: 0.3em 0.8em;
-}
-
-QPushButton#orch_zurueck:hover {
-    background-color: #ffa3c0;
-    border: 3px solid #ffffff;
-}
-
-QPushButton#orch_zurueck:pressed {
-    background-color: #e0507f;
-    border: 3px solid #ffffff;
-}
-
-QPushButton#orch_zurueck:focus {
-    border: 5px solid #ffcc33;
 }

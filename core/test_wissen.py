@@ -26,6 +26,9 @@ class CodeIndexSuchenTest(unittest.TestCase):
         # cli.py existiert im echten Projekt - fuer die Tests reicht die
         # Pruefung "Datei vorhanden" auf die echte Datei, der eigentliche
         # Aufruf wird unten mit subprocess.Popen gemockt.
+        pruefung = patch("importlib.util.find_spec", return_value=True)
+        pruefung.start()
+        self.addCleanup(pruefung.stop)
         self.projekt = Path(wissen.INDEX_ORDNER).parent
 
     def test_erfolg_liefert_formatierte_zeilen(self):

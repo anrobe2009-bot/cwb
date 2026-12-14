@@ -33,6 +33,9 @@ def _drucken(zeile: str) -> None:
 
 
 def main() -> None:
+    if sys.platform == "win32":
+        _drucken("Unter Windows ist der Code-Index ausgeschaltet. Die Textsuche steht zur Verfügung.")
+        return
     parser = argparse.ArgumentParser(description="Code-Index fuer einen Projektordner (ChromaDB, lokal)")
     parser.add_argument("projektpfad", help="Absoluter Pfad des Projekts")
     parser.add_argument("--status", action="store_true", help="Nur Chunk-Zahl anzeigen, nicht indizieren")

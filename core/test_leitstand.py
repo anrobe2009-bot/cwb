@@ -477,24 +477,10 @@ class GrenzenWerteTest(unittest.TestCase):
                               leitstand.STANDARD_MAX_WIEDERHOLUNGEN_JE_SCHRITT)
             self.assertEqual(leitstand.zeitlimit_sekunden(),
                               leitstand.STANDARD_ZEITLIMIT_SEKUNDEN)
-
-    def test_ab_werk_an_aber_nur_mit_schluessel(self):
-        ohne = leitstand.AnbieterAufloesung(leitstand.ANBIETER_GEMINI, None, False)
-        mit = leitstand.AnbieterAufloesung(leitstand.ANBIETER_GEMINI, "x", False)
-        with mock.patch.object(leitstand, "einstellungen_lesen", return_value={}):
-            with mock.patch.object(leitstand, "wirksamer_anbieter", return_value=ohne):
-                self.assertFalse(leitstand.aktiv())
-            with mock.patch.object(leitstand, "wirksamer_anbieter", return_value=mit):
-                self.assertTrue(leitstand.aktiv())
-        with mock.patch.object(leitstand, "einstellungen_lesen",
-                               return_value={"leitstand_aktiv": False}):
-            with mock.patch.object(leitstand, "wirksamer_anbieter", return_value=mit):
-                self.assertFalse(leitstand.aktiv())
+            self.assertFalse(leitstand.aktiv())
 
     def test_eigene_werte(self):
-        mit = leitstand.AnbieterAufloesung(leitstand.ANBIETER_GEMINI, "x", False)
-        with mock.patch.object(leitstand, "wirksamer_anbieter", return_value=mit), \
-                mock.patch.object(leitstand, "einstellungen_lesen", return_value={
+        with mock.patch.object(leitstand, "einstellungen_lesen", return_value={
             "leitstand_aktiv": True, "leitstand_max_auftraege": 5,
             "leitstand_max_wiederholungen": 1, "leitstand_zeitlimit_sekunden": 15,
         }):

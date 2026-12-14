@@ -32,9 +32,7 @@ try:
         einstellungen_schreiben,
         log_einrichten,
     )
-    from . import darstellung
 except ImportError:
-    import darstellung
     from pfade import (
         CWB_WURZEL,
         EINSTELLUNGEN_DATEI,
@@ -78,47 +76,13 @@ _stil_zeitgeber: QTimer | None = None
 _stil_wird_angewandt = False
 
 
-_STIL_KOMMENTAR = re.compile(r"/\*.*?\*/", re.DOTALL)
-_STIL_REGEL = re.compile(r"([^{}]+)\{([^{}]*)\}")
-_STIL_EM = re.compile(r"(\d+(?:\.\d+)?)em")
-
-
 def _stil_skaliert(text: str, faktor: float) -> str:
-    """Multipliziert jede Mass-Angabe: Fensterfaktor mal Darstellungsstufe
-    (core/darstellung.py). Regeln der Ausnahmen folgen nur dem Fensterfaktor."""
-    stufe = darstellung.stil_faktor()
+    def ersetzen(treffer: re.Match) -> str:
+        wert = max(1.0, float(treffer.group(1)) * faktor)
+        einheit = treffer.group(2)
+        return f"{wert:.1f}{einheit}" if einheit == "pt" else f"{round(wert)}{einheit}"
 
-    def ersetzen_mit(f: float):
-        def ersetzen(treffer: re.Match) -> str:
-            wert = max(1.0, float(treffer.group(1)) * f)
-            einheit = treffer.group(2)
-            return f"{wert:.1f}{einheit}" if einheit == "pt" else f"{round(wert)}{einheit}"
-        return ersetzen
-
-    def regel(treffer: re.Match) -> str:
-        rumpf = treffer.group(2)
-        if darstellung.ist_ausnahme(treffer.group(1)):
-            f = faktor
-            if "font-size" not in rumpf:
-                # em folgt der Schrift des Widgets und damit der Stufe; fuer
-                # Ausnahmen wird das ausgeglichen, sie bleiben gleich gross.
-                rumpf = _STIL_EM.sub(
-                    lambda m: f"{float(m.group(1)) / stufe:.3f}em", rumpf)
-        else:
-            f = faktor * stufe
-        return (treffer.group(1) + "{"
-                + _STIL_MASS_MUSTER.sub(ersetzen_mit(f), rumpf) + "}")
-
-    return _STIL_REGEL.sub(regel, _STIL_KOMMENTAR.sub("", text))
-
-
-def stil_stufe_geaendert() -> None:
-    """Wendet das Stilblatt mit der zuletzt benutzten Fenstergroesse neu an,
-    nachdem sich die Darstellungsstufe geaendert hat."""
-    global _letzter_faktor
-    faktor = _letzter_faktor if _letzter_faktor is not None else 1.0
-    _letzter_faktor = None
-    stil_anwenden(faktor)
+    return _STIL_MASS_MUSTER.sub(ersetzen, text)
 
 
 def stil_laden(anwendung: QApplication) -> None:
@@ -292,6 +256,8 @@ def tagesverbrauch_erhoehen(anzahl: int) -> int:
 SUCHE_SCHLUESSEL = "suche_gespart"
 SUCHE_VERLAUF_LAENGE = 15
 SUCHE_MINDEST_AUFTRAEGE = 5
+# Geschätzte Token pro Lesezugriff, ohne Messung.
+TOKEN_PRO_LESEZUGRIFF = 1500
 
 
 def suche_grundwert_lesen() -> float | None:
@@ -373,6 +339,34 @@ def such_effizienz_prozent() -> int | None:
     return round(grundwert / aktuell * 100)
 
 
+def such_effizienz_details() -> dict:
+    """Schätzt die Ersparnis anhand der positiven Werte im Suchverlauf."""
+    grundwert = suche_grundwert_lesen()
+    verlauf = [wert for wert in suche_verlauf_lesen() if wert > 0]
+    auftraege = len(verlauf)
+    schnitt = sum(verlauf) / auftraege if auftraege else None
+    gespart_zugriffe = 0
+    if grundwert is not None and schnitt is not None:
+        gespart_zugriffe = round(max(0, grundwert - schnitt) * auftraege)
+
+    text_kurz = "Such-Effizienz: –"
+    if grundwert is not None and auftraege >= SUCHE_MINDEST_AUFTRAEGE:
+        text_kurz = f"Such-Effizienz: gespart ca. {gespart_zugriffe} Zugriffe"
+
+    return {
+        "auftraege": auftraege,
+        "grundwert": grundwert,
+        "schnitt": schnitt,
+        "gespart_zugriffe": gespart_zugriffe,
+        "gespart_tokens": gespart_zugriffe * TOKEN_PRO_LESEZUGRIFF,
+        "text_kurz": text_kurz,
+        "hinweis": (
+            "Die Ersparnis ist eine Schätzung auf Basis des Grundwerts "
+            "als Messlatte für die Suche ohne Chroma-Index und Memory Hub."
+        ),
+    }
+
+
 # ---------------------------------------------------------------------------
 # Kontingent-Pause (Max-Abo): das Agent-SDK meldet ein erschoepftes
 # Kontingent ueber eine RateLimitEvent-Nachricht mit status="rejected"
@@ -386,7 +380,7 @@ def such_effizienz_prozent() -> int | None:
 
 KONTINGENT_WOCHENGRENZE_SEKUNDEN = 12 * 3600
 KONTINGENT_NACHSCHLAG_SEKUNDEN = 2 * 60
-KONTINGENT_UNBEKANNT_WARTE_SEKUNDEN = 15 * 60
+KONTINGENT_UNBEKANNT_WARTE_SEKUNDEN = 10 * 60
 
 
 def kontingent_entscheidung(resets_at: int | float | None, jetzt: datetime) -> dict:
@@ -426,8 +420,8 @@ def kontingent_entscheidung(resets_at: int | float | None, jetzt: datetime) -> d
         status = f"Wartet auf Kontingent, weiter um {warte_bis:%H:%M} Uhr."
     else:
         warte_bis = jetzt + timedelta(seconds=KONTINGENT_UNBEKANNT_WARTE_SEKUNDEN)
-        ansage = "Kontingent erschöpft, ich versuche es alle 15 Minuten."
-        status = "Wartet auf Kontingent, nächster Versuch in 15 Minuten."
+        ansage = "Kontingent erschöpft, ich versuche es alle 10 Minuten."
+        status = "Wartet auf Kontingent, nächster Versuch in 10 Minuten."
 
     return {
         "wochenlimit": False,
@@ -448,7 +442,7 @@ def auftrags_kennung(block_nummer: int | None, quelle: str, zeit: datetime,
                       projekt: str | None = None) -> str:
     """Baut die Kurzkennung eines Auftrags: die Blocknummer aus der zweiten
     Zeile ("Block N" bzw. "# Block N" bei #RUN#/#ADMIN#, core/bloecke.py),
-    weil der Chat sie dem Nutzer nennt - ohne Blocknummer (z.B. eine eigene
+    weil der Chat sie nennt - ohne Blocknummer (z.B. eine eigene
     Eingabe ins Feld ohne "Block N"-Zeile) `quelle` ("Eingabe",
     "Zwischenablage", "Eingang" oder "Brücke") und Uhrzeit, z.B.
     "Eingabe 16:58". `projekt` steht nur davor, wenn der Auftrag zu einem
@@ -577,39 +571,15 @@ _QT_SCHWEREGRAD = {
 }
 
 
-# Qt 6.12 (AT-SPI-Anschluss, QAccessibleTextWidget::text): bei JEDER Textaenderung
-# in einem QTextEdit fragt der Bruecken-Code den Text bis zur Endposition
-# characterCount() ab - die ist um eins zu gross (gueltig ist hoechstens
-# characterCount() - 1), QTextCursor::setPosition meldet "out of range" und
-# kuerzt selbst. Gelesen wird der Text trotzdem richtig. Nachgestellt mit
-# einem blanken QTextEdit ohne CWB-Code; die Ursache liegt in Qt, nicht im
-# Ausgabefeld. Die Meldung wird deshalb nur einmal je Lauf als Warnung
-# geschrieben und danach gezaehlt, statt das Log zu fluten.
-_QT_ATSPI_ENDPOSITION = re.compile(r"QTextCursor::setPosition: Position '\d+' out of range")
-_qt_atspi_zaehler = 0
-
-
-def qt_atspi_meldungen_gezaehlt() -> int:
-    return _qt_atspi_zaehler
-
-
 def qt_meldung_behandeln(typ, kontext, nachricht: str) -> None:
     """Letztes Netz fuer Meldungen, die Qt selbst erzeugt (qWarning/qCritical/
     qFatal aus der C++-Seite, z.B. "QObject::startTimer: Timers can only be
     used with threads started with QThread") - ohne eigenen Handler gehen sie
     nach stderr, das unter pythonw.exe ins Nichts fuehrt. Gerade ein
     qFatal() ruft diesen Handler noch VOR dem harten Abbruch auf - genau der
-    stille Absturz ohne jeden Traceback, den der Nutzer nicht lesen kann, bekommt
+    stille Absturz ohne jeden Traceback, den man nicht lesen kann, bekommt
     dadurch wenigstens eine Zeile im Log. Wird in main() als
     qInstallMessageHandler gesetzt."""
-    global _qt_atspi_zaehler
-    if _QT_ATSPI_ENDPOSITION.fullmatch(nachricht):
-        _qt_atspi_zaehler += 1
-        if _qt_atspi_zaehler == 1:
-            log.warning("Qt-Meldung: %s - bekannter Qt-6.12-Fehler im AT-SPI-Anschluss "
-                        "(Endposition um eins zu gross, harmlos); weitere gleiche Meldungen "
-                        "werden nur gezaehlt", nachricht)
-        return
     log.log(_QT_SCHWEREGRAD.get(typ, logging.WARNING), "Qt-Meldung: %s", nachricht)
 
 
