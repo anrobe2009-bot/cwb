@@ -19,13 +19,11 @@ Format `Hauptversion.Nebenversion.Fehlerbehebung`, z. B. `1.2.3`:
 - **fenster.py** — Hauptfenster (`Werkbank`), Aktivitätsbalken und `main()`.
   Gestaltung ausschließlich in `stil.qss`.
 - **datenordner.py** — reines Python ohne Qt und ohne Log-Einrichtung beim
-  Laden: kennt `%LOCALAPPDATA%\CWB`, wo Gedächtnis (`memory_hub/memory.db`)
-  und Code-Index (`index/chroma_db`, `index/manifeste`, `index/.sperre`)
-  liegen, damit sie jeden Programmwechsel überleben. `daten_umziehen()` holt
+  Laden: kennt `%LOCALAPPDATA%\CWB`, wo die Daten liegen, damit sie
+  jeden Programmwechsel überleben. `daten_umziehen()` holt
   alte Bestände aus dem Programmordner einmalig herüber (SQLite-Backup-API,
   Nachtrag fehlender Einträge, Ordner per Umbenennen) und wird von
-  `pfade.py`, `memory_hub/memory_db.py` und `index/indexer.py` beim Laden
-  aufgerufen — die beiden MCP-Server laufen auch ohne CWB. `erstuebernahme()`
+  `pfade.py` beim Laden aufgerufen; alte Datenbanken bleiben erhalten. `erstuebernahme()`
   (aus `fenster.main()`) ist der Gegenfall: startet eine installierte Fassung
   mit leerem Datenordner, kopiert sie einmalig Gedächtnis, Index und
   `einstellungen.json` aus einer älteren Datenhaltung auf demselben Rechner
@@ -69,55 +67,12 @@ Format `Hauptversion.Nebenversion.Fehlerbehebung`, z. B. `1.2.3`:
   Shell-Befehle in frei / rückfragepflichtig / verboten. `Wache` bündelt beides.
 - **sprache.py** — Signaltöne und Meldungen an den Screenreader (Barrierefreiheits-
   Ereignis). CWB spricht nicht selbst, kein TTS-Aufruf.
-- **wissen.py** — Projektgedächtnis: liest die `CLAUDE.md` des Projekts als
-  Grundlage und, falls vorhanden, Notizdateien im Projektordner. Liest zusätzlich
-  Einträge aus dem projektübergreifenden Memory Hub (`memory_hub/memory.db`,
-  `pfade.HUB_DATENBANK`), aber nur die des aktuellen Projekts bzw. `global` —
-  direkt per SQLite, ohne Umweg über den MCP-Server.
-
-## Dateien in index/
-
-Code-Index: lokale semantische Codesuche über alle Projekte, die du je
-in CWB öffnest — kein API-Schlüssel, rechnet mit `all-MiniLM-L6-v2`. Keine
-feste Projektliste: jeder Ordner, den CWB öffnet, wird zu einem Eintrag.
-
-- **indexer.py** — Chunking, Einbettung, ChromaDB-Anbindung (`chroma_db/`,
-  eine Sammlung pro Projekt-Pfad-Hash), Datei-Stat-Manifest (`manifeste/`)
-  für die Änderungserkennung, Schreibsperre (`.sperre`) gegen gleichzeitige
-  Läufe. Alle drei liegen unter `%LOCALAPPDATA%\CWB\index\`
-  (`core/datenordner.py`), nicht im Programmordner. `index_aktualisieren()` ist der einzige Indizier-Weg, für den
-  ersten Lauf genauso wie für spätere.
-- **cli.py** — Kommandozeile, ein Projektordner pro Aufruf; `sitzung.py`
-  ruft das bei jedem Projektwechsel auf.
-- **mcp_server.py** — MCP-Server (stdio), Werkzeug `code_suchen`.
-  Läuft als eigener, in `~/.claude.json` registrierter Prozess; das
-  Projekt erkennt er über sein eigenes Arbeitsverzeichnis, das CWB beim
-  Verbindungsaufbau setzt (`core/sitzung.py`, `ClaudeAgentOptions.cwd`).
-  Die Registrierung selbst ist Rechner-Sache, nicht Teil von CWB.
-
-## Dateien in memory_hub/
-
-Projektübergreifendes Gedächtnis, MCP-Server `memory-hub`. Der Code liegt
-hier, die Datenbank unter `%LOCALAPPDATA%\CWB\memory_hub\memory.db`
-(`pfade.HUB_DATENBANK`, `core/datenordner.py`) — anders als beim
-Code-Index braucht `core/wissen.py` (`HubLeser`) hier keinen eigenen
-MCP-Aufruf, sondern liest `memory.db` direkt per SQLite mit.
-
-- **memory_db.py** — Schema (`CREATE TABLE IF NOT EXISTS`, legt die
-  Datenbank beim ersten Aufruf selbst an), Lesen/Schreiben/Suche/FTS5,
-  Projektverwaltung. `DB_PATH` kommt aus `core/datenordner.py`; neben der
-  Datei liegt nur noch das Log.
-- **memory_mcp.py** — MCP-Server (stdio), Werkzeuge `memory_search`,
-  `memory_add`, `memory_list`, `memory_forget`, `memory_projects`,
-  `memory_aufraeumen`.
-- **aufraeumen.py** — Aufräummodus fürs Tagesende, pro Projekt: findet
-  inhaltsleere Einträge (Meldungen übers Schreiben), Doppelungen (der
-  ausführlichere bleibt), erledigte `[OFFEN]`-Vermerke (werden zu
-  `[ERLEDIGT datum]`) und überholte Einträge (nur Hinweis). `analysieren()`
-  ändert nichts und liefert einen Bericht zum Vorlesen; `ausfuehren()` setzt
-  nur ausdrücklich genannte Nummern um und legt Gelöschtes vorher in
-  `aufraeum_papierkorb.jsonl` neben der Datenbank ab (`wiederherstellen()`).
-  Angeheftete Einträge werden nie angefasst. Auch als Kommandozeile nutzbar.
+- **stammwissen.py** — Wissen außerhalb der Projekte, im Datenordner unter
+  `stammwissen/`: `stamm.md` (gilt überall, je Ast eine Zeile), `ast/<projekt>.md`
+  (vier feste Abschnitte, höchstens 4000 Zeichen) und `verlauf/<projekt>.md` (nur
+  angehängt, nie geladen). Jeder Ausführer bekommt Stamm und Ast vor dem Auftrag
+  und liefert am Ende einen Block `<cwb-wissen>`, den CWB übernimmt und ausblendet.
+  Schlüssel und Passwörter werden gefiltert.
 
 Einstiegspunkt ist `fenster.main()`.
 

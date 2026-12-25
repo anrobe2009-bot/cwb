@@ -22,12 +22,12 @@ windows = unittest.skipUnless(sys.platform == "win32", "Windows-Start")
 
 
 def sitzung_laden():
-    # Originaldefinitionen ausfuehren, ohne beim Import Datenumzug, Qt oder
-    # Memory Hub zu starten. Kein Ersatzcode fuer die gepruefte Startlogik.
+    # Originaldefinitionen ausfuehren, ohne beim Import Datenumzug, Qt
+    # zu starten. Kein Ersatzcode fuer die gepruefte Startlogik.
     quelle = Path(__file__).with_name("sitzung.py").read_text(encoding="utf-8")
     baum = ast.parse(quelle)
     funktionen = {"_unterdruecke_konsolenfenster", "_cli_startoptionen"}
-    methoden = {"_einstellungen", "_code_index_anstossen", "_klient_verbinden", "verbinden", "schaerfen"}
+    methoden = {"_einstellungen", "_klient_verbinden", "verbinden", "schaerfen"}
     methoden.update({"_ausserhalb_freigegeben", "_werkzeug_hook", "_schwaerzen", "_antwortstrom"})
     knoten = []
     for knoten_original in baum.body:
@@ -53,14 +53,14 @@ def sitzung_laden():
         "ClaudeAgentOptions": lambda **werte: SimpleNamespace(**werte),
         "ClaudeSDKClient": Mock(), "Fehlerstrom": Mock(),
         "PermissionResultDeny": Mock(), "freigaben_lesen": lambda: [],
-        "_memory_hub_server": lambda: None, "SYSTEM_ZUSATZ": "",
+        "SYSTEM_ZUSATZ": "",
+        "stammwissen": SimpleNamespace(ordner=lambda: Path("/nicht/vorhanden"),
+                                       einrichten=Mock(), liegt_im_wissen=lambda *_: False),
         "HINTERGRUND_WERKZEUGE_GESPERRT": [], "NACHRICHT_MAX_BYTES": 1024,
-        "INDEX_ORDNER": Path(__file__).parent,
         "revolver": revolver, "einstellungen_lesen": Mock(return_value={}),
         "claude_limits": SimpleNamespace(
             reserve_freigabe=Mock(return_value=(True, "", ()))),
         "auftragsmarkierung": hintergrund.auftragsmarkierung,
-        "importlib": SimpleNamespace(util=SimpleNamespace(find_spec=Mock(return_value=object()))),
         "Zustand": SimpleNamespace(DENKT="denkt", SCHAERFT="schaerft"),
     }
     exec(compile(ast.Module(body=knoten, type_ignores=[]), "sitzung.py", "exec",
@@ -75,7 +75,6 @@ def instanz_erzeugen(sitzung):
     objekt.fehlerstrom = Mock()
     objekt._darf_werkzeug = Mock()
     objekt._melde = Mock()
-    objekt._code_index_warten = Mock()
     objekt.klient = None
     objekt._werkzeuge = auftragswerkzeuge.Werkzeugzettel(auftragswerkzeuge.STANDARD, "eng")
     objekt._auftragsnummer = None
@@ -174,24 +173,6 @@ class SitzungsStartTests(unittest.TestCase):
         self.assertIsNone(self.instanz.klient)
         self.instanz.fehlerstrom.protokollieren.assert_called_once_with("Verbindung gescheitert")
 
-    @linux
-    def test_linux_index_ohne_creationflags(self):
-        with patch.object(Path, "is_file", return_value=True):
-            with patch.object(subprocess, "Popen") as starten:
-                self.instanz._code_index_anstossen()
-        starten.assert_called_once()
-        self.assertNotIn("creationflags", starten.call_args.kwargs)
-        self.sitzung.threading.Thread.return_value.start.assert_called_once()
-
-    @linux
-    def test_linux_index_startfehler(self):
-        with patch.object(Path, "is_file", return_value=True):
-            with patch.object(subprocess, "Popen", side_effect=OSError("nicht erreichbar")):
-                with self.assertLogs(log, level="WARNING") as ausgabe:
-                    self.instanz._code_index_anstossen()
-        self.assertIn("Code-Index nicht gestartet", " ".join(ausgabe.output))
-        self.sitzung.threading.Thread.assert_not_called()
-
     @windows
     def test_windows_patch_flag_und_einmaligkeit(self):
         with patch.object(subprocess.Popen, "__init__", Mock()) as original:
@@ -208,13 +189,6 @@ class SitzungsStartTests(unittest.TestCase):
             with patch.object(shutil, "which", return_value=None), patch.object(Path, "is_file", return_value=True):
                 pfad = str(Path("Profil Test/.local/bin/claude.exe"))
                 self.assertEqual(self.sitzung._cli_startoptionen(), {"cli_path": pfad})
-
-    @windows
-    def test_windows_index_mit_creationflags(self):
-        with patch.object(Path, "is_file", return_value=True):
-            with patch.object(subprocess, "Popen") as starten:
-                self.instanz._code_index_anstossen()
-        self.assertEqual(starten.call_args.kwargs["creationflags"], subprocess.CREATE_NO_WINDOW)
 
 
 if __name__ == "__main__":

@@ -423,6 +423,24 @@ def naechste_fremde_projekt_datei(projekt_name: str) -> str | None:
     return None
 
 
+def unbekannte_beiseitelegen(ziel: str) -> int:
+    """Verschiebt alle wartenden Dateien fuer das unbekannte Projekt `ziel`
+    nach abgelehnt/, damit sie die anderen nicht aufhalten. Gibt ihre Zahl
+    zurueck."""
+    sicherstellen()
+    anzahl = 0
+    for pfad in wartende_dateien():
+        try:
+            daten = _daten_lesen(pfad)
+        except (OSError, ValueError, EingangsFehler):
+            continue
+        if not projekt_gleichwertig(str(daten.get("projekt", "")), ziel):
+            continue
+        if _verschieben(pfad, abgelehnt_ordner(), f"Unbekanntes Projekt: {ziel}") is not None:
+            anzahl += 1
+    return anzahl
+
+
 def wartende_dateien() -> list[Path]:
     """Alle *.json direkt im Eingangsordner, älteste zuerst - so holt ein
     nachts liegen gebliebener Stapel seine Reihenfolge nicht durcheinander."""

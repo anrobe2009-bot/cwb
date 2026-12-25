@@ -106,14 +106,6 @@ class SchalterChip(QPushButton):
         self.setCursor(Qt.PointingHandCursor)
         self.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
 
-    def keyPressEvent(self, ereignis) -> None:
-        if ereignis.key() in (Qt.Key_Return, Qt.Key_Enter):
-            if not ereignis.isAutoRepeat():
-                self.click()
-            ereignis.accept()
-            return
-        super().keyPressEvent(ereignis)
-
 
 def _zustandssymbol(widget, ok: bool) -> QIcon:
     """Haken (ok) oder Kreuz als Symbol neben dem Text - die Form, damit der

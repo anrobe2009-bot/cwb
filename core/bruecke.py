@@ -38,11 +38,13 @@ import requests
 from PySide6.QtCore import QThread, Signal
 
 try:
-    from . import eingangsordner, rollen
+    from . import chat_notizen, eingangsordner, rollen, wissen_senden
     from .pfade import BRUECKE_ZUGANG_DATEI, einstellungen_lesen, log_einrichten
 except ImportError:
+    import chat_notizen
     import eingangsordner
     import rollen
+    import wissen_senden
     from pfade import BRUECKE_ZUGANG_DATEI, einstellungen_lesen, log_einrichten
 
 log_einrichten()
@@ -207,6 +209,7 @@ class BrueckenFaden(QThread):
     (core/fenster.py) - dieses Modul kennt sonst kein fenster.py."""
 
     nicht_erreichbar = Signal()
+    hinweis = Signal(str)
 
     def __init__(self, markierung_erkennen, eltern=None, *, rollenprojekt=None):
         super().__init__(eltern)
@@ -220,6 +223,48 @@ class BrueckenFaden(QThread):
         # Ablage, wenn der Server denselben Auftrag erneut ausliefert, weil
         # die Quittung nicht ankam (Netzfehler zwischen Ablage und Quittung).
         self._abgelegt: set[int] = set()
+        self._naechste_notizen = 0.0
+        self._naechstes_senden = 0.0
+
+    def _notizen_holen(self) -> None:
+        """Chat-Notizen beim Start und dann alle paar Minuten; stört die Brücke nie."""
+        if time.monotonic() < self._naechste_notizen:
+            return
+        self._naechste_notizen = time.monotonic() + chat_notizen.ABSTAND_SEKUNDEN
+        try:
+            wert = einstellungen_lesen().get(chat_notizen.SCHLUESSEL)
+            if not (chat_notizen.STANDARD if wert is None else bool(wert)):
+                return
+            zugang = zugangsdaten_lesen()
+            if zugang is not None:
+                chat_notizen.abholen(
+                    [basis + "/mcp" for basis in _basis_urls(zugang.connector_url)])
+        except chat_notizen.NotizFehler as fehler:
+            log.info("Chat-Notizen nicht abgeholt: %s", fehler)
+        except Exception as fehler:  # noqa: BLE001 - nur die Klasse, die Adresse ist geheim
+            log.error("Chat-Notizen nicht abgeholt: %s", type(fehler).__name__)
+
+    def _wissen_senden(self) -> None:
+        """Geändertes Stammwissen an den Chat; stört die Brücke nie."""
+        if time.monotonic() < self._naechstes_senden:
+            return
+        self._naechstes_senden = time.monotonic() + wissen_senden.ABSTAND_SEKUNDEN
+        try:
+            wert = einstellungen_lesen().get(wissen_senden.SCHLUESSEL)
+            if not (wissen_senden.STANDARD if wert is None else bool(wert)):
+                return
+            zugang = zugangsdaten_lesen()
+            if zugang is None:
+                return
+            meldung = wissen_senden.abgleichen(
+                lambda daten: _anfrage("POST", "/protokoll", zugang, json=daten).json(),
+                lambda: self._laeuft)
+            if meldung:
+                self.hinweis.emit(meldung)
+        except BrueckenFehler as fehler:
+            log.info("Stammwissen nicht gesendet: %s", fehler)
+        except Exception as fehler:  # noqa: BLE001 - nur die Klasse, die Adresse ist geheim
+            log.error("Stammwissen nicht gesendet: %s", type(fehler).__name__)
 
     def anhalten(self) -> None:
         self._laeuft = False
@@ -240,6 +285,8 @@ class BrueckenFaden(QThread):
                 self._einen_durchlauf()
                 self._letzter_erfolg = time.monotonic()
                 self._ausfall_gemeldet = False
+                self._notizen_holen()
+                self._wissen_senden()
             except BrueckenFehler:
                 self._fehler_merken()
             except Exception:  # noqa: BLE001

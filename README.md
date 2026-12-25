@@ -1,4 +1,4 @@
-# CWB 1.19.1
+# CWB 1.19.2
 
 CWB ist eine per Tastatur bedienbare grafische Werkbank für Claude Code, gemacht für die Nutzung mit Screenreader (NVDA, Orca).
 
@@ -29,9 +29,8 @@ Screenshot-Tasten. Ein leerer Tastenwert deaktiviert die jeweilige Belegung.
 Beim ersten Start wählst du dein Claude-Abo oder deinen API-Schlüssel.
 Danach wählst du ein Projekt. Escape verschiebt die Anmeldung auf den nächsten Start.
 Unter F12 findest du „Claude-Zugang“ an erster Stelle.
-Der Memory Hub beginnt mit
-einer leeren SQLite-Datenbank. Seine Daten liegen standardmäßig unter
-`~/.local/share/cwb-public`.
+Das Stammwissen beginnt leer.
+Die Daten liegen standardmäßig unter `~/.local/share/cwb-public`.
 
 ## Sicherheit – bitte vor dem ersten Einsatz lesen
 
@@ -41,12 +40,10 @@ Ordnergrenze ist streng und Zugangsdaten in Befehlen sind gesperrt.
 Jeden dieser Punkte kannst du in den Einstellungen (F12) selbst lockern.
 Was du dort lockerst, geschieht auf deine eigene Verantwortung.
 
-## Optionaler Code-Index
+## Stammwissen
 
-Der Installationsdialog bietet den lokalen Code-Index als Zusatz an. Später
-kannst du ihn mit `.venv/bin/python -m pip install -r requirements-gedaechtnis.txt`
-installieren. Der erste Indexaufbau für ein eigenes Projekt lädt ein
-Embedding-Modell herunter. Der Index bleibt lokal.
+CWB führt je Projekt eine Kurzfassung und einen Verlauf und gibt die Kurzfassung
+jedem Ausführer vor dem Auftrag mit. Alles bleibt auf deinem Rechner.
 
 ## Haftung und Lizenz
 

@@ -57,7 +57,7 @@ internal static class Deinstallieren
         @"|bruecke_zugang\.txt|leitstand_zugang\.txt|leitstand_zustand\.json|kontingent\.json" +
         @"|gemeldet\.json|werkzeugbruecke\.json|status\.(json|tmp)|waechter\.pid|uebernahme\.json" +
         @"|hauptfenster\.sperre|\.toene|\.stimmen|\.ablage|temp|memory_hub|index|wissen" +
-        @"|landkarte|eingang|rollen)$",
+        @"|landkarte|eingang|rollen|stammwissen)$",
         RegexOptions.IgnoreCase);
 
     private static string Merker

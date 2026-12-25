@@ -108,7 +108,6 @@ from PySide6.QtGui import (
 )
 from shiboken6 import isValid
 from PySide6.QtWidgets import (
-    QAbstractButton,
     QApplication,
     QDialog,
     QFileDialog,
@@ -134,7 +133,8 @@ from PySide6.QtWidgets import (
 
 try:
     from . import einzelstart
-    from .taskleiste import Taskleiste
+    from . import eingabetaste
+    from .taskleiste import Taskleiste, holen
     from .ablagewaechter import Zwischenablagewaechter
     from .android_screenshot import ZEITLIMIT_S as BILD_ZEITLIMIT_S, screenshot_ablegen
     from .bloecke import aufwand_modell, block_erkennen, block_zaehler_aktualisieren, kopf_metadaten_entfernen, \
@@ -144,7 +144,7 @@ try:
     from .datenordner import datenordner_anlegen, erstuebernahme
     from .eingangsordner import AuftragSpaeter, Eingangswaechter, EingangsFehler, QUELLE_LOKAL, ablegen, \
         abschliessen, auftrag_lesen, naechste_fremde_projekt_datei, projekt_gleichwertig, \
-        verwerfen, wartende_dateien, wieder_aufnehmen
+        verwerfen, wartende_dateien, wieder_aufnehmen, unbekannte_beiseitelegen
     from . import hilfe
     from .dialog import RollDialog, StandarddialogFilter, rollbereich_fuer
     from .einstellungen import EinstellungenFenster
@@ -206,7 +206,7 @@ try:
     from . import claude_zugang, claude_limits, claude_openrouter
     from .kontingent_leser import LESER, jetzt_berlin, lokal_naiv
     from .sicherheit import GitNetz, Projekt, Stufe, Wache, projekte_finden, schutzwert
-    from . import auftragswerkzeuge as aw, bauer_extern, rollen, werkzeugbruecke as wb
+    from . import auftragswerkzeuge as aw, bauer_extern, rollen, stammwissen, werkzeugbruecke as wb
     from . import fremdbauer_anzeige, meldungsklassen, fehlerbilanz
     from .suchstatus import suchstatus
     from .sprache import Sprecher
@@ -226,7 +226,7 @@ try:
     )
 except ImportError:
     import einzelstart
-    from taskleiste import Taskleiste
+    from taskleiste import Taskleiste, holen
     from ablagewaechter import Zwischenablagewaechter
     from android_screenshot import ZEITLIMIT_S as BILD_ZEITLIMIT_S, screenshot_ablegen
     from bloecke import aufwand_modell, block_erkennen, block_zaehler_aktualisieren, kopf_metadaten_entfernen, \
@@ -236,7 +236,7 @@ except ImportError:
     from datenordner import datenordner_anlegen, erstuebernahme
     from eingangsordner import AuftragSpaeter, Eingangswaechter, EingangsFehler, QUELLE_LOKAL, ablegen, \
         abschliessen, auftrag_lesen, naechste_fremde_projekt_datei, projekt_gleichwertig, \
-        verwerfen, wartende_dateien, wieder_aufnehmen
+        verwerfen, wartende_dateien, wieder_aufnehmen, unbekannte_beiseitelegen
     import hilfe
     from dialog import RollDialog, StandarddialogFilter, rollbereich_fuer
     from einstellungen import EinstellungenFenster
@@ -303,6 +303,7 @@ except ImportError:
     import auftragswerkzeuge as aw
     import rollen
     import bauer_extern
+    import stammwissen
     import werkzeugbruecke as wb
     import fremdbauer_anzeige
     import meldungsklassen
@@ -600,7 +601,7 @@ def bauer_lauf(bauer: str, projekt_pfad: Path, text: str, abbruch: threading.Eve
                 ergebnis = ausfuehren(bauer, projekt_pfad, anfrage, abbruch)
             if abbruch.is_set() or ergebnis.grund or ergebnis.limit or ergebnis.exitcode != 0:
                 break
-            aktionsname = wb.anforderung(ergebnis.text)
+            aktionsname = wb.anforderung(stammwissen.ohne_block(ergebnis.text))
             if aktionsname is None:
                 break
             aktion = aktionen.get(aktionsname)
@@ -695,6 +696,7 @@ def bauer_lauf(bauer: str, projekt_pfad: Path, text: str, abbruch: threading.Eve
                 log.error("Rückbau fehlgeschlagen (%s): %s", name, type(fehler).__name__)
         if ergebnis.rechte_protokoll:
             kopf += f"\n{ergebnis.rechte_protokoll}"
+        stammwissen.abschliessen(projekt_pfad, name, text, ergebnis.text, (), grund)
         return {"ok": False, "bericht": f"{kopf}\n\n{grund}", "antwort": "",
                 "geaendert": [], "punkt": punkt, "grund": grund, "limit": limit_wechsel,
                 "ausfall": start_ausfall, "rueckbau_ok": rueckbau_ok, "freigabe": ergebnis.freigabe,
@@ -708,7 +710,10 @@ def bauer_lauf(bauer: str, projekt_pfad: Path, text: str, abbruch: threading.Eve
                          for datei in netz.geaenderte_dateien(punkt)]
         except Exception as fehler:  # noqa: BLE001
             log.error("Geaenderte Dateien nach %s nicht ermittelt: %s", name, type(fehler).__name__)
-    antwort = fremdbauer_anzeige.schwaerzen(ergebnis.text)
+    stand = ("abgebrochen" if abbruch.is_set()
+             else "Fehler" if ergebnis.grund or ausfall or ergebnis.limit else "fertig")
+    antwort = fremdbauer_anzeige.schwaerzen(stammwissen.abschliessen(
+        projekt_pfad, name, text, ergebnis.text, geaendert, stand))
     zeilen = [f"Ausführer: {name}", f"Laufzeit: {ergebnis.laufzeit_s:.0f} s", werkzeugbericht]
     if ergebnis.rechte_protokoll:
         zeilen.append(ergebnis.rechte_protokoll)
@@ -1202,6 +1207,16 @@ def fremdprojekt_entscheiden(ziel: str | None, bekannt: bool, leerlauf: bool,
                        "wartet im Eingang. Projekt fehlt.", ziel)
 
 
+def _arbeitet_noch(fenster) -> bool:
+    """Wahr, solange ein Befehl, Screenshot oder Bauer laeuft - ein
+    Fensterwechsel wuerde ihn abbrechen."""
+    for name in ("_terminal_faden", "_bild_faden"):
+        faden = getattr(fenster, name, None)
+        if faden is not None and faden.isRunning():
+            return True
+    return getattr(fenster, "_bauer_faden", None) is not None
+
+
 class Aktivitaetsbalken(QFrame):
     """Der Balken oben. Ein heller Streifen wandert waehrend eines Auftrags
     ruhig und gleichmaessig von links nach rechts und beginnt von vorn.
@@ -1584,13 +1599,6 @@ class _SanduhrKnopf(QPushButton):
     def __init__(self, text: str):
         super().__init__(text)
         self.sanduhr_schritt = 0
-
-    def keyPressEvent(self, ereignis) -> None:
-        if ereignis.key() in (Qt.Key_Return, Qt.Key_Enter):
-            ereignis.accept()
-            self.click()
-            return
-        super().keyPressEvent(ereignis)
 
     def sanduhr_drehen(self) -> None:
         self.sanduhr_schritt = (self.sanduhr_schritt + 1) % 8
@@ -2646,19 +2654,9 @@ class Werkbank(QMainWindow):
         self.sprecher.schweig()
 
     def _enter(self) -> None:
+        # Auf Bedienelementen greift dieses Kürzel nicht (core/eingabetaste.py).
         if self.frage_offen:
             self._frage_beantworten(True)
-            return
-        # Dieses Fensterkuerzel bekommt die Eingabetaste vor dem Element mit
-        # dem Fokus. Ohne offene Rueckfrage reicht es sie weiter, sonst
-        # waeren Kacheln, Schalter und Statusfelder per Eingabetaste tot.
-        fokus = QApplication.focusWidget()
-        if fokus is None or fokus is self.eingabe:
-            return
-        if isinstance(fokus, QAbstractButton) and fokus.isEnabled():
-            fokus.click()
-        elif hasattr(fokus, "geklickt"):
-            fokus.geklickt.emit()
 
     # -- Rückfrage ----------------------------------------------------------
 
@@ -4196,7 +4194,7 @@ class Werkbank(QMainWindow):
             return
         if info.get("eingang_datei") is not None:
             projekt = self._naechstes_fremdes_projekt()
-            if projekt is not None:
+            if projekt is not None and not _arbeitet_noch(self):
                 log.info(
                     "Kontingent-Pause vorbei, aber Projekt %s wartet laenger in der "
                     "Eingangsreihenfolge - wechsle, statt eigenen Auftrag fortzusetzen",
@@ -4677,12 +4675,19 @@ class Werkbank(QMainWindow):
         if not einstellungen_lesen().get("auto_projektwechsel", True):
             self.balken.fehlt_zeigen("")
             return None
-        ziel_roh = naechste_fremde_projekt_datei(self.projekt.name)
         projekt = None
-        if ziel_roh is not None:
+        while (ziel_roh := naechste_fremde_projekt_datei(self.projekt.name)) is not None:
+            bekannte = projekte_finden()
             projekt = next(
-                (p for p in projekte_finden() if projekt_gleichwertig(p.name, ziel_roh)), None
+                (p for p in bekannte if projekt_gleichwertig(p.name, ziel_roh)), None
             )
+            # Eine leere Projektliste heisst Lesefehler, nicht "unbekannt".
+            if projekt is not None or not bekannte:
+                break
+            anzahl = unbekannte_beiseitelegen(ziel_roh)
+            if not anzahl:
+                break
+            self._unbekannte_melden(ziel_roh, anzahl)
         urteil = fremdprojekt_entscheiden(
             ziel_roh, projekt is not None, self._wechsel_erlaubt(),
             self._auto_projekt_unbekannt_angesagt, still=bool(self._auftrag_laeuft))
@@ -4693,12 +4698,22 @@ class Werkbank(QMainWindow):
             self.sprecher.sprich(urteil.ansage, unterbrechen=False, art="hinweis")
         return projekt
 
+    def _unbekannte_melden(self, ziel: str, anzahl: int) -> None:
+        wort = "Ein Auftrag" if anzahl == 1 else f"{anzahl} Aufträge"
+        verb = "wurde" if anzahl == 1 else "wurden"
+        satz = (f"{wort} für das unbekannte Projekt {ziel} {verb} beiseitegelegt, "
+                "im Eingang unter abgelehnt. Bitte mit richtigem Projektnamen neu senden.")
+        log.warning("Eingang: %s", satz)
+        self._verlauf_anhaengen(satz, "hinweis")
+        self._status_zeigen(satz)
+        self.sprecher.sprich(satz, unterbrechen=False, art="hinweis")
+
     def _wechsel_erlaubt(self) -> bool:
         """Wahr, wenn jetzt kein Auftrag laeuft und nichts den Wechsel sperrt."""
         return not (getattr(self, "_warteschlange_pausiert", False) is True
                     or self._auftrag_laeuft or self._warteschlange
                     or self._kontingent_info is not None
-                    or self.frage_offen or self.wechselt)
+                    or self.frage_offen or self.wechselt or _arbeitet_noch(self))
 
     def _auto_projekt_pruefen(self) -> None:
         """Block 70, Teil C: wechselt im Leerlauf von selbst zu einem anderen
@@ -4729,6 +4744,13 @@ class Werkbank(QMainWindow):
         Projektwahl zu zeigen: `Start._oeffnen` oeffnet das Zielprojekt
         direkt."""
         if getattr(self, "_warteschlange_pausiert", False) is True:
+            return
+        # Zwei Waechter-Uhren koennen den Wechsel doppelt vormerken. Ein
+        # zweiter Lauf oeffnete ein zweites Fenster und startete den Auftrag
+        # ein zweites Mal.
+        if (getattr(self, "wechselt", False) is True
+                or getattr(self, "_schliesst", False) is True
+                or _arbeitet_noch(self)):
             return
         log.info("Automatischer Projektwechsel zu %s", projekt.name)
         self.sprecher.sprich(f"Wechsle zu Projekt {projekt.name}.", art="immer")
@@ -4941,6 +4963,7 @@ class Werkbank(QMainWindow):
             return
         self.bruecke_faden = BrueckenFaden(markierung_erkennen, self, rollenprojekt=self.projekt)
         self.bruecke_faden.nicht_erreichbar.connect(self._bruecke_nicht_erreichbar)
+        self.bruecke_faden.hinweis.connect(self._bruecke_hinweis)
         self.bruecke_faden.start()
         log.info("Brücke gestartet")
 
@@ -5013,6 +5036,10 @@ class Werkbank(QMainWindow):
         pro Ausfallphase, nicht bei jedem einzelnen Fehlschlag."""
         self._status_zeigen("Brücke nicht erreichbar.")
         self.sprecher.sprich("Brücke nicht erreichbar.", art="fehler")
+
+    @slot_geschuetzt
+    def _bruecke_hinweis(self, meldung: str) -> None:
+        self._verlauf_anhaengen(meldung, "hinweis")
 
     def _bruecke_bericht_hochladen(self, auftrag_nummer, text: str) -> None:
         """Laedt den Bericht/die Ausgabe eines Bruecken-Auftrags hoch, ohne
@@ -5143,12 +5170,7 @@ class Werkbank(QMainWindow):
                 log.error("Leitstand: nachtplan.md nicht lesbar: %s", fehler)
                 self._leitstand_anhalten(zustand, plan_mtime, "nachtplan.md nicht lesbar.")
                 return
-            offen_pfad = self.projekt.pfad / "wissen" / "offen.md"
-            try:
-                offen_text = offen_pfad.read_text(encoding="utf-8") if offen_pfad.is_file() \
-                    else ""
-            except OSError:
-                offen_text = ""
+            offen_text = stammwissen.ast_lesen(self.projekt.pfad)
             leitstand.zustand_schreiben(zustand)
             self._leitstand_plan_mtime = plan_mtime
             self.leitstand_faden = leitstand.EntscheidungsFaden(
@@ -7678,6 +7700,16 @@ def _laeuft_bereits_ansagen() -> None:
         log.error("Hinweis der zweiten Instanz fehlgeschlagen: %s", fehler)
 
 
+def _vorhandenes_nach_vorn() -> None:
+    """Ein zweiter Start hat angeklopft: das vorhandene Fenster zeigen."""
+    ziel = (QApplication.activeModalWidget()
+            or (OFFENE_FENSTER[-1] if OFFENE_FENSTER else None)
+            or next((w for w in QApplication.topLevelWidgets() if w.isVisible()), None))
+    holen(ziel)
+    if ziel is not None:
+        ansage_senden(ziel, "CWB läuft schon.")
+
+
 def _wechsel_starten(fenster, befehl: list[str], ordner: Path) -> None:
     try:
         _LINUX_EINZELSTART.nach_eigenem_ende_starten(befehl, ordner)
@@ -7722,6 +7754,8 @@ def _linux_einzelstart() -> bool:
             programm = "CWB"
         else:
             programm = sperre.inhaber().get("programm")
+            if programm == einzelstart.PROGRAMM and einzelstart.vorn_rufen():
+                return False
             if programm not in ("CWB", "CWB Chat"):
                 programm = "CWB"
         meldung = f"{programm} läuft bereits, bitte zuerst beenden."
@@ -7773,7 +7807,8 @@ def main() -> None:
     # die systemweiten Hotkeys (Pause, Strg+Umschalt+B) der ersten Instanz,
     # statt sich zu erkennen zu geben.
     if sys.platform != "linux" and not _einzelinstanz_sicherstellen():
-        _laeuft_bereits_ansagen()
+        if not einzelstart.vorn_rufen():
+            _laeuft_bereits_ansagen()
         return
 
     os.environ["QT_ENABLE_HIGHDPI_SCALING"] = "1"
@@ -7785,8 +7820,10 @@ def main() -> None:
     anwendung.setApplicationName(einzelstart.PROGRAMM)
     dialogfilter = StandarddialogFilter(anwendung)
     anwendung.installEventFilter(dialogfilter)
+    eingabetaste.einrichten(anwendung)
     if sys.platform == "linux" and not _linux_einzelstart():
         return
+    einzelstart.rufannahme(anwendung, _vorhandenes_nach_vorn)
 
     ADMIN_WORKER.sperre_schreiben()
     atexit.register(ADMIN_WORKER.sperre_entfernen)
@@ -7795,10 +7832,7 @@ def main() -> None:
 
     sprecher = Sprecher()
 
-    from memory_hub import memory_db
-
     datenordner_anlegen()
-    memory_db.init_db()
     if not EINSTELLUNGEN_DATEI.exists():
         vorlage = Path(__file__).resolve().parents[1] / "einstellungen.beispiel.json"
         (Path.home() / "CWB-Projekte").mkdir(exist_ok=True)
@@ -7806,6 +7840,8 @@ def main() -> None:
         if not einstellungen_schreiben(json.loads(vorlage.read_text(encoding="utf-8"))):
             raise OSError("CWB konnte seine Einstellungsvorlage nicht speichern.")
 
+    threading.Thread(target=lambda: stammwissen.alle_einrichten(projekte_finden()),
+                     daemon=True).start()
     fehlt = not claude_zugang.programm()
     fenster, erststart = programmstart(sprecher, Werkbank, fehlt)
     if fenster.werkbank is None:

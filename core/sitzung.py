@@ -64,18 +64,12 @@ try:
     from .bauer_extern import rechte_aus_kopfzeile
     from .grundlagen import suche_auftrag_anhaengen, such_effizienz_prozent
     from .hintergrund import REGISTER, Auftragslauf, auftragsmarkierung
-    from .landkarte import landkarte_erzeugen
     from .modelle import STANDARD as MODELL_STANDARD
     from .modelle import aufbereiten as modelle_aufbereiten
-    from .pfade import HUB_ORDNER, INDEX_ORDNER, einstellungen_lesen, freigaben_lesen
+    from .pfade import einstellungen_lesen, freigaben_lesen
     from . import sicherheit as sicherheit_modul
     from .sicherheit import SCHREIB_WERKZEUGE, Stufe, Urteil, Wache, befehl_schreibt
-    from .wissen import (
-        HINWEIS_GEDAECHTNIS,
-        NACHTRAG_ANWEISUNG,
-        Wissen,
-        _ohne_dopplungen,
-    )
+    from . import stammwissen
 except ImportError:
     import auftragswerkzeuge as aw
     import rollen
@@ -91,28 +85,14 @@ except ImportError:
     import revolver
     from grundlagen import suche_auftrag_anhaengen, such_effizienz_prozent
     from hintergrund import REGISTER, Auftragslauf, auftragsmarkierung
-    from landkarte import landkarte_erzeugen
     from modelle import STANDARD as MODELL_STANDARD
     from modelle import aufbereiten as modelle_aufbereiten
-    from pfade import HUB_ORDNER, INDEX_ORDNER, einstellungen_lesen, freigaben_lesen
+    from pfade import einstellungen_lesen, freigaben_lesen
     import sicherheit as sicherheit_modul
     from sicherheit import SCHREIB_WERKZEUGE, Stufe, Urteil, Wache, befehl_schreibt
-    from wissen import (
-        HINWEIS_GEDAECHTNIS,
-        NACHTRAG_ANWEISUNG,
-        Wissen,
-        _ohne_dopplungen,
-    )
+    import stammwissen
 
 log = logging.getLogger("cwb.sitzung")
-_code_index_fehlend_gemeldet = False
-
-# Block 83 (07.10.2026): Kein Vorladen des Embedding-Modells im CWB-Prozess
-# mehr - core/wissen.py._code_index_suchen lagert die Suche jetzt in einen
-# eigenen Unterprozess aus (index/cli.py --suche), ein Vorladen hier haette
-# dem keinen Vorteil mehr gebracht, aber chromadb/pyarrow/torch unnoetig in
-# diesen Prozess geholt (siehe core/wissen.py, Absturzursache belegt).
-
 
 def _unterdruecke_konsolenfenster() -> None:
     """Verhindert, dass unter Windows bei jedem Auftrag ein Konsolenfenster
@@ -156,25 +136,6 @@ def _cli_startoptionen() -> dict[str, str]:
         log.warning("Claude-CLI nicht gefunden; SDK sucht selbst")
         return {}
     return {"cli_path": pfad}
-
-
-def _memory_hub_server() -> McpSdkServerConfig | None:
-    """Baut den eingebetteten Memory-Hub-Server (Block 61, Teil A): die
-    sechs Werkzeuge memory_search/memory_add/memory_list/memory_forget/
-    memory_aufraeumen/memory_projects laufen seither im selben Prozess wie
-    CWB (memory_hub/sdk_werkzeuge.py, claude_agent_sdk.create_sdk_mcp_server)
-    statt als externer, in ~/.claude.json registrierter MCP-Server. Scheitert
-    das Laden, verbindet die Sitzung ohne diese Werkzeuge weiter - CWB bleibt
-    in jedem Fall bedienbar, nur das Gedaechtnis fehlt dann diese Sitzung."""
-    try:
-        pfad = str(HUB_ORDNER)
-        if pfad not in sys.path:
-            sys.path.insert(0, pfad)
-        import sdk_werkzeuge  # noqa: PLC0415
-        return sdk_werkzeuge.server()
-    except Exception as fehler:  # noqa: BLE001
-        log.exception("Memory Hub nicht eingebettet, Sitzung verbindet ohne: %s", fehler)
-        return None
 
 
 # ---------------------------------------------------------------------------
@@ -258,24 +219,6 @@ _ZWISCHENSTAND_TEXT = re.compile(
     r"\blaufen\s+(?:noch\s+)?im\s+hintergrund",
     re.IGNORECASE,
 )
-# Hoechstlaufzeit des Code-Index-Hintergrundprozesses (_code_index_warten).
-# Grosszuegig, weil ein neues oder grosses Projekt beim allerersten Lauf
-# tatsaechlich Minuten braucht - aber endlich, damit ein haengender Prozess
-# (z.B. ein Modell-Download ohne Antwort) nicht fuer immer ohne Ergebnis bleibt.
-CODE_INDEX_ZEITLIMIT = 30 * 60
-# Nach so vielen Auftraegen wird der Kontextblock aus dem Projektgedaechtnis
-# erneut vorangestellt (in Kurzfassung, siehe Wissen.kontextblock_kurz).
-# Gemessen am 20.09.2026: nach dem ersten Auftrag ruft Claude Code
-# memory_search/code_suchen praktisch nie mehr auf, obwohl die Regel dafuer
-# in der globalen CLAUDE.md steht - eine feste Auftragszahl ist dafuer
-# einfacher verlaesslich als ein Zeitabstand (Sitzungen ohne Pausen wuerden
-# nie erinnert) oder eine Themenwechsel-Erkennung (bräuchte einen eigenen
-# Modellaufruf je Auftrag). Fuenf hat die Regel laut derselben Messung nicht
-# wach gehalten (memory_search seit 11 Uhr kein einziges Mal, code_suchen seit
-# 14:41 nicht mehr, bei 789 Grep/Read-Aufrufen); zwei haelt sie deutlich
-# praesenter, auf Kosten von etwas mehr Platz je Sitzung.
-AUFTRAG_KONTEXT_ALLE = 2
-
 
 # ---------------------------------------------------------------------------
 # Zustaende und Ereignisse
@@ -364,29 +307,6 @@ TAETIGKEIT_UNBEKANNT = "führt aus"
 
 # Werkzeuge, die immer eine gesprochene Rueckfrage ausloesen (Git hilft hier nicht)
 NETZ_WERKZEUGE = {"WebFetch", "WebSearch"}
-
-# Suchpflicht vor Aenderungen (Block C6, Teil B): die MCP-Namen der beiden
-# Nachschlage-Werkzeuge, nach dem Muster mcp__<Servername>__<Werkzeug> - die
-# Servernamen stammen aus index/mcp_server.py (SERVER_NAME) und aus
-# memory_hub/sdk_werkzeuge.py (SERVER_NAME, seit Block 61 eingebettet statt
-# extern in ~/.claude.json registriert).
-MEMORY_SEARCH_WERKZEUG = "mcp__memory-hub__memory_search"
-CODE_SUCHEN_WERKZEUG = "mcp__code-index__code_suchen"
-NACHSCHLAGE_WERKZEUGE = {MEMORY_SEARCH_WERKZEUG, CODE_SUCHEN_WERKZEUG}
-
-MELDUNG_SUCHPFLICHT = (
-    "Erst nachschlagen: rufe memory_search mit Stichworten zum Auftrag und "
-    "code_suchen zur betroffenen Stelle auf, dann aendere."
-)
-
-# Wie oft und wie lange _nachschlage_werkzeuge_lesen auf get_mcp_status()
-# wartet (Block 63): direkt nach connect() melden MCP-Server sich noch als
-# "pending", das Verbinden laeuft im Hintergrund weiter - gemessen rund eine
-# halbe Sekunde fuer memory-hub/code-index. Ohne kurzes Nachfragen waere die
-# Liste bei jeder Verbindung leer.
-NACHSCHLAGE_STATUS_VERSUCHE = 6
-NACHSCHLAGE_STATUS_WARTEZEIT = 0.5
-
 
 # Ordner fuer das Auftragsprotokoll, relativ zum Projekt
 PROTOKOLL_UNTERORDNER = Path(".cwb") / "protokoll"
@@ -677,16 +597,11 @@ class Sitzung:
         self.klient: ClaudeSDKClient | None = None
         self._auftragsnummer: int | str | Auftragslauf | None = None
         self._sitzungs_id: str | None = None
-        self.wissen: Wissen | None = None
         self.schritte: list[Ereignis] = []
         self.laeuft = False
         self.begonnen: datetime | None = None
         self._abbruch = False
-        self._kontext_ausstehend = ""
-        # Zaehlt Auftraege seit dem letzten vorangestellten Kontextblock, um
-        # ihn alle AUFTRAG_KONTEXT_ALLE Auftraege in Kurzfassung zu
-        # wiederholen (siehe auftrag()); wird beim Verbinden neu aufgesetzt.
-        self._auftraege_seit_kontext = 0
+        self._wissensblock = ""
         # Block 52: Hintergrundaufgaben (Agent/Workflow/Bash im Hintergrund),
         # deren Start diese Sitzung gesehen hat, aber noch kein Abschluss -
         # task_id -> Beschreibung. Ueberlebt einzelne Auftraege absichtlich,
@@ -702,14 +617,6 @@ class Sitzung:
         # Endbericht), und ob die Wartegrenze eines Zwischenstands ablief.
         self._endrunde_ab = 0
         self._zwischenstand_abgelaufen = False
-        # Suchpflicht vor Aenderungen (Block C6, Teil B): welche der beiden
-        # Nachschlage-Werkzeuge in dieser Sitzung ueberhaupt verbunden sind
-        # (gefuellt beim Verbinden ueber get_mcp_status), ob im laufenden
-        # Auftrag schon eines davon aufgerufen wurde, und ob der Hinweis auf
-        # fehlende MCP-Server schon einmal vermerkt wurde (nur einmal noetig).
-        self._nachschlage_verfuegbar: set[str] = set()
-        self._nachschlage_erfuellt = False
-        self._suchpflicht_hinweis_gegeben = False
         self.fehlerstrom = Fehlerstrom("Sitzung")
         # Die zuletzt im laufenden Auftrag erhaltene RateLimitEvent-Meldung
         # des SDK (Max-Kontingent) - status="rejected" heisst erschoepft,
@@ -919,32 +826,6 @@ class Sitzung:
             if isinstance(self._auftragsnummer, Auftragslauf):
                 REGISTER.monitor_beendet(self._auftragsnummer, nachricht.task_id)
 
-    def _suchpflicht_verletzt(self, name: str, eingabe: dict[str, Any]) -> bool:
-        """Wahr, wenn dieser Aufruf eine schreibende Aktion ist, die
-        Suchpflicht eingeschaltet ist, in dieser Sitzung mindestens ein
-        Nachschlage-Werkzeug verbunden ist und im laufenden Auftrag noch
-        keines davon aufgerufen wurde (Block C6, Teil B)."""
-        if self._nachschlage_erfuellt or not self._nachschlage_verfuegbar:
-            return False
-        if not einstellungen_lesen().get("suchpflicht_vor_aenderungen", False):
-            return False
-        if name in SCHREIB_WERKZEUGE:
-            return True
-        if name == "Bash":
-            return bool(befehl_schreibt(str(eingabe.get("command", ""))))
-        return False
-
-    def _suchpflicht_ablehnen(self, name: str, eingabe: dict[str, Any]) -> PermissionResultDeny:
-        """Lehnt die erste schreibende Aktion eines Auftrags ab, solange
-        weder memory_search noch code_suchen aufgerufen wurden. Geht bewusst
-        nicht durch `_melde`: die Ablehnung wird nicht gesprochen oder im
-        Ausgabefeld gezeigt (Block C6, Teil B Punkt 8), nur protokolliert."""
-        ziel = self._pfad_aus_eingabe(eingabe) or str(eingabe.get("command", "")) or name
-        log.info("Suchpflicht: Schreiben abgelehnt vor erster Suche (%s): %s", name, ziel)
-        if self._protokoll is not None:
-            self._protokoll["suchpflicht_ablehnungen"] += 1
-        return PermissionResultDeny(message=MELDUNG_SUCHPFLICHT)
-
     def _ausserhalb_freigegeben(self) -> bool:
         return (getattr(self, "_werkzeug_rechte", "normal") != "normal"
                 and self._werkzeuge.erlaubt(aw.AUSSERHALB))
@@ -983,11 +864,15 @@ class Sitzung:
         grund = ""
         if name in LESE_WERKZEUGE or name in SCHREIB_WERKZEUGE:
             schreiben = name in SCHREIB_WERKZEUGE
-            if schreiben and self.wache.nur_lesen:
+            im_wissen = stammwissen.liegt_im_wissen(pfad, self.wache.projekt.pfad)
+            if schreiben and im_wissen:
+                grund = "Das Stammwissen pflegt nur CWB"
+            elif schreiben and self.wache.nur_lesen:
                 grund = "Nur-Lesen-Modus"
             elif not zettel.erlaubt(aw.AENDERN if schreiben else aw.LESEN):
                 grund = "Dateizugriff ohne wirksame Freigabe"
-            elif not self._ausserhalb_freigegeben() and aw.ausserhalb(self.wache.projekt.pfad, pfad):
+            elif (not im_wissen and not self._ausserhalb_freigegeben()
+                  and aw.ausserhalb(self.wache.projekt.pfad, pfad)):
                 grund = "Dateizugriff außerhalb des Projekts"
         elif name in NETZ_WERKZEUGE:
             if not zettel.erlaubt(aw.NETZ):
@@ -999,11 +884,6 @@ class Sitzung:
                 grund = "Bash ohne wirksame Freigabe"
             elif self._ist_hintergrund(name, eingabe) or eingabe.get("dangerouslyDisableSandbox"):
                 grund = "Bash außerhalb der Auftragskontrolle"
-        elif name in NACHSCHLAGE_WERKZEUGE or name in {
-            "mcp__memory-hub__memory_list", "mcp__memory-hub__memory_projects",
-        }:
-            if not zettel.erlaubt(aw.LESEN):
-                grund = "Nachschlagen ohne wirksame Freigabe"
         elif name in {"TodoWrite", "ToolSearch", "AskUserQuestion"}:
             pass
         else:
@@ -1035,16 +915,9 @@ class Sitzung:
                 ziel = self._pfad_aus_eingabe(eingabe) or name
                 return self._ablehnen(urteil, ziel)
 
-            if name in NACHSCHLAGE_WERKZEUGE:
-                self._nachschlage_erfuellt = True
-            elif name in SCHREIB_WERKZEUGE and self._suchpflicht_verletzt(name, eingabe):
-                # Nur-Lesen hat schon vorher (wache.darf_werkzeug) abgelehnt,
-                # falls es zutrifft - hier greift die Suchpflicht nur noch,
-                # wenn das Schreiben sonst erlaubt waere.
-                return self._suchpflicht_ablehnen(name, eingabe)
-
             pfad = self._pfad_aus_eingabe(eingabe)
-            if pfad:
+            if pfad and not (name in LESE_WERKZEUGE and stammwissen.liegt_im_wissen(
+                    pfad, self.wache.projekt.pfad)):
                 urteil = self.wache.darf_pfad(pfad)
                 if urteil.verboten:
                     return self._ablehnen(urteil, urteil.ziel() or pfad)
@@ -1062,8 +935,6 @@ class Sitzung:
                 urteil = self.wache.darf_befehl(befehl)
                 if urteil.verboten:
                     return self._ablehnen(urteil, befehl)
-                if self._suchpflicht_verletzt(name, eingabe):
-                    return self._suchpflicht_ablehnen(name, eingabe)
                 if urteil.stufe is Stufe.RUECKFRAGE:
                     return await self._frage(urteil.begruendung, befehl)
 
@@ -1356,21 +1227,6 @@ class Sitzung:
             zeilen.append("Keine Datei geändert.")
         zeilen.append("")
 
-        zeilen.append("## Suchpflicht")
-        # Wird unabhaengig vom Schalter vermerkt (Block C7): so laesst sich
-        # messen, ob das Mitliefern des Gedaechtnisses allein reicht oder ob
-        # Claude Code memory_search/code_suchen von sich aus aufruft.
-        selbst_gesucht = "ja" if self._nachschlage_erfuellt else "nein"
-        zeilen.append(f"Selbst gesucht (memory_search/code_suchen): {selbst_gesucht}.")
-        if self._protokoll["suchpflicht_erforderlich"]:
-            zeilen.append(f"Pflicht aktiv: ja. Abgelehnte Schreibversuche: "
-                          f"{self._protokoll['suchpflicht_ablehnungen']}.")
-        elif self._nachschlage_verfuegbar:
-            zeilen.append("Pflicht aktiv: nein (Schalter aus).")
-        else:
-            zeilen.append("Pflicht aktiv: nein (kein Nachschlage-Werkzeug in dieser Sitzung verbunden).")
-        zeilen.append("")
-
         # Grundlage der Kopfzeilen-Anzeige "Such-Effizienz" (Block C10): wird
         # bei jedem Auftrag an den Verlauf in einstellungen.json angehaengt,
         # unabhaengig davon, ob etwas geaendert wurde.
@@ -1419,6 +1275,10 @@ class Sitzung:
                 gesperrt.append("/tmp")
             if not projekt.is_relative_to(Path("/var/tmp")):
                 gesperrt.append("/var/tmp")
+        wissen_ordner = stammwissen.ordner()
+        lesbar = werkzeuge.erlaubt(aw.LESEN) and wissen_ordner.is_dir()
+        if lesbar:
+            gesperrt.append(str(wissen_ordner))
         dateiregeln = {"denyWrite": gesperrt}
         if schreiben and ausserhalb:
             dateiregeln["allowWrite"] = zusatzordner
@@ -1434,12 +1294,6 @@ class Sitzung:
             "network": {"strictAllowlist": True, "allowedDomains": ["*"] if netz else [],
                         "allowAllUnixSockets": False},
         }
-        # Memory Hub eingebettet statt als externer, in ~/.claude.json
-        # registrierter Prozess (Block 61, Teil A). Scheitert das Laden,
-        # verbindet die Sitzung ohne diese Werkzeuge weiter (siehe
-        # _memory_hub_server).
-        mcp_server = _memory_hub_server()
-        mcp_servers = {"memory-hub": mcp_server} if mcp_server else {}
         budget = getattr(self, "openrouter", None)
         umgebung = auftragsmarkierung(self._auftragsnummer)
         if budget:
@@ -1462,7 +1316,7 @@ class Sitzung:
             model=self.modell,
             include_partial_messages=False,
             stderr=lambda zeile: self.fehlerstrom.aufnehmen(self._schwaerzen(zeile)),
-            mcp_servers=mcp_servers,
+            add_dirs=[str(wissen_ordner)] if lesbar else [],
             # Block 52: Unteragenten/Hintergrundaufgaben ganz abschalten,
             # nicht nur per SYSTEM_ZUSATZ verbieten - disallowed_tools
             # entfernt das Werkzeug aus dem Kontext des Modells, es kann
@@ -1489,18 +1343,10 @@ class Sitzung:
             return
         await self._klient_verbinden()
         await self._modelle_lesen()
-        await self._nachschlage_werkzeuge_lesen()
-
-        self.wissen = Wissen(self.wache.projekt.pfad, self.wache.projekt.name)
-        self.wissen.einrichten()
-        self._kontext_ausstehend = self.wissen.kontextblock()
-        self._auftraege_seit_kontext = 0
+        stammwissen.einrichten(self.wache.projekt.pfad)
 
         self._melde(Zustand.BEREIT, f"Projekt geoeffnet: {self.wache.projekt.name}")
         log.info("Sitzung verbunden fuer %s, Modell %s", self.wache.projekt.pfad, self.modell_name)
-
-        self._code_index_anstossen()
-        self._landkarte_anstossen()
 
     def _auftragsnummer_fuer_protokoll(self):
         nummer = self._auftragsnummer
@@ -1532,93 +1378,6 @@ class Sitzung:
             self.fehlerstrom.protokollieren("Verbindung gescheitert")
             raise
 
-    def _landkarte_anstossen(self) -> None:
-        """Erzeugt/aktualisiert wissen/landkarte.md im Hintergrund (core/
-        landkarte.py), ohne die Sitzung zu blockieren. Anders als beim
-        Code-Index gibt es hier keine Ansage und keinen Log-Eintrag im
-        Ausgabefeld: Zeilen zaehlen und die erste Kommentarzeile lesen
-        braucht keine schweren Abhaengigkeiten, ein eigener Prozess waere
-        hier nur Overhead, und eine zusaetzliche Stimme neben "Projekt
-        geoeffnet" und der Index-Ansage waere nur Laerm. Fehler landen
-        ausschliesslich im Log (core/landkarte.py faengt sie ohnehin ab)."""
-        threading.Thread(
-            target=landkarte_erzeugen,
-            args=(self.wache.projekt.pfad, self.wache.projekt.name),
-            daemon=True,
-        ).start()
-
-    def _code_index_anstossen(self) -> None:
-        """Stoesst das Nachindizieren des offenen Projekts an, ohne die
-        Sitzung zu blockieren: erst geaenderte Dateien, bei einem unbekannten
-        Projekt (kein Manifest) automatisch alles - das kann bei einem neuen
-        oder grossen Projekt Minuten dauern, das wird bewusst in Kauf genommen.
-        Ein veralteter Index zeigt sonst auf Codestellen, die es nicht mehr
-        gibt. Laeuft als eigener Prozess im Hintergrund weiter; eine kurze
-        Ansage markiert Start und Ende. Gibt es das Werkzeug nicht oder
-        scheitert der Start, wird nur geloggt."""
-        global _code_index_fehlend_gemeldet
-        if importlib.util.find_spec("chromadb") is None:
-            if not _code_index_fehlend_gemeldet:
-                _code_index_fehlend_gemeldet = True
-                log.info("Code-Index übersprungen: chromadb nicht installiert")
-            return
-        cli = INDEX_ORDNER / "cli.py"
-        if not cli.is_file():
-            return
-        pfad = str(self.wache.projekt.pfad)
-        name = self.wache.projekt.name
-        try:
-            startoptionen = (
-                {"creationflags": subprocess.CREATE_NO_WINDOW}
-                if sys.platform == "win32" else {}
-            )
-            prozess = subprocess.Popen(
-                [sys.executable, str(cli), pfad],
-                cwd=str(INDEX_ORDNER), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                text=True, **startoptionen,
-            )
-        except Exception as fehler:  # noqa: BLE001
-            log.warning("Code-Index nicht gestartet: %s", fehler)
-            return
-        self._melde(Zustand.DENKT, f"Indiziere {name} fuer die Codesuche …")
-        threading.Thread(
-            target=self._code_index_warten, args=(prozess, name), daemon=True,
-        ).start()
-
-    def _code_index_warten(self, prozess: subprocess.Popen, name: str) -> None:
-        """Laeuft in einem eigenen Thread, damit das Warten auf den
-        Index-Prozess nichts sonst blockiert. `_melde` darf aus jedem Thread
-        gerufen werden - es haengt nur ein Qt-Signal an (siehe core/faden.py).
-
-        Ohne Zeitlimit wuerde ein haengender Index-Prozess (z.B. ein Modell-
-        Download ohne Antwort) fuer immer in communicate() stehenbleiben: die
-        Start-Ansage waere gesagt, aber nie ein Ergebnis oder ein Fehler -
-        Man wartet dann auf etwas, das nie kommt. Jeder Ausgang meldet
-        sich deshalb entweder per `_melde` (hoerbar) oder wenigstens per Log."""
-        try:
-            ausgabe, fehlerausgabe = prozess.communicate(timeout=CODE_INDEX_ZEITLIMIT)
-        except subprocess.TimeoutExpired:
-            prozess.kill()
-            try:
-                prozess.communicate(timeout=10)
-            except subprocess.TimeoutExpired:
-                pass
-            log.error("Code-Index-Lauf fuer %s abgebrochen (Zeitueberschreitung)", name)
-            self._melde(Zustand.FEHLER, f"Indizieren von {name} abgebrochen (Zeitüberschreitung).")
-            return
-        except Exception as fehler:  # noqa: BLE001
-            log.warning("Code-Index-Prozess fuer %s: %s", name, fehler)
-            self._melde(Zustand.FEHLER, f"Indizieren von {name} fehlgeschlagen.")
-            return
-        if prozess.returncode == 0:
-            log.info("Code-Index aktualisiert fuer %s: %s", name, (ausgabe or "").strip())
-            if "uebersprungen" not in (ausgabe or ""):
-                self._melde(Zustand.FERTIG, f"Index aktuell: {name}")
-        else:
-            log.warning("Code-Index-Lauf fehlgeschlagen fuer %s (%s): %s",
-                        name, prozess.returncode, (fehlerausgabe or "").strip()[:500])
-            self._melde(Zustand.FEHLER, f"Indizieren von {name} fehlgeschlagen.")
-
     async def _modelle_lesen(self) -> None:
         """Holt die Modellliste der laufenden Claude-Code-CLI und loest daraus
         den Namen des gerade benutzten Modells auf.
@@ -1642,54 +1401,6 @@ class Sitzung:
                     eintrag.get("resolvedModel") or eintrag.get("displayName") or ziel
                 )
                 return
-
-    async def _nachschlage_werkzeuge_lesen(self) -> None:
-        """Stellt fest, welche der beiden Nachschlage-Werkzeuge (memory_search,
-        code_suchen) in dieser Sitzung ueberhaupt ueber MCP verbunden sind -
-        Grundlage fuer die Suchpflicht (Block C6, Teil B Punkt 5 und 7): sind
-        die MCP-Server nicht verfuegbar, gilt die Pflicht nicht, statt jeden
-        Auftrag in eine Ablehnungsschleife laufen zu lassen. Scheitert die
-        Abfrage selbst, wird sicherheitshalber angenommen, dass nichts
-        verbunden ist - die Pflicht entfaellt dann, statt zu blockieren.
-
-        Zwei behobene Ursachen (Block 63), warum diese Pruefung bislang immer
-        leer blieb und die Suchpflicht wirkungslos war:
-        1. get_mcp_status() nennt Werkzeuge unpraefixiert (z.B.
-           "memory_search"), NACHSCHLAGE_WERKZEUGE dagegen mit dem Praefix,
-           unter dem Claude Code sie beim Aufruf tatsaechlich nennt
-           ("mcp__<Server>__<Werkzeug>", siehe can_use_tool) - das Praefigieren
-           fehlte hier komplett.
-        2. Direkt nach connect() melden die MCP-Server sich noch als
-           "pending" (der Verbindungsaufbau laeuft im Hintergrund weiter);
-           eine einzelne Abfrage ohne kurzes Nachfragen traf so gut wie immer
-           auf eine noch leere Liste."""
-        self._nachschlage_verfuegbar = set()
-        for versuch in range(NACHSCHLAGE_STATUS_VERSUCHE):
-            try:
-                status = await self.klient.get_mcp_status()
-            except Exception as fehler:  # noqa: BLE001
-                log.warning("MCP-Status nicht abrufbar, Suchpflicht entfaellt diese Sitzung: %s", self._schwaerzen(str(fehler)))
-                return
-            for server in (status or {}).get("mcpServers", []):
-                if server.get("status") != "connected":
-                    continue
-                server_name = server.get("name") or ""
-                werkzeugnamen = {
-                    f"mcp__{server_name}__{w.get('name')}"
-                    for w in (server.get("tools") or [])
-                    if w.get("name")
-                }
-                # Vereinigen statt ersetzen: ein in einem frueheren Versuch
-                # bereits gefundenes Werkzeug bleibt erhalten, auch wenn ein
-                # spaeterer Versuch (anderer Server, andere Reihenfolge) es
-                # nicht erneut liefert.
-                self._nachschlage_verfuegbar |= (werkzeugnamen & NACHSCHLAGE_WERKZEUGE)
-            if self._nachschlage_verfuegbar >= NACHSCHLAGE_WERKZEUGE:
-                return  # beide bekannten Werkzeuge gefunden, kein weiteres Warten noetig
-            if versuch < NACHSCHLAGE_STATUS_VERSUCHE - 1:
-                await asyncio.sleep(NACHSCHLAGE_STATUS_WARTEZEIT)
-        if not self._nachschlage_verfuegbar:
-            log.info("Suchpflicht: kein Nachschlage-Werkzeug verbunden, Pflicht entfaellt diese Sitzung")
 
     async def modell_wechseln(self, wert: str) -> str:
         """Legt ein anderes Modell fest und verbindet die Sitzung sofort neu,
@@ -1876,15 +1587,11 @@ class Sitzung:
         self.begonnen = datetime.now()
         self.schritte.clear()
         self._werkzeug_aufgerufen = False
-        self._nachschlage_erfuellt = False
+        self._wissensblock = ""
         self._limit_erkannt = None
         self._aufgaben_vor_auftrag = set(self._hintergrundaufgaben)
         self._endrunde_ab = 0
         self._zwischenstand_abgelaufen = False
-        suchpflicht_erforderlich = (
-            bool(self._nachschlage_verfuegbar)
-            and werte.get("suchpflicht_vor_aenderungen", False)
-        )
         self._werkzeug_abrechnung = True
         self._vertrauen_aktuell = werkzeuge.vertrauen
         self._vertrauensabsenkungen.clear()
@@ -1897,8 +1604,6 @@ class Sitzung:
             "ablehnungen": [],
             "hinweise": [],
             "rueckfragen": [],
-            "suchpflicht_erforderlich": suchpflicht_erforderlich,
-            "suchpflicht_ablehnungen": 0,
         }
 
         punkt = self.wache.auftrag_beginnen(text)
@@ -1923,35 +1628,8 @@ class Sitzung:
         aktionen = wb.laden(projekt) if projekt is not None else {}
         aktionsberichte = []
         test_ergebnisse = {}
-        self._auftraege_seit_kontext += 1
-        block = self._kontext_ausstehend
-        self._kontext_ausstehend = ""
-        if not block and self._auftraege_seit_kontext >= AUFTRAG_KONTEXT_ALLE:
-            block = self.wissen.kontextblock_kurz() if self.wissen else ""
-        if block:
-            self._auftraege_seit_kontext = 0
-
-        # CWB sucht vor JEDEM Auftrag selbst im Memory Hub (FTS5) und im
-        # Code-Index dieses Projekts, statt darauf zu warten, dass Claude Code
-        # memory_search/code_suchen von sich aus aufruft (Block C6, Teil A;
-        # ersetzt die reine Hub-Stichwortsuche aus Block C5). Abschaltbar
-        # ueber F12 -> Verhalten -> "Gedaechtnis vor jedem Auftrag".
-        treffer = ""
-        if self.wissen and werte.get("gedaechtnis_vor_jedem_auftrag", True):
-            treffer, _ = self.wissen.gedaechtnis_vor_auftrag(text)
-        if treffer and block:
-            treffer = _ohne_dopplungen(block, treffer)
-        if treffer:
-            block = f"{block}\n\n{treffer}" if block else treffer
-        if block and HINWEIS_GEDAECHTNIS.strip() not in block:
-            block = f"{block}\n{HINWEIS_GEDAECHTNIS}"
-
-        if block:
-            sendetext = (
-                "[GEDÄCHTNIS VOR DEM AUFTRAG]\n"
-                f"{block}\n\n"
-                f"[AUFTRAG]\n{text}"
-            )
+        if projekt is not None:
+            sendetext = stammwissen.mit_vorspann(projekt, text)
 
         if self.wache.nur_lesen:
             sendetext = (
@@ -2000,9 +1678,13 @@ class Sitzung:
                     if isinstance(nachricht, AssistantMessage):
                         for block in nachricht.content:
                             if isinstance(block, TextBlock):
-                                textblock = self._schwaerzen(block.text)
-                                antwort.append(textblock)
-                                self.bei_text(textblock)
+                                textblock, wissensblock = stammwissen.trennen(
+                                    self._schwaerzen(block.text))
+                                if wissensblock:
+                                    self._wissensblock = wissensblock
+                                if textblock:
+                                    antwort.append(textblock)
+                                    self.bei_text(textblock)
                             elif isinstance(block, ThinkingBlock):
                                 self._melde(Zustand.DENKT, "Ueberlegt")
                             elif isinstance(block, ToolUseBlock):
@@ -2183,8 +1865,6 @@ class Sitzung:
                 await self.trennen()
             else:
                 await self._neu_verbinden()
-        elif not self._abbruch and not budget:
-            await self._nachtrag_stellen()
 
         # Bei einem Zwischenstand mit Folgeantwort ist nur die letzte Runde
         # der Bericht; fehlt dort der Text oder lief die Grenze ab, zaehlt
@@ -2192,6 +1872,13 @@ class Sitzung:
         endtext = "\n".join(antwort[self._endrunde_ab:]).strip()
         if self._zwischenstand_abgelaufen or not endtext:
             endtext = "\n".join(antwort).strip()
+        if projekt is not None:
+            stand = ("unterbrochen (Kontingent)" if kontingent is not None
+                     else "Fehler" if fehlermeldung
+                     else "abgebrochen" if self._abbruch else "fertig")
+            stammwissen.abschliessen(projekt, ausfuehrer, text, endtext, geaendert,
+                                     stand, block=self._wissensblock)
+
         ergebnis = {
             "antwort": endtext,
             "aktionsberichte": aktionsberichte,
@@ -2415,45 +2102,6 @@ class Sitzung:
             await self.verbinden()
         except Exception as fehler:  # noqa: BLE001
             log.error("Neu verbinden gescheitert: %s", self._schwaerzen(str(fehler)))
-
-    async def _nachtrag_stellen(self) -> None:
-        """Fragt sich selbst nach dem Auftrag kurz ab und schreibt die Antwort
-        ins Tagebuch. Zeilen mit [OFFEN] kommen zusaetzlich in die offenen
-        Punkte. Laeuft still, ohne Sprachausgabe."""
-        if self.wissen is None or self.klient is None:
-            return
-        werte = einstellungen_lesen()
-        if revolver.bauer_aus_grund("Claude", werte):
-            return
-        erlaubt, grund, _ = claude_limits.reserve_freigabe(werte)
-        if not erlaubt:
-            log.info("Tagebuch-Nachtrag wegen Claude-Kontingent übersprungen (%s)", grund)
-            return
-        try:
-            await self.klient.query(NACHTRAG_ANWEISUNG)
-            teile: list[str] = []
-            async for nachricht in self.klient.receive_response():
-                if isinstance(nachricht, AssistantMessage):
-                    for block in nachricht.content:
-                        if isinstance(block, TextBlock):
-                            teile.append(block.text)
-        except Exception as fehler:  # noqa: BLE001
-            log.exception("Nachtrag gescheitert: %s", fehler)
-            return
-
-        zusammenfassung = "".join(teile).strip()
-        if not zusammenfassung:
-            return
-
-        self.wissen.tagebuch_anhaengen(zusammenfassung)
-        for zeile in zusammenfassung.splitlines():
-            zeile = zeile.strip()
-            if not zeile or "[OFFEN]" not in zeile.upper():
-                continue
-            text = re.sub(r"\[OFFEN\]\s*", "", zeile, flags=re.IGNORECASE).strip()
-            if text:
-                self.wissen.offen_anhaengen(text)
-        log.info("Tagebuch ergaenzt: %d Zeichen", len(zusammenfassung))
 
     def _taetigkeit(self, name: str) -> str:
         """Was gerade getan wird, in einem Wort: liest, schreibt, sucht,

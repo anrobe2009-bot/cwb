@@ -1,4 +1,4 @@
-# CWB 1.19.1 – Bedienungsanleitung
+# CWB 1.19.2 – Bedienungsanleitung
 
 CWB ist eine per Tastatur bedienbare grafische Werkbank für Claude Code für die Nutzung mit Screenreader (NVDA, Orca). Du gibst Aufträge ein, CWB führt sie aus, sichert vorher den Stand mit Git und legt danach einen Bericht ab. Jede Funktion ist über eine F-Taste und über eine Schaltfläche erreichbar.
 
@@ -85,8 +85,7 @@ das Modell zurück.
 2. Starte dort `./installieren.sh`.
 3. Bestätige den Haftungshinweis: Nutzung auf eigene Gefahr, keine Haftung im gesetzlich zulässigen Umfang. Ohne Bestätigung wird nichts installiert.
 4. Das Skript legt die Umgebung `.venv` an und installiert die Pakete aus `requirements.txt`.
-5. Es fragt, ob der optionale lokale Code-Index installiert werden soll. Beim ersten Indexaufbau wird ein Modell heruntergeladen. Der Index bleibt lokal.
-6. Es legt einen Eintrag im Anwendungsmenü an.
+5. Es legt einen Eintrag im Anwendungsmenü an.
 
 Die Installation braucht rund 1,2 GB Platz und dauert einige Minuten, weil vor allem PySide6 groß ist. Für die Tests musst du `pytest` selbst installieren (`.venv/bin/pip install pytest`); es gehört nicht zu den Paketen von CWB.
 
@@ -195,7 +194,7 @@ Sechs Reiter. Änderungen wirken sofort und werden in `einstellungen.json` gespe
 - KI-Dienste: Claude-Zugang, Kontingentgrenzen, Sparmodus, Reihenfolge der KI-Dienste (Leertaste schaltet an oder aus, Strg+Pfeil verschiebt), Verhalten bei Ausfall, OpenRouter-Schlüssel.
 - Projekte: zusätzliche Projekte, Projektordner und Skill-Ordner.
 - Sicherheit: wann CWB nachfragt, freigegebene Ordner.
-- Erweitert: Gedächtnis und Suche, Brücke, Rechte und Vertrauensstufen, Leitstand, Modelle, Hintergrundprozesse, zusätzliche Bedienung, Tokenverbrauch, Skills.
+- Erweitert: Brücke, Rechte und Vertrauensstufen, Leitstand, Modelle, Hintergrundprozesse, zusätzliche Bedienung, Tokenverbrauch, Skills.
 
 ## Sicherheit
 

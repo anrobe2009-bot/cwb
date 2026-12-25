@@ -503,8 +503,10 @@ def dynamische_pruefung() -> dict:
     from core import ersteinrichtung, fenster, grundlagen, projektwahl
     from core.einstellungen import EinstellungenFenster
     from core.sicherheit import Projekt
+    from core import eingabetaste
 
     app = W.QApplication.instance() or W.QApplication([])
+    eingabetaste.einrichten(app)
     _Qt.app = app
     stil_text = grundlagen.STIL_DATEI.read_text(encoding="utf-8") \
         if grundlagen.STIL_DATEI.exists() else ""

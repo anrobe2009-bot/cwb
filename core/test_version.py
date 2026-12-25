@@ -11,7 +11,7 @@ log = logging.getLogger(__name__)
 
 class VersionTest(unittest.TestCase):
     def test_version_ist_aktuell(self):
-        self.assertEqual(pfade.VERSION, "1.19.1")
+        self.assertEqual(pfade.VERSION, "1.19.2")
 
     def test_format(self):
         self.assertRegex(pfade.VERSION, r"^\d+\.\d+\.\d+$")

@@ -1,6 +1,7 @@
 """Gemeinsamer Linux-Einzelstart für CWB und CWB Chat."""
 
 import json
+import logging
 import os
 from pathlib import Path
 import select
@@ -11,10 +12,70 @@ PROGRAMM = "CWB"
 VERSIONSZUSATZ = ""
 ANDERES_PROGRAMM = "CWB Chat"
 ANDERER_ORDNER = "cwb_chat"
+RUF = b"vorn\n"
+ANTWORT = b"ok\n"
+
+log = logging.getLogger("cwb.einzelstart")
 
 
 def sperrpfad() -> Path:
     return Path.home() / ".local/share/cwb/hauptfenster.flock"
+
+
+def rufname() -> str:
+    if sys.platform == "win32":
+        return "CWB_Hauptfenster_Ruf_" + os.environ.get("USERNAME", "")
+    return str(sperrpfad().with_suffix(".ruf"))
+
+
+def rufannahme(eltern, nach_vorn, name: str = ""):
+    """Die laufende Instanz nimmt den Ruf eines zweiten Starts an. Nur
+    aufrufen, wenn diese Instanz die Sperre haelt."""
+    from PySide6.QtNetwork import QLocalServer
+
+    name = name or rufname()
+    server = QLocalServer(eltern)
+    server.setSocketOptions(QLocalServer.SocketOption.UserAccessOption)
+    QLocalServer.removeServer(name)  # Rest eines abgestuerzten Prozesses
+
+    def annehmen():
+        while (leitung := server.nextPendingConnection()) is not None:
+            leitung.readyRead.connect(lambda leitung=leitung: beantworten(leitung))
+            leitung.disconnected.connect(leitung.deleteLater)
+            beantworten(leitung)
+
+    def beantworten(leitung):
+        if not leitung.canReadLine() or bytes(leitung.readLine()) != RUF:
+            return
+        try:
+            nach_vorn()
+        except Exception:  # noqa: BLE001
+            log.exception("Vorhandenes Fenster nicht nach vorn geholt")
+            return
+        leitung.write(ANTWORT)
+        leitung.flush()
+
+    server.newConnection.connect(annehmen)
+    if not server.listen(name):
+        log.error("Rufannahme nicht moeglich: %s", server.errorString())
+    return server
+
+
+def vorn_rufen(name: str = "", frist_ms: int = 3000) -> bool:
+    """Bittet die laufende Instanz nach vorn. False, wenn sie nicht antwortet."""
+    from PySide6.QtNetwork import QLocalSocket
+
+    leitung = QLocalSocket()
+    leitung.connectToServer(name or rufname())
+    if not leitung.waitForConnected(frist_ms):
+        log.warning("Laufende Instanz nicht erreichbar: %s", leitung.errorString())
+        return False
+    leitung.write(RUF)
+    leitung.waitForBytesWritten(frist_ms)
+    if not leitung.canReadLine() and not leitung.waitForReadyRead(frist_ms):
+        log.warning("Laufende Instanz antwortet nicht")
+        return False
+    return bytes(leitung.readLine()) == ANTWORT
 
 
 class Einzelstart:

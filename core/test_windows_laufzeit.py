@@ -103,27 +103,6 @@ def test_programmordner_nur_lesen(tmp_path):
     core.mkdir(parents=True)
     for name in ("pfade.py", "datenordner.py", "sprache.py"):
         shutil.copyfile(Path(__file__).with_name(name), core / name)
-    projekt = Path(__file__).resolve().parents[1]
-    module = {
-        "index": ["indexer", "mcp_server"],
-        "memory_hub": ["memory_db", "memory_mcp", "aufraeumen"],
-    }
-    fehlend = [
-        f"{ordner}/{name}.py"
-        for ordner, namen in module.items()
-        for name in namen
-        if not (projekt / ordner / f"{name}.py").is_file()
-    ]
-    if fehlend:
-        pytest.skip(
-            "Windows-Laufzeittest benötigt die vollständigen Projektquellen; "
-            "fehlend im Test-Projekt: " + ", ".join(fehlend)
-        )
-    for ordner, namen in module.items():
-        (programm / ordner).mkdir()
-        for name in namen:
-            quelle = projekt / ordner / (name + ".py")
-            shutil.copyfile(quelle, programm / ordner / quelle.name)
     alt = programm / "einstellungen.json"
     alt.write_text('{"alt": 1}')
     core.chmod(0o555)
@@ -145,14 +124,6 @@ assert "hallo" in pfade.LOG_DATEI.read_text(encoding="utf-8")
 pfade.ABSTURZ_DATEI.touch()
 assert datenordner.tempordner().is_dir()
 assert datenordner.tempordner().parent == basis
-os.environ["CWB_INDEX_ORDNER"] = str(Path.cwd() / "index" / "chroma_db")
-from index import mcp_server
-from memory_hub import memory_mcp
-mcp_server.log("hallo")
-memory_mcp.log("hallo")
-assert (basis / "index" / "mcp_server.log").is_file()
-assert (basis / "memory_hub" / "memory_mcp.log").is_file()
-assert mcp_server.indexer._CHROMA_DIR == basis / "index" / "chroma_db"
 assert sprache.TOENE_ORDNER.parent == basis
 assert sprache._toene_bereitstellen()
 """], cwd=programm, env=dict(os.environ, LOCALAPPDATA=str(tmp_path / "Daten"),
@@ -161,4 +132,4 @@ assert sprache._toene_bereitstellen()
         programm.chmod(0o755)
         core.chmod(0o755)
     assert alt.read_text() == '{"alt": 1}'
-    assert set(programm.iterdir()) == {core, alt, programm / "index", programm / "memory_hub"}
+    assert set(programm.iterdir()) == {core, alt}

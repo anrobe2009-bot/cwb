@@ -52,7 +52,7 @@ ABSTURZ_DATEI = LAUFZEITORDNER / "cwb_absturz.log"
 # Einzige Stelle, an der die Versionsnummer steht - Fenstertitel, Einstellungen,
 # Hilfe (F1) und der Start-Logeintrag lesen sie von hier. Wie sie kuenftig
 # steigt, steht in CLAUDE.md unter "Versionsnummer".
-VERSION = "1.19.1"
+VERSION = "1.19.2"
 
 # Das Log waechst sonst unbegrenzt. Ist die Datei voll, wandert sie nach
 # cwb_fehler.log.1, die aelteren rutschen nach; alles jenseits der dritten
@@ -353,37 +353,6 @@ _datenordner.daten_umziehen()
 DATENORDNER = _datenordner.datenordner()
 
 
-# -- Memory Hub ---------------------------------------------------------------
-# Festes Werkzeug, braucht keine Einstellung und keinen Vorschlag. Der Code
-# liegt in memory_hub/ (HUB_ORDNER), die Datenbank im Datenordner. `memory.db`
-# legt core/wissen.py bzw. memory_hub/memory_db.py selbst an, wenn sie fehlt
-# (siehe dort, CREATE TABLE IF NOT EXISTS) - ein frischer CWB-Start ohne
-# Datei ist der Normalfall bei einer verschenkten Kopie. Seit Block 61 bietet
-# core/sitzung.py die Werkzeuge (memory_hub/sdk_werkzeuge.py) direkt beim
-# Verbinden ueber das Agent SDK an, kein externer MCP-Prozess mehr noetig.
-
-HUB_ORDNER = CWB_WURZEL / "memory_hub"
-HUB_DATENBANK = _datenordner.hub_datenbank()
-
-
-# -- Code-Index ---------------------------------------------------------------
-# Festes Werkzeug, braucht ebenfalls keine Einstellung und keinen Vorschlag.
-# INDEX_ORDNER ist der Code (cli.py, indexer.py, mcp_server.py), INDEX_DATEN
-# die Vektordatenbank samt Manifesten im Datenordner.
-
-INDEX_ORDNER = CWB_WURZEL / "index"
-INDEX_DATEN = _datenordner.index_datenordner()
-
-
-# -- Landkarte ------------------------------------------------------------------
-# core/landkarte.py erzeugt pro Projekt wissen/landkarte.md (welche Datei
-# wofuer). Das Manifest zur Aenderungserkennung - dieselbe Methode wie beim
-# Code-Index, Datei-Stat statt Inhalts-Hash - liegt hier im Datenordner,
-# nicht im Projekt selbst.
-
-LANDKARTE_DATEN = DATENORDNER / "landkarte"
-
-
 # -- Eingangsordner -----------------------------------------------------------
 # Aufträge, die nicht über die Zwischenablage hereinkommen, sondern als Datei
 # abgelegt werden (Zeitschaltung, später die Brücke zu claude.ai im Browser -
@@ -600,6 +569,4 @@ if __name__ == "__main__":
     print("Projektwurzel     :", projektwurzel() or f"(nicht gesetzt, Vorschlag: {projektwurzel_vorschlag()})")
     print("Skill-Ordner      :", skill_ordner())
     print("Datenordner       :", DATENORDNER)
-    print("Memory Hub        :", HUB_DATENBANK if HUB_DATENBANK.is_file() else "(noch keine Eintraege)")
-    print("Code-Index        :", INDEX_DATEN if INDEX_DATEN.is_dir() else "(fehlt)")
     print("Vollständig       :", pfade_vollstaendig())

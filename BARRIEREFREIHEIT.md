@@ -1,4 +1,4 @@
-# Barrierefreiheit in CWB 1.19.1
+# Barrierefreiheit in CWB 1.19.2
 
 Wir halten uns an die Vorgaben der DIN EN 301 549, soweit es uns möglich ist. Nicht geprüft und nicht zertifiziert. Die Windows-Fassung ist mit NVDA getestet.
 

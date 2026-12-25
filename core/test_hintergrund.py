@@ -364,7 +364,6 @@ def test_abgekoppelter_lauf_bleibt_nach_auftragsende_sichtbar(weg, tmp_path, mon
 
         sitz = sitzung.Sitzung(types.SimpleNamespace(
             projekt=types.SimpleNamespace(pfad=tmp_path)))
-        monkeypatch.setattr(sitzung, "_memory_hub_server", lambda: None)
         monkeypatch.setattr(sitzung, "freigaben_lesen", lambda: [])
         klient_erzeugen = Mock(side_effect=lambda **_: AsyncMock())
         monkeypatch.setattr(sitzung, "ClaudeSDKClient", klient_erzeugen)
@@ -417,7 +416,6 @@ def test_neue_claude_auftragsnummer_setzt_die_unterhaltung_fort(tmp_path, monkey
 
     sitz = sitzung.Sitzung(types.SimpleNamespace(
         projekt=types.SimpleNamespace(pfad=tmp_path)))
-    monkeypatch.setattr(sitzung, "_memory_hub_server", lambda: None)
     monkeypatch.setattr(sitzung, "freigaben_lesen", lambda: [])
     erster_klient = sitz.klient = AsyncMock()
     sitz._auftragsnummer = 73901

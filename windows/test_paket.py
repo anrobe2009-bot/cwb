@@ -90,13 +90,6 @@ class PaketTest(unittest.TestCase):
         }
         self.assertEqual(self.zip_pruefen(ERWARTET | zusaetzlich), [])
 
-    def test_werkzeuge_im_paket(self):
-        for name in ("memory_hub/memory_db.py", "memory_hub/sdk_werkzeuge.py",
-                     "memory_hub/memory_mcp.py", "memory_hub/aufraeumen.py",
-                     "index/indexer.py", "index/cli.py", "index/mcp_server.py"):
-            self.assertIn(name, paket_pruefen.PROGRAMMDATEIEN)
-            self.assertIn(f"Fehlt: {name}", self.zip_pruefen(ERWARTET - {name}))
-
     def test_fehlende_datei(self):
         self.assertIn("Fehlt: python/pythonw.exe", self.zip_pruefen(ERWARTET - {"python/pythonw.exe"}))
 

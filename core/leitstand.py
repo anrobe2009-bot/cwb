@@ -8,7 +8,7 @@ Ablauf: die KI im Chat legt abends ueber die Bruecke <Projekt>/wissen/
 nachtplan.md ab (nummerierte Schritte, Pruefkriterien, Haltepunkte, Abschnitt
 "Grenzen"). Ist der Schalter "leitstand_aktiv" an, fragt core/fenster.py nach
 JEDEM abgeschlossenen #CODE#-Auftrag eines Projekts mit nachtplan.md dieses
-Modul um eine Entscheidung: Nachtplan, wissen/offen.md und der Bericht des
+Modul um eine Entscheidung: Nachtplan, Ast des Stammwissens und der Bericht des
 gerade beendeten Auftrags gehen an einen von zwei waehlbaren Anbietern
 (reiner REST-Aufruf, keine eigene SDK-Abhaengigkeit) - nie Code-Dateien, nie
 Einkaufs-, Gesundheits- oder Profildaten. Die Antwort ist festes JSON:
@@ -153,7 +153,7 @@ aussichtsreich ist.
 # Nachtplan
 {plan}
 
-# Offene Punkte (wissen/offen.md)
+# Stand des Projekts (Stammwissen)
 {offen}
 
 # Bericht des gerade beendeten Schritts

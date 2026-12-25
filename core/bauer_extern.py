@@ -25,7 +25,7 @@ from datetime import datetime
 from pathlib import Path
 
 if __package__:
-    from . import openrouter_kosten
+    from . import openrouter_kosten, stammwissen
     from . import auftragswerkzeuge as aw
     from .hintergrund import monitor_zeilen
     from .fremdbauer_anzeige import ereignis_uebersetzen
@@ -38,6 +38,7 @@ if __package__:
     from .ergo_routing import ergo_routing
 else:
     import openrouter_kosten
+    import stammwissen
     import auftragswerkzeuge as aw
     from hintergrund import monitor_zeilen
     from fremdbauer_anzeige import ereignis_uebersetzen
@@ -237,6 +238,9 @@ def befehl_bauen(modell: str | None, projektordner: Path, ausgabedatei: Path,
         pfade[projekt] = "write" if schreiben else "read"
     elif ausserhalb:
         pfade[projekt] = "deny"
+    wissen_ordner = stammwissen.ordner()
+    if (schreiben or lesen) and wissen_ordner.is_dir():
+        pfade[str(wissen_ordner)] = "read"
     dateiregeln = ", ".join(f"{json.dumps(pfad, ensure_ascii=False)}={json.dumps(zugriff)}"
                            for pfad, zugriff in pfade.items())
     regeln = [
@@ -576,6 +580,8 @@ def bauer_ausfuehren(bauer: str, projektordner: Path | str, auftragstext: str,
         stufe = "standard" if rechte == "normal" else rechte
         vertrauensstufe = aw.vertrauen_gedeckelt(werte, name, vertrauen_hoechstens)
         werkzeuge = aw.Werkzeugzettel(zettel, vertrauensstufe)
+        # Erst hier: Rechte und Werkzeugzettel stammen allein aus dem Auftrag.
+        eingabetext = stammwissen.mit_vorspann(projekt, auftragstext)
         befehl = befehl_bauen(modell, projekt, ausgabedatei, rechte, werkzeuge, programm=_codex_programm(werte))
         try:
             prozess = starter(befehl, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -606,7 +612,7 @@ def bauer_ausfuehren(bauer: str, projektordner: Path | str, auftragstext: str,
 
         def _lesen() -> None:
             try:
-                prozess.stdin.write(auftragstext)
+                prozess.stdin.write(eingabetext)
                 prozess.stdin.close()
             except (OSError, ValueError):
                 pass

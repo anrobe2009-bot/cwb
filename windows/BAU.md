@@ -14,8 +14,7 @@ Der UpgradeCode `A20246BE-E4A8-4F39-A782-936484650F35` bleibt für alle CWB-x64-
 2. `laufzeit.py` kopiert die Programmdateien und bereitet die Anforderungen für
    den Build vor. pip installiert die Windows-x64-Wheels unter
    `python/Lib/site-packages`. Für die verwendeten Qt-Module reicht
-   PySide6-Essentials. Die optionale Index- und Gedächtnisfunktion ist im
-   Minimalpaket ausgelassen. CWB erzeugt Sprach- und Tondaten bei Bedarf im
+   PySide6-Essentials. CWB erzeugt Sprach- und Tondaten bei Bedarf im
    Benutzerdatenordner. Die vorhandene Grafik liegt unter `bilder/`.
 3. Der Workflow kompiliert `windows/cwb_starten_windows.cs` mit dem
    x64-C#-Compiler aus dem .NET Framework als Windows-Anwendung mit dem Symbol `windows/cwb.ico` (`/win32icon`) und legt
@@ -45,3 +44,7 @@ Schlüssel gelöscht werden sollen. Gelöscht werden nur bekannte CWB-Einträge
 
 Die MSI braucht eigene Fortschritts- und Abschlussfenster. Ohne sie läuft die
 Installation minutenlang unsichtbar und wirkt wie ein Hänger.
+
+## Bau in einer virtuellen Maschine
+
+Für den Bau in einer virtuellen Maschine die exportierten Quelldateien in den Gast übertragen.

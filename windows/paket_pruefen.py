@@ -17,7 +17,7 @@ PROGRAMMDATEIEN = {
 }
 PROGRAMMDATEIEN.update(
     datei.relative_to(PROJEKT).as_posix()
-    for ordner in ("core", "memory_hub", "index")
+    for ordner in ("core",)
     for datei in (PROJEKT / ordner).glob("*.py")
     if datei.is_file() and not datei.is_symlink() and not datei.name.startswith("test_")
 )

@@ -363,9 +363,7 @@ class Ordnergrenze:
         """Name der Freigabe, in der der Pfad liegt, sonst None. Die Liste
         (Einstellungen, Reiter Freigaben) wird bei jeder Pruefung neu
         gelesen, damit Aenderungen dort sofort wirken, ohne Neustart.
-        Zusatzprojekte bleiben gegeneinander isoliert - memory_hub und
-        index/ brauchen hier keine Sonderrolle mehr, sie liegen als feste
-        Unterordner innerhalb von CWB selbst. Die Geheimnis-Sperre in
+        Zusatzprojekte bleiben gegeneinander isoliert. Die Geheimnis-Sperre in
         pruefe() wird vorher geprueft und gilt unveraendert weiter."""
         for eintrag in freigaben_lesen():
             try:

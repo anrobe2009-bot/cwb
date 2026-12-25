@@ -166,8 +166,8 @@ class WaechterKnopf(QWidget):
         self.setWindowFlags(Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool)
         self.setAttribute(Qt.WA_ShowWithoutActivating)
         self.setObjectName("waechterKnopf")
-        self.setAccessibleName("CWB-Zustand")
-        self.setWindowTitle("CWB")
+        self.setAccessibleName("CWB-Wächter")
+        self.setWindowTitle("CWB-Wächter")
 
         try:
             qss = (CWB_WURZEL / "waechter.qss").read_text(encoding="utf-8")
@@ -355,8 +355,8 @@ def main() -> None:
     anwendung = QApplication(sys.argv)
     sprecher = Sprecher()
     sprecher.ansage_hook = AnsageBruecke(anwendung).senden
+    # Unsichtbar, bis er gebraucht wird: nie ein zweites Fenster neben CWB.
     fenster = WaechterKnopf(sprecher)
-    fenster.show()
 
     waechter = Waechter(fenster)
     uhr = QTimer(anwendung)

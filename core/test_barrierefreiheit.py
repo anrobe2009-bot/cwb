@@ -90,17 +90,17 @@ class HauptfensterTest(unittest.TestCase):
             widget = widget.nextInFocusChain()
         return kette
 
-    def test_tab_reihenfolge_eingabe_senden_verlauf_kopfzeile_kacheln(self):
+    def test_tab_reihenfolge_von_oben_nach_unten(self):
         kette = self._kette()
+        start = kette.index(self.bank.pauseknopf)
+        kette = kette[start:] + kette[:start]
         kopf = self.bank.ausgabekopf
-        self.assertEqual(kette[:4], [self.bank.eingabe, self.bank.senden,
-                                     self.bank.verlauf, self.bank.kopieren])
         stellen = {id(w): i for i, w in enumerate(kette)}
-        for chip in (kopf.bruecke_anzeige, kopf.leitstand_anzeige):
-            self.assertGreater(stellen[id(chip)], stellen[id(self.bank.kopieren)])
-        for kachel in self.bank.kacheln.sichtbare() if hasattr(self.bank.kacheln, "sichtbare") \
-                else [k for k in self.bank.kacheln.kacheln if not k.verborgen]:
-            self.assertGreater(stellen[id(kachel)], stellen[id(kopf.leitstand_anzeige)])
+        folge = [self.bank.pauseknopf, *self.bank.kacheln.kacheln,
+                 kopf.bruecke_anzeige, self.bank.kopieren, self.bank.verlauf,
+                 self.bank.eingabe, self.bank.senden]
+        orte = [stellen[id(w)] for w in folge if id(w) in stellen]
+        self.assertEqual(orte, sorted(orte))
 
     def test_tab_kette_enthaelt_alle_fokussierbaren_ohne_luecke(self):
         kette = {id(w) for w in self._kette()}

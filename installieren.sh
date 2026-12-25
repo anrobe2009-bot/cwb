@@ -14,9 +14,6 @@ fragen() {
 fragen "$hinweis" || exit 0
 python3 -m venv .venv
 .venv/bin/python -m pip install -r requirements.txt
-if fragen "Optionalen lokalen Code-Index installieren? Beim ersten Indexaufbau wird ein Modell heruntergeladen."; then
-  .venv/bin/python -m pip install -r requirements-gedaechtnis.txt
-fi
 .venv/bin/python - "$PWD" <<'DESKTOP'
 import os
 import sys

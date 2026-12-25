@@ -215,7 +215,12 @@ def ereignis_uebersetzen(zeile: str):
     if typ != "item.completed":
         return "", "", ""
     if art == "agent_message":
-        return "antwort", "text", _fertig_machen(item.get("text") or "", "text", "Modelltext")
+        try:
+            from .stammwissen import ohne_block
+        except ImportError:
+            from stammwissen import ohne_block
+        sichtbar = ohne_block(item.get("text") or "")
+        return "antwort", "text", _fertig_machen(sichtbar, "text", "Modelltext")
     if art == "reasoning":
         return "denkt", "text", _fertig_machen(item.get("text") or "", "text", "Denkschritt")
     if art == "file_change":

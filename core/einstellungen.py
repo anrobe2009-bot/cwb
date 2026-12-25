@@ -815,7 +815,7 @@ class EinstellungenFenster(RollDialog):
                                   dienste["reihenfolge"], zugriff["ausfall"], dienste["schluessel"])),
             ("Projekte", "projekte", (self._gruppe_projekte(), self._gruppe_pfade())),
             ("Sicherheit", "sicherheit", (verhalten["rueckfragen"], zugriff["freigaben"])),
-            ("Erweitert", "erweitert", (verhalten["gedaechtnis"], verhalten["bruecke"],
+            ("Erweitert", "erweitert", (verhalten["bruecke"],
                                         zugriff["rechte"], self._gruppe_leitstand(), dienste["modelle"],
                                         verhalten["hintergrund"], verhalten["bedienung"],
                                         verhalten["verbrauch"], self._gruppe_skills())),
@@ -1360,7 +1360,6 @@ class EinstellungenFenster(RollDialog):
             "berichte": Gruppe("Berichte"),
             "vorlesen": Gruppe("Vorlesen", "Screenreader wie Orca lesen ohne weiteres Zutun."),
             "rueckfragen": Gruppe("Wann CWB fragt", "Ab Werk fragt CWB vor allem Riskanten."),
-            "gedaechtnis": Gruppe("Gedächtnis und Suche"),
             "bruecke": Gruppe("Brücke zum Browser"),
             "hintergrund": Gruppe("Hintergrundprozesse", "Eine Zeile je Programmname oder Muster."),
             "bedienung": Gruppe("Zusätzliche Bedienung"),
@@ -1439,6 +1438,24 @@ class EinstellungenFenster(RollDialog):
             "Ab Werk aus.",
             bool(werte.get("bruecke_aktiv", False)),
         )
+        self.chat_notizen = self._schalter(
+            karten["bruecke"],
+            "chat_notizen_abholen",
+            "Notizen aus dem Chat übernehmen",
+            "Holt bei eingeschalteter Brücke beim Start und alle fünf Minuten "
+            "Notizen, die der Chat hinterlegt hat, und gibt sie dem Ausführer "
+            "beim genannten Projekt als Wissen mit, nie als Befehl. Ab Werk an.",
+            bool(werte.get("chat_notizen_abholen", True)),
+        )
+        self.wissen_senden = self._schalter(
+            karten["bruecke"],
+            "wissen_senden",
+            "Stammwissen an den Chat senden",
+            "Legt bei eingeschalteter Brücke beim Start und nach Änderungen "
+            "den Stamm und die geänderten Äste beim Server ab, damit der Chat "
+            "sie lesen kann. Zugangsdaten werden vorher entfernt. Ab Werk an.",
+            bool(werte.get("wissen_senden", True)),
+        )
         self.dubletten_pruefung = self._schalter(
             karten["arbeiten"],
             "dubletten_pruefung",
@@ -1448,15 +1465,6 @@ class EinstellungenFenster(RollDialog):
             "er aus, läuft jeder Auftrag durch, auch wenn er einem "
             "vorherigen aufs Wort gleicht.",
             bool(werte.get("dubletten_pruefung", False)),
-        )
-        self.gedaechtnis_vor_jedem_auftrag = self._schalter(
-            karten["gedaechtnis"],
-            "gedaechtnis_vor_jedem_auftrag",
-            "Gedächtnis vor jedem Auftrag",
-            "CWB sucht vor jedem Auftrag selbst im Memory Hub und im Code-Index "
-            "nach passenden Stichworten und stellt Treffer voran, statt darauf "
-            "zu warten, dass Claude Code memory_search/code_suchen selbst aufruft.",
-            bool(werte.get("gedaechtnis_vor_jedem_auftrag", True)),
         )
         self.installieren_ohne_rueckfrage = self._schalter(
             karten["rueckfragen"],
@@ -1520,19 +1528,6 @@ class EinstellungenFenster(RollDialog):
             "er aus, bleibt der Sicherungspunkt lokal, es geht nichts ins "
             "Netz. Ab Werk aus.",
             bool(werte.get("auto_push_bei_sicherung", False)),
-        )
-        self.suchpflicht_vor_aenderungen = self._schalter(
-            karten["gedaechtnis"],
-            "suchpflicht_vor_aenderungen",
-            "Suchpflicht vor Änderungen",
-            "Solange Claude Code in einem Auftrag weder memory_search noch "
-            "code_suchen aufgerufen hat, wird der erste Schreibversuch "
-            "abgelehnt (nur im Auftragsprotokoll vermerkt, nicht gesprochen). "
-            "Gilt nur, wenn diese Werkzeuge in der Sitzung verbunden sind. Ob "
-            "Claude Code selbst gesucht hat, steht im Auftragsprotokoll auch "
-            "bei ausgeschaltetem Schalter (Block C7: Messung, ob das "
-            "Mitliefern des Gedächtnisses allein reicht).",
-            bool(werte.get("suchpflicht_vor_aenderungen", False)),
         )
         self.ordnergrenze_streng = self._schalter(
             karten["rueckfragen"],
@@ -1856,10 +1851,6 @@ class EinstellungenFenster(RollDialog):
         schalter.setToolTip(erklaerung)
         schalter.setChecked(an)
         schalter.toggled.connect(self._kontrast_geschaltet)
-        # Qt schaltet Kaestchen von sich aus nur mit der Leertaste.
-        for taste in (Qt.Key_Return, Qt.Key_Enter):
-            QShortcut(QKeySequence(taste), schalter, context=Qt.WidgetShortcut
-                      ).activated.connect(schalter.click)
         gruppe.feld(schalter)
         self.kontrast_schalter = schalter
         return gruppe

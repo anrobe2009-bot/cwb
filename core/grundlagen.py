@@ -22,7 +22,7 @@ from PySide6.QtCore import QEvent, QObject, QRect, QtMsgType, QTimer, qInstallMe
 from PySide6.QtWidgets import QApplication
 
 # Die Einstellungsdatei und alle einstellbaren Pfade liegen in pfade.py, weil
-# auch Module ohne Oberflaeche (sicherheit.py, wissen.py) dort lesen muessen.
+# auch Module ohne Oberflaeche (sicherheit.py) dort lesen muessen.
 try:
     from . import systemdarstellung
     from .bildschirm import einpassen, startbereich
@@ -449,7 +449,7 @@ def such_effizienz_details() -> dict:
         "text_kurz": text_kurz,
         "hinweis": (
             "Die Ersparnis ist eine Schätzung auf Basis des Grundwerts "
-            "als Messlatte für die Suche ohne Chroma-Index und Memory Hub."
+            "als Messlatte für die Suche ohne Stammwissen."
         ),
     }
 

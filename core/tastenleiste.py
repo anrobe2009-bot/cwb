@@ -109,16 +109,6 @@ class Kachel(QPushButton):
             feld.setFocusPolicy(Qt.NoFocus)
             aufbau.addWidget(feld)
 
-    def keyPressEvent(self, ereignis) -> None:
-        """Leertaste klickt von Haus aus; die Eingabetaste tut es hier auch,
-        damit eine Kachel mit beiden Tasten ausloesbar ist."""
-        if ereignis.key() in (Qt.Key_Return, Qt.Key_Enter):
-            if not ereignis.isAutoRepeat() and self.isEnabled():
-                self.click()
-            ereignis.accept()
-            return
-        super().keyPressEvent(ereignis)
-
     def sizeHint(self) -> QSize:
         """QPushButton kennt die beiden eingebetteten Labels nicht."""
         rand = self.layout().contentsMargins()

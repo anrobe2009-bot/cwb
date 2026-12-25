@@ -3,7 +3,9 @@
   <Package Name="CWB" Manufacturer="CWB" Version="$(var.Version)"
            UpgradeCode="A20246BE-E4A8-4F39-A782-936484650F35"
            Scope="perMachine" Language="1031">
-    <MajorUpgrade DowngradeErrorMessage="Eine neuere Version von CWB ist bereits installiert." />
+    <!-- Gleiche Versionsnummer ersetzt die Testfassung, statt sich daneben einzutragen. -->
+    <MajorUpgrade AllowSameVersionUpgrades="yes"
+                  DowngradeErrorMessage="Eine neuere Version von CWB ist bereits installiert." />
     <!-- Keine Neustartabfrage und kein automatischer Neustart durch Windows Installer. -->
     <Property Id="REBOOT" Value="ReallySuppress" />
     <MediaTemplate EmbedCab="yes" />
