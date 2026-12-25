@@ -1,9 +1,9 @@
 # Barrierefreiheit in CWB 1.19.1
 
-Gebaut und selbst geprüft nach DIN EN 301 549 und WCAG 2.2, Stufe AA. Prüfung mit KI-Unterstützung und automatischen Tastaturtests. Keine Prüfung durch Dritte. Die Windows-Fassung ist mit NVDA getestet.
+Wir halten uns an die Vorgaben der DIN EN 301 549, soweit es uns möglich ist. Nicht geprüft und nicht zertifiziert. Die Windows-Fassung ist mit NVDA getestet.
 
-**Umfang der bisherigen Prüfung**  
-Unter Linux und Windows im täglichen Einsatz getestet. Die Windows-Fassung ist auch mit NVDA getestet. Dazu kommen Tastaturtests, Kontrastberechnungen und Tests mit simulierten Screenreadern. Noch nicht eigens geprüft sind Orca, Systemdialoge, der Fokuswechsel zwischen Fenstern und die Darstellung bei 200 %.
+**Umfang der bisherigen Tests**  
+Unter Linux und Windows im täglichen Einsatz getestet. Die Windows-Fassung ist auch mit NVDA getestet. Dazu kommen Tastaturtests, Kontrastberechnungen und Tests mit simulierten Screenreadern. Noch nicht eigens getestet sind Orca, Systemdialoge, der Fokuswechsel zwischen Fenstern und die Darstellung bei 200 %.
 
 ## Bedienung ohne Maus
 
