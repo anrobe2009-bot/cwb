@@ -1,12 +1,13 @@
 # CWB 1.19.1
 
-CWB ist eine per Tastatur bedienbare grafische Werkbank für Claude Code mit optionaler Sprachausgabe.
+CWB ist eine per Tastatur bedienbare grafische Werkbank für Claude Code, gemacht für die Nutzung mit Screenreader (NVDA, Orca).
 
 ## Voraussetzungen und Installation
 
-Nur Linux getestet. Du brauchst Python mit dem Modul `venv`, Git, eine grafische Sitzung
+Unter Linux und Windows im täglichen Einsatz getestet. Die Windows-Fassung ist auch mit NVDA getestet.
+Die folgenden Schritte gelten für Linux. Du brauchst Python mit dem Modul `venv`, Git, eine grafische Sitzung
 und einen eigenen Claude-Code-Zugang per Abo oder API. Für Codex brauchst du einen
-eigenen Zugang. Codex ist optional. Paketinstallation und Edge-TTS benötigen Internet.
+eigenen Zugang. Codex ist optional. Die Paketinstallation benötigt Internet.
 
 Entpacke das Archiv in einen dauerhaft beschreibbaren Ordner. Starte dort
 `./installieren.sh` und bestätige den Haftungshinweis. Anschließend startest du
@@ -18,7 +19,7 @@ einen Ordner für dein erstes Projekt an.
 
 CWB erzeugt seine Einstellungsvorlage unter `~/.config/cwb/einstellungen.json`
 (bzw. unter `XDG_CONFIG_HOME`) und legt `~/CWB-Projekte` an. Eigene
-Ordner und die Sprachstimme stellst du über F12 oder in der JSON-Datei ein.
+Ordner stellst du über F12 oder in der JSON-Datei ein.
 Die Brücke und automatische Zustellung zum Claude-Chat, Leitstand und Nachtplan, Wächter, Browser-Kontingentleser
 und Kontingent-Zeitplan starten in der Voreinstellung ausgeschaltet.
 Für Fensterübergabe wird unter Linux X11 mit `xdotool` benötigt. Der optionale

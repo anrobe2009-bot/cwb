@@ -72,7 +72,7 @@ das Modell zurück.
 
 ## Voraussetzungen
 
-- Linux mit grafischer Sitzung. Nur Linux ist getestet.
+- Linux mit grafischer Sitzung. Unter Linux und Windows im täglichen Einsatz getestet. Die Windows-Fassung ist auch mit NVDA getestet.
 - Python 3 mit dem Modul venv, dazu Git.
 - Ein eigener Claude-Code-Zugang, in Claude Code angemeldet.
 - Internet für die Installation der Pakete.
@@ -81,7 +81,7 @@ das Modell zurück.
 
 ## Installation
 
-1. Entpacke das ZIP in einen dauerhaft beschreibbaren Ordner.
+1. Entpacke das Archiv in einen dauerhaft beschreibbaren Ordner.
 2. Starte dort `./installieren.sh`.
 3. Bestätige den Haftungshinweis: Nutzung auf eigene Gefahr, keine Haftung im gesetzlich zulässigen Umfang. Ohne Bestätigung wird nichts installiert.
 4. Das Skript legt die Umgebung `.venv` an und installiert die Pakete aus `requirements.txt`.
@@ -96,7 +96,7 @@ Gestartet wird über das Anwendungsmenü oder mit `./cwb_starten.sh`.
 
 Beim ersten Start zeigt CWB einen Willkommensdialog, legt die Einstellungsvorlage an und erzeugt den Ordner `~/CWB-Projekte`. Die Einstellungen liegen in `einstellungen.json` im Konfigurationsordner (`~/.config/cwb/` bzw. unter `XDG_CONFIG_HOME`), die Daten (Gedächtnis, Index) unter `~/.local/share/cwb-public`. Der Memory Hub beginnt mit einer leeren Datenbank.
 
-Beim ersten Start legt CWB außerdem die Ordner `.toene` und `.stimmen` im Paketordner an (Signaltöne und zwischengespeicherte Sätze).
+Beim ersten Start legt CWB außerdem den Ordner `.toene` im Paketordner an (Signaltöne).
 
 Mit **Vorhandenes Projekt öffnen** wählst du ein bekanntes Projekt mit den
 Pfeiltasten und Eingabe. Über **Anderen Ordner wählen...** öffnest du einen

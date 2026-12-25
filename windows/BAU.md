@@ -1,6 +1,6 @@
 # CWB für Windows x64 bauen
 
-Die Windows-Fassung ist nur teilweise erprobt. Der Workflow `windows-paket.yml` wird in
+Die Windows-Fassung ist im täglichen Einsatz und mit NVDA getestet. Der Workflow `windows-paket.yml` wird in
 GitHub Actions manuell auf `windows-latest` gestartet. Er liest die Version aus
 `VERSION` und stellt MSI, ZIP und `SHA256SUMS.txt` als Artefakt bereit.
 Der UpgradeCode `A20246BE-E4A8-4F39-A782-936484650F35` bleibt für alle CWB-x64-MSI-Versionen gleich.
