@@ -12,7 +12,10 @@ import re
 import shlex
 import shutil
 import subprocess
+import sys
 import time
+import zipfile
+from uuid import uuid4
 from dataclasses import dataclass, field
 from datetime import datetime
 from enum import Enum
@@ -20,7 +23,9 @@ from pathlib import Path
 from typing import Callable, Iterable
 
 try:
+    from .datenordner import datenordner
     from .pfade import (
+        LOG_DATEI,
         einstellungen_lesen,
         freigaben_lesen,
         log_einrichten,
@@ -28,7 +33,9 @@ try:
         zusatzprojekte_lesen,
     )
 except ImportError:
+    from datenordner import datenordner
     from pfade import (
+        LOG_DATEI,
         einstellungen_lesen,
         freigaben_lesen,
         log_einrichten,
@@ -37,7 +44,6 @@ except ImportError:
     )
 
 CWB_WURZEL = Path(__file__).resolve().parent.parent
-LOG_DATEI = CWB_WURZEL / "cwb_fehler.log"
 
 log_einrichten()
 log = logging.getLogger("cwb.sicherheit")
@@ -652,7 +658,7 @@ class Sicherungspunkt:
     zeitpunkt: datetime
     auftrag: str
     war_sauber: bool = False
-    archiv: Path | None = None  # Rueckfall ohne git: tar.zst-Kopie des Projekts
+    archiv: Path | None = None  # Rueckfall ohne git: Archivkopie des Projekts
 
     def ansage(self) -> str:
         uhr = self.zeitpunkt.strftime("%H:%M")
@@ -669,7 +675,7 @@ class GitNetz:
         self.verfuegbar = shutil.which("git") is not None
         # Genauer Grund und Abhilfe des letzten Misserfolgs - fuer den Bericht.
         self.letzter_grund = ""
-        if not self.verfuegbar:
+        if not self.verfuegbar and sys.platform != "win32":
             log.error("Git nicht gefunden - Sicherungspunkte nicht moeglich")
 
     # -- innere Hilfen ------------------------------------------------------
@@ -820,13 +826,16 @@ class GitNetz:
     def sicherungspunkt(self, auftrag: str) -> Sicherungspunkt | None:
         """Vor jedem Auftrag aufrufen. Gibt den Punkt zum Zurueckrollen zurueck.
 
-        Scheitert git, greift eine tar.zst-Kopie des Projektordners als
+        Scheitert git, greift eine Archivkopie des Projektordners als
         Rueckfall; `letzter_grund` nennt dann Grund und Abhilfe."""
         self.letzter_grund = ""
         kurz = " ".join(auftrag.split())[:120] or "ohne Beschreibung"
         grund = ""
         if not self.verfuegbar:
-            grund = "git ist nicht installiert (Abhilfe: sudo apt install git)"
+            if sys.platform == "win32":
+                grund = "Git ist nicht installiert, es wird eine einfache Sicherungskopie angelegt."
+            else:
+                grund = "git ist nicht installiert (Abhilfe: sudo apt install git)"
         elif not self.ist_repository() and not self.einrichten():
             grund = ("Repository liess sich nicht anlegen, Einzelheiten in "
                      "cwb_fehler.log (Abhilfe: im Projektordner 'git init' von Hand pruefen)")
@@ -854,8 +863,54 @@ class GitNetz:
                     grund += " (Abhilfe: Projekt ist sehr gross, grosse Dateien in .gitignore aufnehmen)"
         return self._archiv_sicherung(kurz, grund)
 
+    def _zip_sicherung(self, kurz: str, grund: str) -> Sicherungspunkt | None:
+        """Windows-Rückfall ohne externe Programme, mit Projektordner im ZIP."""
+        zeit = datetime.now()
+        basis = (datenordner() / "sicherungen").resolve()
+        ordner = basis / self.projekt.name
+        ziel = ordner / f"{zeit:%Y-%m-%d_%H-%M-%S}_{uuid4().hex[:8]}.zip"
+        teil = ziel.with_suffix(".teil")
+        auslassen = {".cwb", ".git", "node_modules", "__pycache__", "venv", ".venv"}
+
+        def aufnehmen(archiv, pfad):
+            # scandir meldet auch unlesbare Unterordner. Keine Verweise auf
+            # fremde Verzeichnisse oder auf frühere Sicherungen verfolgen.
+            archiv.write(pfad, pfad.relative_to(self.projekt.parent))
+            with os.scandir(pfad) as eintraege:
+                for eintrag in eintraege:
+                    quelle = Path(eintrag.path)
+                    if (eintrag.name.casefold() in auslassen or eintrag.is_symlink()
+                            or (hasattr(quelle, "is_junction") and quelle.is_junction())
+                            or quelle == basis):
+                        continue
+                    if eintrag.is_dir(follow_symlinks=False):
+                        aufnehmen(archiv, quelle)
+                    elif eintrag.is_file(follow_symlinks=False):
+                        archiv.write(quelle, quelle.relative_to(self.projekt.parent))
+
+        log.info("%s", grund)
+        try:
+            if ordner.is_relative_to(self.projekt) and self.projekt.is_relative_to(basis):
+                raise ValueError("Projekt liegt im Zielordner der Sicherung.")
+            ordner.mkdir(parents=True, exist_ok=True)
+            with zipfile.ZipFile(teil, "x", zipfile.ZIP_DEFLATED, strict_timestamps=False) as archiv:
+                aufnehmen(archiv, self.projekt)
+            teil.replace(ziel)
+        except (OSError, ValueError, RuntimeError, zipfile.LargeZipFile) as fehler:
+            self.letzter_grund = f"Sicherungskopie fehlgeschlagen: {fehler}"
+            log.error("%s", self.letzter_grund)
+            try:
+                teil.unlink(missing_ok=True)
+            except OSError:
+                log.warning("Unvollständige Sicherung nicht löschbar: %s", teil)
+            return None
+        log.info("Sicherungskopie angelegt: %s", ziel)
+        return Sicherungspunkt(f"archiv:{ziel}", zeit, kurz, False, archiv=ziel)
+
     def _archiv_sicherung(self, kurz: str, git_grund: str) -> Sicherungspunkt | None:
-        """Rueckfall ohne git: tar.zst des Projektordners nach ~/sicherungen."""
+        """Windows nutzt ZIP im Datenordner, Linux tar.zst unter ~/sicherungen."""
+        if sys.platform == "win32":
+            return self._zip_sicherung(kurz, git_grund)
         ziel_ordner = Path.home() / "sicherungen" / self.projekt.name
         zeit = datetime.now()
         ziel = ziel_ordner / f"{zeit:%Y-%m-%d_%H-%M-%S}.tar.zst"
@@ -891,6 +946,10 @@ class GitNetz:
     def archiv_wiederherstellen(archiv: Path, ziel: Path) -> None:
         """Entpackt eine Archivkopie in einen leeren Ordner (Test, Notfall)."""
         Path(ziel).mkdir(parents=True, exist_ok=True)
+        if archiv.suffix.lower() == ".zip":
+            with zipfile.ZipFile(archiv) as kopie:
+                kopie.extractall(ziel)
+            return
         subprocess.run(["tar", "--zstd", "-xf", str(archiv), "-C", str(ziel)],
                        check=True, capture_output=True, timeout=GitNetz.LANGE_ZEITGRENZE)
 
@@ -926,6 +985,8 @@ class GitNetz:
 
     def geaenderte_dateien(self, punkt: Sicherungspunkt) -> list[str]:
         """Was sich seit dem Sicherungspunkt geaendert hat - fuer die Ansage."""
+        if punkt.archiv and punkt.archiv.suffix == ".zip":
+            return []
         if not self.ist_repository():
             return []
         try:
@@ -955,6 +1016,9 @@ class GitNetz:
 
     def auftrag_zurueckbauen(self, punkt: Sicherungspunkt) -> bool:
         """Stellt nur Änderungen seit dem Sicherungspunkt pfadweise wieder her."""
+        if punkt.archiv and punkt.archiv.suffix == ".zip":
+            log.warning("Kein automatischer Rückbau mit ZIP-Kopie: %s", punkt.archiv)
+            return False
         if self._git("rev-parse", "HEAD").stdout.strip() != punkt.kennung:
             log.error("Rückbau angehalten: HEAD hat sich seit dem Sicherungspunkt geändert")
             return False
@@ -979,6 +1043,9 @@ class GitNetz:
         der Rollback selbst trotzdem erfolgreich - das darf nicht als
         gescheitert gemeldet werden, nur der betroffene Pfad wird genannt."""
         if punkt.archiv:
+            if punkt.archiv.suffix.lower() == ".zip":
+                return Urteil(Stufe.VERBOTEN, f"Sicherungskopie {punkt.archiv} im Explorer "
+                              "über „Alle extrahieren“ in einen leeren Ordner entpacken.")
             return Urteil(Stufe.VERBOTEN,
                           f"Nur eine Archivkopie vorhanden: {punkt.archiv}. "
                           "Zum Zurueckholen in einen leeren Ordner entpacken: "
@@ -1026,6 +1093,7 @@ def projekte_finden(wurzel: Path | None = None) -> list[Projekt]:
     Beachtung der Gross-/Kleinschreibung) oder gleicher Pfad erscheint einmal;
     ein Zusatzprojekt mit dem Namen eines Ordners behaelt seinen Pfad."""
     gefunden: list[Projekt] = []
+    standardliste = wurzel is None
 
     if wurzel is None:
         wurzel = projektwurzel()
@@ -1068,6 +1136,15 @@ def projekte_finden(wurzel: Path | None = None) -> list[Projekt]:
         else:
             gefunden.append(neu)
         anzahl_zusatz += 1
+
+    # Bei einer eigenen Projektwurzel bleibt die installierte Chat-Kopie
+    # über denselben Namen wie in der Eingangsordner-Zuordnung erreichbar.
+    if standardliste and sys.platform == "linux":
+        chat = CWB_WURZEL.parent / "cwb_chat"
+        if (chat / "core" / "fenster.py").is_file():
+            ziel = chat.resolve()
+            if not any(p.name.casefold() == "cwb_chat" or p.pfad == ziel for p in gefunden):
+                gefunden.append(Projekt("cwb_chat", ziel, (chat / ".git").is_dir()))
 
     log.info("%d Projektordner, %d Zusatzprojekte (Wurzel: %s)",
              anzahl_ordner, anzahl_zusatz, wurzel)

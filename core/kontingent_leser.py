@@ -1,4 +1,7 @@
-"""Kontingent-Leser: Claude-Limits aus dem Ratenlimit-Ereignis, Codex aus Dateien.
+"""Kontingent-Leser für Claude, Codex und OpenRouter.
+
+Alle fünf Minuten fragt der Leser den Verbrauch über Claude Code und die
+OpenRouter-Kostenabfrage ab. Der lokale Stand wird jede Minute geprüft.
 
 Es wird kein Browser gestartet und keine Seite geöffnet (claude.ai und
 chatgpt.com bleiben außen vor). Claude: Das Claude-Programm meldet im
@@ -11,23 +14,25 @@ nie wird ein Wert geraten, der nicht als Schätzung gekennzeichnet ist.
 
 import logging
 import threading
+import time
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
 
 try:
-    from .zeit import zeitzone_laden
-    from . import claude_limits, codex_limits
+    from . import claude_limits, codex_limits, kontingent_abfrage
     from .claude_limits import lokal_naiv  # noqa: F401 (von fenster.py genutzt)
 except ImportError:  # Start ohne Paket
-    from zeit import zeitzone_laden
     import claude_limits
     import codex_limits
+    import kontingent_abfrage
     from claude_limits import lokal_naiv  # noqa: F401
 
 log = logging.getLogger("cwb.kontingent_leser")
 
-ZEITZONE = zeitzone_laden("Europe/Berlin")
-TAKT_SEKUNDEN = 15 * 60
+ZEITZONE = ZoneInfo("Europe/Berlin")
+TAKT_SEKUNDEN = 60
+ABFRAGE_SEKUNDEN = 5 * 60
 VERALTET_NACH = timedelta(minutes=45)
 
 
@@ -68,7 +73,7 @@ class KontingentLeser:
         self._codex_quelle = codex_quelle or codex_limits.lesen
         # Quelle der Ratenlimit-Einträge (Standard: kontingent.json) und der
         # Einstellungen (für den Von-Hand-Wochenwert); in Tests ersetzbar.
-        self._fenster_quelle = fenster_quelle or claude_limits.laden
+        self._fenster_quelle = fenster_quelle
         self.werte_quelle = werte_quelle or (lambda: {})
         self._bei_aenderung = bei_aenderung
         self._uhr = uhr
@@ -77,35 +82,40 @@ class KontingentLeser:
         self._ende = threading.Event()
         self.messungen = {name: Messung() for name in ("claude", "codex")}
         self.fenster = {}
+        self.abfragefehler = {}
+        self.router = Messung()
+        self._naechste_abfrage = 0
 
     def claude_lesen(self):
         """Baut den Claude-Stand aus den gemerkten Ratenlimit-Einträgen. Ohne
         Eintrag gilt die Woche als Schätzung nach der Uhr, die Sitzung bleibt
         unbekannt (None). Kein Browser, keine Anmeldung."""
         jetzt = self._uhr()
-        try:
-            fenster = self._fenster_quelle()
-            woche = claude_limits.woche_stand(fenster, self.werte_quelle(), jetzt)
-            sitzung, sitzung_reset = claude_limits.sitzung_stand(fenster, jetzt)
-        except Exception as fehler:  # noqa: BLE001
-            grund = f"claude: unerwarteter Fehler {type(fehler).__name__}: {fehler}"
-            log.exception("Claude-Limits lesen: %s", grund)
-            with self._sperre:
-                self.messungen["claude"] = replace(self.messungen["claude"], fehler=grund)
-            self._melden()
-            return self.messungen["claude"]
-        werte = ClaudeWerte(sitzung, sitzung_reset, woche.prozent, woche.reset, woche.art)
-        # Messzeit: nur ein echter Messwert hat eine; Schätzung hat keine.
-        gemessen = woche.stand if woche.gemessen else None
         with self._sperre:
             vorher = self.messungen["claude"].werte
-            self.fenster = fenster
-            self.messungen["claude"] = Messung(werte, gemessen)
-        if werte != vorher:
-            log.info("Claude-Stand: Woche %.0f %% (%s), Sitzung %s", werte.woche_prozent,
-                     werte.woche_art, sitzung)
+            try:
+                if self._fenster_quelle is None:
+                    fenster, verbrauch = claude_limits.messstaende()
+                else:
+                    fenster = verbrauch = self._fenster_quelle()
+                woche = claude_limits.woche_stand(verbrauch, self.werte_quelle(), jetzt)
+                sitzung, sitzung_reset = claude_limits.sitzung_stand(verbrauch, jetzt)
+            except Exception as fehler:  # noqa: BLE001
+                grund = f"Claude: unerwarteter Fehler beim Lesen ({type(fehler).__name__})."
+                log.exception("Claude-Limits lesen: %s", grund)
+                self.messungen["claude"] = replace(self.messungen["claude"], fehler=grund)
+            else:
+                werte = ClaudeWerte(sitzung, sitzung_reset, woche.prozent, woche.reset, woche.art)
+                gemessen = woche.stand if woche.gemessen else None
+                self.fenster = fenster
+                self.messungen["claude"] = Messung(werte, gemessen)
+            messung = self.messungen["claude"]
+        if messung.fehler or messung.werte != vorher:
+            if not messung.fehler:
+                log.info("Claude-Stand: Woche %.0f %% (%s), Sitzung %s", werte.woche_prozent,
+                         werte.woche_art, sitzung)
             self._melden()
-        return self.messungen["claude"]
+        return messung
 
     def claude_woche_warnung(self, jetzt=None):
         """(warnt, Prozent): Wochenwarnung des SDK (nur Anzeige, sperrt nicht)."""
@@ -140,7 +150,7 @@ class KontingentLeser:
         except codex_limits.CodexFehler as fehler:
             grund = f"codex: {fehler}"
         except Exception as fehler:  # noqa: BLE001
-            grund = f"codex: unerwarteter Fehler {type(fehler).__name__}: {fehler}"
+            grund = f"Codex-Dateien nicht lesbar ({type(fehler).__name__})."
             log.exception("Codex-Limits lesen: %s", grund)
         else:
             with self._sperre:
@@ -184,6 +194,28 @@ class KontingentLeser:
             return f"Codex wieder ab {stand.woche.reset:%H:%M}"
         return ""
 
+    def codex_anzeige(self):
+        messung = self.werte("codex")
+        stand = messung.werte
+        if not stand:
+            return messung.fehler or "Codex wird geprüft."
+        teile = []
+        for name, wert in (("5 Stunden", stand.fuenf), ("Woche", stand.woche)):
+            if not wert:
+                teile.append(f"{name}: Kein Messwert in der Sitzung.")
+            elif wert.abgeleitet or wert.reset <= self._uhr():
+                teile.append(f"{name}: Seit der Rücksetzung liegt keine Messung vor.")
+            else:
+                teile.append(f"{name}: {wert.prozent:g} % verbraucht, "
+                             f"{100-wert.prozent:g} % übrig · Rücksetzung "
+                             f"{wert.reset.astimezone():%d.%m. %H:%M}")
+        teile.append(f"Messung {stand.gemessen.astimezone():%d.%m. %H:%M}")
+        if stand.alt(self._uhr()):
+            teile.append("Die Sitzungsmessung ist veraltet.")
+        if messung.fehler:
+            teile.append(messung.fehler)
+        return " · ".join(teile)
+
     def _melden(self):
         if self._bei_aenderung:
             try:
@@ -191,12 +223,55 @@ class KontingentLeser:
             except Exception:  # noqa: BLE001
                 log.exception("Rückmeldung des Kontingent-Lesers gescheitert")
 
+    def _abfragen(self):
+        try:
+            limits = kontingent_abfrage.claude()
+            neu = claude_limits.verbrauch_speichern(limits, self._uhr())
+        except kontingent_abfrage.Messfehler as exc:
+            grund = str(exc)
+        except (ValueError, OSError):
+            grund = "Die Kontingentdatei konnte nicht aktualisiert werden."
+        except Exception as exc:
+            grund = f"Claude-Abfrage fehlgeschlagen ({type(exc).__name__})."
+        else:
+            grund = "Claude lieferte keinen gültigen Wert für dieses Zeitfenster."
+            self.abfragefehler = {typ: grund for typ, *_ in claude_limits.RESERVE_FENSTER
+                                  if typ not in neu}
+            return
+        self.abfragefehler = {typ: grund for typ, *_ in claude_limits.RESERVE_FENSTER}
+        log.warning("%s", grund)
+
+    def _takt(self):
+        self.codex_lesen()
+        if time.monotonic() < self._naechste_abfrage:
+            self.claude_lesen()
+            return
+        self._naechste_abfrage = time.monotonic() + ABFRAGE_SEKUNDEN
+        self._abfragen()
+        self.claude_lesen()
+        try:
+            stand = kontingent_abfrage.openrouter(self.werte_quelle())
+        except kontingent_abfrage.Messfehler as exc:
+            self.router = replace(self.router, fehler=str(exc))
+        except Exception as exc:
+            self.router = replace(self.router, fehler=f"OpenRouter-Abfrage fehlgeschlagen ({type(exc).__name__}).")
+        else:
+            self.router = Messung(stand, self._uhr())
+        if self.router.fehler:
+            log.warning("%s", self.router.fehler)
+
     def starten(self):
-        """Startet den Takt (alle 15 Minuten) in einem eigenen Thread."""
+        """Startet den Takt (jede Minute) in einem eigenen Thread."""
         def schleife():
             while not self._ende.is_set():
-                self.alle_lesen()
-                self._lauf.wait(TAKT_SEKUNDEN)
+                start = time.monotonic()
+                try:
+                    self._takt()
+                except Exception as exc:
+                    grund = f"Kontingentprüfung fehlgeschlagen ({type(exc).__name__})."
+                    log.warning("%s", grund)
+                    self.abfragefehler = {typ: grund for typ, *_ in claude_limits.RESERVE_FENSTER}
+                self._lauf.wait(max(0, TAKT_SEKUNDEN - (time.monotonic() - start)))
                 self._lauf.clear()
         threading.Thread(target=schleife, name="kontingent-leser", daemon=True).start()
 

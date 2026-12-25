@@ -90,12 +90,15 @@ def block_erkennen(art: str, inhalt: str) -> tuple[int | None, str, bool]:
     return nummer, "\n".join(bereinigt).strip("\n"), True
 
 
-def kopf_metadaten_entfernen(inhalt: str) -> tuple[str, str | None, bool]:
+def kopf_metadaten_entfernen(
+    inhalt: str, *, modell_entfernen: bool = True
+) -> tuple[str, str | None, bool]:
     """Erkennt und entfernt die Zeilen 'Modell: Opus/Sonnet/Haiku' und
     'Dringend: ja' aus den ersten KOPF_ZEILEN_MAX Zeilen von `inhalt` (Block
     77, Punkte 1 und 3) - unabhaengig von ihrer Reihenfolge und ob
     "Projekt: X" (core/zuordnung.py) dazwischensteht; diese Zeile bleibt
-    unangetastet, sie wird fuer Claude Code gebraucht.
+    unangetastet, sie wird fuer Claude Code gebraucht. Bei modell_entfernen=False
+    bleibt die Modellzeile für den gewählten Ausführer im Auftrag.
 
     Rueckgabe: (Inhalt ohne die beiden Zeilen, Modellwunsch als CLI-Kurzname
     "opus"/"sonnet"/"haiku" oder None ohne Zeile, Dringend ja/nein)."""
@@ -106,7 +109,7 @@ def kopf_metadaten_entfernen(inhalt: str) -> tuple[str, str | None, bool]:
     for index, zeile in enumerate(zeilen):
         if index < KOPF_ZEILEN_MAX:
             treffer = _MODELL_MUSTER.match(zeile.strip())
-            if treffer:
+            if treffer and modell_entfernen:
                 modell_wunsch = treffer.group(1).lower()
                 continue
             if _DRINGEND_MUSTER.match(zeile.strip()):
@@ -114,6 +117,21 @@ def kopf_metadaten_entfernen(inhalt: str) -> tuple[str, str | None, bool]:
                 continue
         behalten.append(zeile)
     return "\n".join(behalten), modell_wunsch, dringend
+
+
+_AUFWAND_MUSTER = re.compile(r"\bAufwand\s*=\s*(lesen|klein|schwer)\b", re.IGNORECASE)
+AUFWAND_MODELL = {"lesen": "haiku", "klein": "sonnet", "schwer": "opus"}
+
+
+def aufwand_modell(text: str) -> str | None:
+    """Liest das optionale Kopfzeilenfeld 'Aufwand=lesen|klein|schwer' aus den
+    ersten KOPF_ZEILEN_MAX Zeilen und liefert den CLI-Kurznamen
+    ("haiku"/"sonnet"/"opus") oder None ohne Feld."""
+    for zeile in (text or "").split("\n")[:KOPF_ZEILEN_MAX]:
+        treffer = _AUFWAND_MUSTER.search(zeile)
+        if treffer:
+            return AUFWAND_MODELL[treffer.group(1).lower()]
+    return None
 
 
 def naechste_block_nummer(projekt: str) -> int:

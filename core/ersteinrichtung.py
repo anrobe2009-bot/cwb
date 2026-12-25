@@ -18,9 +18,7 @@ import logging
 from pathlib import Path
 
 from PySide6.QtCore import Qt, QTimer, Signal
-from PySide6.QtGui import QGuiApplication
 from PySide6.QtWidgets import (
-    QDialog,
     QFileDialog,
     QHBoxLayout,
     QLabel,
@@ -31,6 +29,7 @@ from PySide6.QtWidgets import (
 )
 
 try:
+    from .dialog import RollDialog
     from .pfade import (
         projektwurzel,
         projektwurzel_merken,
@@ -39,6 +38,7 @@ try:
         skill_ordner_merken,
     )
 except ImportError:
+    from dialog import RollDialog
     from pfade import (
         projektwurzel,
         projektwurzel_merken,
@@ -141,7 +141,7 @@ class Pfadzeile(QWidget):
         self._sagen(f"{self.titel}: {Path(gewaehlt).name}.")
 
 
-class Ersteinrichtung(QDialog):
+class Ersteinrichtung(RollDialog):
     """Fragt beim ersten Start nach den drei Pfaden und merkt sie."""
 
     def __init__(self, sprecher, eltern=None):
@@ -157,7 +157,7 @@ class Ersteinrichtung(QDialog):
             "Tabulator wechselt das Feld, Eingabetaste übernimmt."
         )
 
-        aufbau = QVBoxLayout(self)
+        aufbau = self.aufbau
 
         titel = QLabel("Erste Einrichtung")
         titel.setObjectName("einstellungstitel")
@@ -207,7 +207,7 @@ class Ersteinrichtung(QDialog):
         """Groesse als Anteil des Bildschirms, damit nichts fest in Pixeln
         haengt und die Seite auf jedem Bildschirm passt."""
         try:
-            schirm = QGuiApplication.primaryScreen()
+            schirm = self.screen()
             if schirm is None:
                 return
             flaeche = schirm.availableGeometry()

@@ -40,8 +40,9 @@ class StatuszeileTest(unittest.TestCase):
         for name in r.reihenfolge:
             r.sperre_bis(name, JETZT + timedelta(hours=1))
         text = statuszeile(r, JETZT)
-        self.assertTrue(text.startswith("Keine Patrone frei."))
-        self.assertIn("Codex wieder ab 15:00.", text)
+        self.assertEqual(text, "Keine Patrone frei. Claude wieder ab 15:00. "
+                         "Codex wieder ab 15:00. Ergo wieder ab 15:00. "
+                         "Kimi wieder ab 15:00. DeepSeek wieder ab 15:00.")
 
     def test_rueckkehr_abgelaufen(self):
         r = Revolver()

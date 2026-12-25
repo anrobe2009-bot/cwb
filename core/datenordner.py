@@ -78,17 +78,19 @@ def datenordner() -> Path:
             raise
         return ordner
     basis = os.environ.get("LOCALAPPDATA", "").strip()
-    if basis:
+    if basis and Path(basis).is_absolute():
         return Path(basis) / PROGRAMM_NAME
     return Path.home() / "AppData" / "Local" / PROGRAMM_NAME
 
 
 def einstellungsordner() -> Path:
-    """Linux-Konfiguration nach XDG, Windows-Konfiguration im Datenordner."""
+    """Linux-Konfiguration nach XDG, Windows unter LOCALAPPDATA."""
     if sys.platform == "win32":
-        return datenordner()
+        ordner = datenordner()
+        ordner.mkdir(parents=True, exist_ok=True)
+        return ordner
     if not sys.platform.startswith("linux"):
-        return CWB_WURZEL
+        return datenordner()
     basis = os.environ.get("XDG_CONFIG_HOME", "").strip()
     wurzel = Path(basis) if basis and Path(basis).is_absolute() else (
         Path.home() / ".config"
@@ -102,37 +104,21 @@ def einstellungsordner() -> Path:
     return ordner
 
 
-def laufzeitordner() -> Path:
-    """Ablage für lokale CWB-Dateien neben den gebündelten Ressourcen."""
-    return datenordner() if sys.platform == "win32" else CWB_WURZEL
+def tempordner() -> Path | None:
+    """Unter Windows eigener Temp-Ordner, sonst tempfile-Vorgabe."""
+    if sys.platform != "win32":
+        return None
+    ordner = datenordner() / "temp"
+    ordner.mkdir(parents=True, exist_ok=True)
+    return ordner
 
 
-def _datei_uebernehmen(quelle: Path, ziel: Path) -> None:
-    try:
-        if ziel.exists() or not quelle.is_file():
-            return
-        inhalt = quelle.read_bytes()
-        ziel.parent.mkdir(parents=True, exist_ok=True)
-        with ziel.open("xb") as datei:
-            datei.write(inhalt)
-    except FileExistsError:
-        pass
-    except OSError as fehler:
-        log.warning("Datei nicht übernommen: %s (%s)", quelle, fehler)
-
-
-def windows_dateien_uebernehmen() -> None:
-    """Übernimmt Einstellungen und Audio aus der Programmauslieferung."""
-    ziel = datenordner()
-    _datei_uebernehmen(CWB_WURZEL / "einstellungen.json", ziel / "einstellungen.json")
-    roaming = os.environ.get("APPDATA", "").strip()
-    if roaming:
-        _datei_uebernehmen(
-            Path(roaming) / PROGRAMM_NAME / "einstellungen.json", ziel / "einstellungen.json"
-        )
-    for ordner, muster in ((".stimmen", "*.mp3"), (".toene", "*.wav")):
-        for quelle in (CWB_WURZEL / ordner).glob(muster):
-            _datei_uebernehmen(quelle, ziel / ordner / quelle.name)
+def datenordner_anlegen() -> None:
+    """Erst nach der Übernahme aufrufen, damit leere Indexordner sie nicht blockieren."""
+    basis = datenordner()
+    for ordner in (basis / "memory_hub", basis / "wissen",
+                   *(basis / "index" / name for name in INDEX_UNTERORDNER)):
+        ordner.mkdir(parents=True, exist_ok=True)
 
 
 def hub_datenbank() -> Path:
@@ -310,11 +296,8 @@ def daten_umziehen() -> None:
     gar nicht."""
     try:
         datenordner().mkdir(parents=True, exist_ok=True)
-        if sys.platform == "win32":
-            windows_dateien_uebernehmen()
-            return
-        if sys.platform.startswith("linux"):
-            # Linux uebernimmt nur Kopien. Vorhandene Projektbestände bleiben.
+        if sys.platform.startswith("linux") or sys.platform == "win32":
+            # Installationsordner nur lesen. Vorhandene Projektbestände bleiben.
             for name in (".toene", ".stimmen", "CWB"):
                 alt = CWB_WURZEL / name
                 if alt.exists():
@@ -326,7 +309,10 @@ def daten_umziehen() -> None:
             alt = CWB_WURZEL / "einstellungen.json"
             neu = einstellungsordner() / "einstellungen.json"
             if alt.is_file() and not neu.exists():
-                shutil.copy2(alt, neu)
+                if sys.platform == "win32":
+                    shutil.copyfile(alt, neu)  # Kein Schreibschutz vom Installationsmedium.
+                else:
+                    shutil.copy2(alt, neu)
             return
         _datenbank_umziehen(ALT_HUB_DATENBANK, hub_datenbank())
         for name in INDEX_UNTERORDNER:
@@ -490,8 +476,6 @@ def erstuebernahme(einstellungen_datei: Path) -> Uebernahme | None:
     nicht der erste Start, Datenordner schon gefuellt, oder nichts gefunden.
     Alles davon ist kein Fehler; ein fremder Empfaenger landet immer hier.
     Ein Fehler beim Kopieren wird geloggt und bricht den Start nicht ab."""
-    if sys.platform == "win32":
-        return None  # Einstellungen wurden bereits in daten_umziehen übernommen.
     marker = datenordner() / UEBERNAHME_MARKER_NAME
     if marker.exists():
         return None
@@ -534,7 +518,11 @@ def erstuebernahme(einstellungen_datei: Path) -> Uebernahme | None:
                 datei = kandidat / einstellungen_datei.name
                 if datei.is_file():
                     try:
-                        shutil.copy2(datei, einstellungen_datei)
+                        einstellungen_datei.parent.mkdir(parents=True, exist_ok=True)
+                        if sys.platform == "win32":
+                            shutil.copyfile(datei, einstellungen_datei)
+                        else:
+                            shutil.copy2(datei, einstellungen_datei)
                         ergebnis.einstellungen = True
                         ergebnis.quelle = ergebnis.quelle or str(kandidat)
                         log.info("Einstellungen uebernommen aus %s", datei)

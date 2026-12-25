@@ -16,15 +16,11 @@ os.environ.setdefault("MKL_NUM_THREADS", "1")
 os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
 os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
 
-
 WURZEL = Path(__file__).resolve().parent
 sys.path.insert(0, str(WURZEL.parent))
 from core import datenordner as _datenordner  # noqa: E402
 
-
-LOG_DATEI = (
-    _datenordner.index_datenordner() if sys.platform == "win32" else WURZEL
-) / "index_fehler.log"
+LOG_DATEI = (_datenordner.index_datenordner() if sys.platform == "win32" else WURZEL) / "index_fehler.log"
 LOG_GROESSE = 500 * 1024
 LOG_SICHERUNGEN = 3
 LOG_FORM = "%(asctime)s | %(levelname)-8s | %(name)s | %(message)s"
@@ -37,8 +33,7 @@ def log_einrichten() -> None:
     for vorhanden in wurzel.handlers:
         if getattr(vorhanden, "_ci_log", False):
             return
-    if sys.platform == "win32":
-        LOG_DATEI.parent.mkdir(parents=True, exist_ok=True)
+    LOG_DATEI.parent.mkdir(parents=True, exist_ok=True)
     schreiber = RotatingFileHandler(
         str(LOG_DATEI),
         maxBytes=LOG_GROESSE,
@@ -103,7 +98,12 @@ _DATEN = _datenordner.index_datenordner()
 
 def _chroma_ordner() -> Path:
     vorgabe = os.environ.get("CWB_INDEX_ORDNER")
-    if vorgabe is not None:
+    if sys.platform == "win32" and (
+        not vorgabe or not Path(vorgabe).is_absolute()
+        or Path(vorgabe).resolve().is_relative_to(WURZEL.parent)
+    ):
+        pfad, quelle = _DATEN / "chroma_db", "Windows-Datenordner"
+    elif vorgabe is not None:
         pfad, quelle = Path(vorgabe), "CWB_INDEX_ORDNER"
     else:
         pfad, quelle = _DATEN / "chroma_db", "Standard-Datenordner"
@@ -175,6 +175,8 @@ def _schreibsperre():
         yield False
         return
     try:
+        if sys.platform == "win32":
+            _LOCK_DATEI.parent.mkdir(parents=True, exist_ok=True)
         _LOCK_DATEI.write_text(str(os.getpid()), encoding="utf-8")
     except OSError as e:
         log.error("Sperre nicht schreibbar, mache trotzdem weiter: %s", e)
@@ -209,20 +211,13 @@ def _safe_name(project_path: str) -> str:
 
 
 def get_collection(project_path: str):
-    if sys.platform == "win32":
-        raise RuntimeError("Unter Windows ist der Code-Index ausgeschaltet.")
-    try:
-        import chromadb
+    import chromadb
 
-        _CHROMA_DIR.mkdir(parents=True, exist_ok=True)
-        client = chromadb.PersistentClient(path=str(_CHROMA_DIR))
-        embedding = _embedding_fn()
-    except ImportError as fehler:
-        log.warning("Optionale Pakete für den Code-Index fehlen: %s", fehler)
-        raise
+    _CHROMA_DIR.mkdir(parents=True, exist_ok=True)
+    client = chromadb.PersistentClient(path=str(_CHROMA_DIR))
     return client.get_or_create_collection(
         name=_safe_name(project_path),
-        embedding_function=embedding,
+        embedding_function=_embedding_fn(),
         metadata={"hnsw:space": "cosine"},
     )
 

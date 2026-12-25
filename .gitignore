@@ -8,7 +8,6 @@ dist/
 build/
 .env
 .env.*
-config.json
 *.pem
 *.key
 *.pfx
@@ -16,7 +15,6 @@ config.json
 *.log*
 .cwb/
 .cwb_sicherung/
-.sicherung/
 .stimmen/
 .toene/
 haenger/
@@ -30,6 +28,7 @@ einstellungen*.json
 *.sqlite*
 chroma*
 *zugang*
+!/core/claude_zugang.py
+!/core/test_claude_zugang.py
 *.bak
 *.orig
-*.log

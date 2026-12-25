@@ -1,9 +1,23 @@
 {
+  "ersteinrichtung_fertig": false,
   "pfade": {
     "projektwurzel": "~/CWB-Projekte",
     "skills": "~/.claude/skills"
   },
   "freigaben": [],
+  "hintergrund_behalten": [],
+  "hintergrund_egal": [],
+  "externe_ausfuehrer_volle_rechte": false,
+  "codex_immer_voll": false,
+  "ausfallwechsel_automatisch": false,
+  "vertrauen_claude": "eng",
+  "vertrauen_codex": "eng",
+  "vertrauen_ergo": "eng",
+  "vertrauen_kimi": "eng",
+  "vertrauen_deepseek": "eng",
+  "vertrauen_minimax": "eng",
+  "vertrauen_openrouter": "eng",
+  "vertrauen_fest": [],
   "zusatzprojekte": [],
   "internet_ohne_rueckfrage": false,
   "loeschen_ohne_rueckfrage": false,

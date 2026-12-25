@@ -88,14 +88,14 @@ def test_cli_lebenszeichen(anzeige, tmp_path, monkeypatch, bauer, modus):
     try:
         _warten(app, lambda: not feld.isHidden())
         assert feld.text() == "●  Letzte Aktivität vor 0 s"
-        assert "#15803d" in feld.styleSheet()
+        assert feld.property("stufe") == "Grün"
         uhr.return_value = 1059
         kopf._lebenszeichen_zeichnen()
         assert feld.text() == "●  Letzte Aktivität vor 59 s"
         uhr.return_value = 1060
         kopf._lebenszeichen_zeichnen()
         assert feld.text() == "▲  Letzte Aktivität vor 60 s"
-        assert "#facc15" in feld.styleSheet()
+        assert feld.property("stufe") == "Gelb"
         if modus == "aktiv":
             prozess.ausgabe_frei.set()
             _warten(app, lambda: feld.text() == "●  Letzte Aktivität vor 0 s")
@@ -106,7 +106,7 @@ def test_cli_lebenszeichen(anzeige, tmp_path, monkeypatch, bauer, modus):
             uhr.return_value = 1300
             kopf._lebenszeichen_zeichnen()
             assert feld.text() == "■  Letzte Aktivität vor 300 s"
-            assert "#b91c1c" in feld.styleSheet()
+            assert feld.property("stufe") == "Rot"
             uhr.return_value = 1301
             kopf._lebenszeichen_zeichnen()
             warnung.assert_called_once_with()

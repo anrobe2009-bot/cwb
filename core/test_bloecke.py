@@ -21,6 +21,21 @@ except ImportError:
     import bloecke
 
 
+class AufwandTest(unittest.TestCase):
+    def test_felder(self):
+        for wort, modell in (("lesen", "haiku"), ("klein", "sonnet"), ("schwer", "opus")):
+            kopf = f"Kopfzeile: Art=CODE | Punkte=2 | Aufwand={wort}\nAusführer: Auto\nText"
+            self.assertEqual(bloecke.aufwand_modell(kopf), modell)
+
+    def test_ohne_feld_oder_ungueltig(self):
+        self.assertIsNone(bloecke.aufwand_modell("Kopfzeile: Art=CODE\nText"))
+        self.assertIsNone(bloecke.aufwand_modell("Kopfzeile: Aufwand=riesig"))
+
+    def test_nur_im_kopf(self):
+        text = "\n" * 10 + "Aufwand=schwer"
+        self.assertIsNone(bloecke.aufwand_modell(text))
+
+
 class BlockErkennenTest(unittest.TestCase):
 
     def test_ohne_blockzeile_bleibt_unveraendert(self):

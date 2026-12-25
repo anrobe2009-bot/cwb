@@ -67,11 +67,11 @@ def statuszeile(revolver, jetzt, aktiv="", codex_bis=None):
     return " ".join(teile)
 
 
-def _grund_bereinigen(grund):
+def _grund_bereinigen(grund, max_laenge=_GRUND_MAX):
     """Kurz, einzeilig, ohne lange Zeichenketten, die wie Schlüssel aussehen."""
     text = " ".join(str(grund or "").split())
     text = _LANGES_GEHEIMNIS.sub("…", text)
-    return text[:_GRUND_MAX]
+    return text[:max_laenge]
 
 
 class RevolverProtokoll:
@@ -89,7 +89,8 @@ class RevolverProtokoll:
             zeile = [
                 jetzt.isoformat(timespec="seconds"),
                 "" if auftrag is None else str(auftrag)[:20],
-                str(patrone)[:20], str(ereignis)[:20], _grund_bereinigen(grund),
+                str(patrone)[:20], str(ereignis)[:20],
+                _grund_bereinigen(grund, 512 if ereignis in {"Werkzeuge", "Verstoß"} else _GRUND_MAX),
                 rueckkehr.astimezone().isoformat(timespec="seconds")
                 if rueckkehr is not None else "",
             ]

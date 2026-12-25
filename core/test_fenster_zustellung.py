@@ -1,5 +1,6 @@
 """Abschlussmeldungen über die Chat-Schnittstelle und den Clipboard-Rückfall."""
 
+import json
 import logging
 import threading
 import time
@@ -44,6 +45,9 @@ def _werkbank():
 @pytest.mark.parametrize(("bilanz", "erwartet"), [
     ({}, "fertig (Beispielprojekt)"),
     ({"fehler": "Ausführung gescheitert"}, "FEHLER (Beispielprojekt)"),
+    ({"werkzeughinweise": ("Bash ohne wirksame Freigabe",)}, "fertig mit Hinweis (Beispielprojekt)"),
+    ({"werkzeughinweise": ("Befehl nicht ausgeführt",), "fehler": "Ausführung gescheitert"},
+     "FEHLER (Beispielprojekt)"),
     ({"abgebrochen": True}, "abgebrochen (Beispielprojekt)"),
     ({"protokoll_nummer": 6654}, "fertig (Beispielprojekt), Protokoll 6654"),
 ])
@@ -69,6 +73,54 @@ def test_claude_meldet_nur_eine_zeile_aus_eigenem_faden(
     assert (text, mit_enter) == (zeile, True)
     assert faden != hauptfaden
     assert app.clipboard().text() == "Vorheriger Inhalt"
+    if erwartet.startswith("fertig mit Hinweis"):
+        bank.sprecher.sprich.assert_called_once_with("Fertig mit Hinweis.", art="fertig")
+
+
+@pytest.mark.parametrize("ok, zustand, ansage", [
+    (True, "fertig mit Hinweis", "Codex fertig mit Hinweis."),
+    (False, "FEHLER", "Fehler: Ausführer ohne Ergebnis."),
+])
+def test_bauer_werkzeughinweis_steht_einmal_im_bericht(monkeypatch, ok, zustand, ansage):
+    bank = _werkbank()
+    bank._bauer_kontext = {"bauer": "codex", "block_nummer": 5636}
+    monkeypatch.setattr(fenster._leser, "jetzt_lesen", Mock())
+    meldung = Mock()
+    monkeypatch.setattr(fenster, "_fertigmeldung_starten", meldung)
+    hinweis = "Befehl nicht ausgeführt"
+
+    fenster.Werkbank._bauer_fertig.__wrapped__(bank, {
+        "ok": ok, "grund": "" if ok else "Ausführer ohne Ergebnis",
+        "bericht": "Bericht", "werkzeughinweise": (hinweis, hinweis),
+        "bilanz": {"gesamt": 1, "wichtig": 1, "behoben": 0, "harmlos": 0,
+                   "wichtig_texte": (hinweis,)},
+    })
+
+    assert meldung.call_args.args[3] == zustand
+    assert meldung.call_args.args[4].count(hinweis) == 1  # im Schlussblock, nicht doppelt
+    status = bank._status_zeigen.call_args.args[0]
+    assert ("Fehler" in status) == (not ok)
+    bank._status_zeigen.assert_called_once_with(ansage)
+    assert any(aufruf.args[1] == "fehler"
+               for aufruf in bank._verlauf_anhaengen.call_args_list) is (not ok)
+
+
+@pytest.mark.parametrize("text, art", [
+    ("Bash ohne wirksame Freigabe", None),
+    ("Befehl nicht ausgeführt", None),
+    ("Ausführer abgebrochen", "fehler"),
+])
+def test_bauer_live_anzeige_ueberlaesst_abwehr_dem_abschlussbericht(text, art):
+    faden = Mock(bauer="codex")
+    zeile = json.dumps({"type": "turn.failed", "error": {"message": text}})
+
+    fenster.BauerFaden._anzeige_melden(faden, zeile)
+
+    faden.lebenszeichen_da.emit.assert_called_once_with("Codex")
+    if art is None:
+        faden.anzeige_da.emit.assert_not_called()
+    else:
+        assert faden.anzeige_da.emit.call_args.args[:2] == ("Codex", art)
 
 
 def test_bauer_not_aus_meldet_abbruch(app, monkeypatch, caplog):
@@ -141,6 +193,47 @@ def test_claude_rueckfall_haelt_ergebnis_des_abgeschlossenen_auftrags_fest(
 
     fenster.Werkbank._fertig(bank, {"antwort": "Antwort"})
     _warten(app, lambda: app.clipboard().text() == erwartet)
+
+
+@pytest.mark.parametrize("code, zustand", [(0, "fertig mit Hinweis"), (1, "FEHLER")])
+def test_terminal_messung_bleibt_massgeblich_trotz_hintergrundhinweis(monkeypatch, code, zustand):
+    bank = _werkbank()
+    bank._terminal_faden = SimpleNamespace(befehl=".venv/bin/python -m pytest")
+    bank._terminal_block_nummer = 5636
+    bank._terminal_bruecke_nummer = None
+    bank._terminal_eingang_datei = None
+    meldung = Mock()
+    monkeypatch.setattr(fenster, "_fertigmeldung_starten", meldung)
+    hinweis = ("CWB hat 1 Hintergrundprozess(e) am Auftragsende beendet.\n"
+               "- bash (/bin/bash test.sh)")
+    ergebnis = SimpleNamespace(
+        erfolg=code == 0, abgebrochen=False, fehler="", code=code,
+        ausgabe="1 failed" if code else "1 passed", hintergrund_beendet=hinweis,
+    )
+
+    fenster.Werkbank._terminal_fertig(bank, ergebnis)
+
+    assert meldung.call_args.args[3] == zustand
+    assert meldung.call_args.args[4].count(hinweis) == 1  # im Schlussblock, nicht doppelt
+
+
+def test_bauer_nur_stille_meldungen_ist_fertig_ohne_zusatz(monkeypatch):
+    """Klasse STILL: "fertig" ohne Hinweis, Sammelzeile ganz unten im Bericht."""
+    bank = _werkbank()
+    bank._bauer_kontext = {"bauer": "codex", "block_nummer": 5700}
+    monkeypatch.setattr(fenster._leser, "jetzt_lesen", Mock())
+    meldung = Mock()
+    monkeypatch.setattr(fenster, "_fertigmeldung_starten", meldung)
+
+    fenster.Werkbank._bauer_fertig.__wrapped__(bank, {
+        "ok": True, "grund": "", "bericht": "Bericht", "werkzeughinweise": (),
+        "bilanz": {"gesamt": 3, "wichtig": 0, "behoben": 0, "harmlos": 3, "wichtig_texte": ()},
+    })
+
+    assert meldung.call_args.args[3] == "fertig"
+    bank._status_zeigen.assert_called_once_with("Codex fertig.")
+    assert bank._letzter_bericht.rstrip().endswith("Meldungen: 3. Wichtig: 0. Im Lauf behoben: 0. Harmlos: 3.")
+    assert "Hinweis" not in bank._letzter_bericht
 
 
 @pytest.fixture(autouse=True)

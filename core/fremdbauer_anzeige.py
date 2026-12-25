@@ -57,6 +57,32 @@ _ABSATZGRENZE = re.compile(r"(\r?\n[ \t]*\r?\n)")
 _UMBRUCH = re.compile(r"(?:\\?\r?\n|\\[nr])[ \t]*")
 
 
+if __package__:
+    from .suchstatus import suchstatus
+    from . import meldungsklassen as mk
+else:
+    from suchstatus import suchstatus
+    import meldungsklassen as mk
+
+
+def stiller_befehl(zeile: str) -> bool:
+    """Wahr, wenn die Zeile einen fehlgeschlagenen Befehl der Klasse STILL meldet
+    (Suchbefehl ohne Treffer, abgebrochenes sleep, ...). Siehe core/meldungsklassen.py."""
+    try:
+        ereignis = json.loads(zeile)
+    except (ValueError, RecursionError):
+        return False
+    item = ereignis.get("item") if isinstance(ereignis, dict) else None
+    if (not isinstance(item, dict) or ereignis.get("type") != "item.completed"
+            or item.get("type") != "command_execution"):
+        return False
+    code = item.get("exit_code")
+    if code in (0, None) and item.get("status") != "failed":
+        return False
+    return mk.befehl_klasse(str(item.get("command") or ""), code,
+                            str(item.get("aggregated_output") or "")) is mk.Klasse.STILL
+
+
 def _json_schluessel_lesen(treffer: re.Match) -> str:
     original = treffer[0]
     if "\\" in original:
@@ -172,9 +198,11 @@ def ereignis_uebersetzen(zeile: str):
         meldung = ereignis.get("message")
         if not meldung and isinstance(ereignis.get("error"), dict):
             meldung = ereignis["error"].get("message")
-        text = _fertig_machen(meldung or "Der Ausführer hat einen Fehler gemeldet.",
+        text = _fertig_machen(meldung or "Der Ausführer hat ein Problem gemeldet.",
                               "fehler", "Fehlermeldung")
-        return "fehler", "fehler", text
+        if typ == "turn.failed":
+            return "fehler", "fehler", text
+        return "hinweis", "text", text
     if not isinstance(item, dict):
         return "", "", ""
     art = item.get("type")
@@ -192,7 +220,7 @@ def ereignis_uebersetzen(zeile: str):
         return "denkt", "text", _fertig_machen(item.get("text") or "", "text", "Denkschritt")
     if art == "file_change":
         if item.get("status") == "failed":
-            return "fehler", "fehler", "Dateiänderung fehlgeschlagen."
+            return "hinweis", "werkzeug", "Dateiänderung fehlgeschlagen."
         return "schreibt", "datei", _fertig_machen(_dateien(item) or "Dateien", "datei",
                                                     "Dateiliste")
     if art == "web_search":
@@ -207,13 +235,15 @@ def ereignis_uebersetzen(zeile: str):
         return "hinweis", "plan", _fertig_machen("; ".join(schritte) or "leer", "plan",
                                                   "Plan")
     if art in ("command_execution", "mcp_tool_call"):
-        if item.get("status") == "failed":
-            code = item.get("exit_code")
-            zusatz = f" (Code {code})" if type(code) is int else ""
-            return "fehler", "fehler", f"Werkzeugaufruf fehlgeschlagen{zusatz}."
         code = item.get("exit_code")
+        if art == "command_execution":
+            if stiller_befehl(zeile):
+                return "", "", ""  # STILL: nur Protokoll, keine Live-Zeile
+        if item.get("status") == "failed":
+            zusatz = f" (Code {code})" if type(code) is int else ""
+            return "hinweis", "werkzeug", f"Werkzeugaufruf fehlgeschlagen{zusatz}."
         if art == "command_execution" and type(code) is int and code != 0:
-            return "fehler", "fehler", f"Befehl endete mit Code {code}."
+            return "hinweis", "werkzeug", f"Befehl endete mit Code {code}."
     return "", "", ""
 
 

@@ -103,20 +103,20 @@ class RevolverTest(unittest.TestCase):
 
     def test_reihenfolge(self):
         """Überspringe gesperrte Anbieter und Claude ohne Freigabe."""
-        self.assertEqual(REIHENFOLGE, ["Codex", "Claude", "Kimi", "MiniMax", "DeepSeek"])
+        self.assertEqual(REIHENFOLGE, ["Claude", "Codex", "Ergo", "Kimi", "DeepSeek"])
         self.assertEqual(self.revolver.anbieter_reihe(self.jetzt), REIHENFOLGE)
         self.revolver.sperre_setzen("Kimi", self.jetzt)
         self.assertEqual(
             self.revolver.anbieter_reihe(self.jetzt, claude_ok=False),
-            ["Codex", "MiniMax", "DeepSeek"],
+            ["Codex", "Ergo", "DeepSeek"],
         )
-        self.assertEqual(self.revolver.naechster("Codex", self.jetzt), "Claude")
+        self.assertEqual(self.revolver.naechster("Claude", self.jetzt), "Codex")
         self.assertEqual(
-            self.revolver.naechster("Codex", self.jetzt, claude_ok=False), "MiniMax"
+            self.revolver.naechster("Codex", self.jetzt, claude_ok=False), "Ergo"
         )
         self.assertIsNone(self.revolver.naechster("DeepSeek", self.jetzt))
         self.revolver.sperre_setzen("DeepSeek", self.jetzt)
-        self.assertIsNone(self.revolver.naechster("MiniMax", self.jetzt))
+        self.assertIsNone(self.revolver.naechster("Ergo", self.jetzt))
 
     def test_unbekannte_anbieter(self):
         """Weise unbekannte Anbieternamen bei allen Namensoperationen zurück."""
@@ -136,30 +136,41 @@ class KonfigurationTest(unittest.TestCase):
     jetzt = datetime(2026, 11, 23, 12)
 
     def test_standard_ohne_einstellung(self):
-        self.assertEqual(reihenfolge_aus_werten({}), (REIHENFOLGE, set()))
-        self.assertEqual(reihenfolge_aus_werten(None), (REIHENFOLGE, set()))
+        self.assertEqual(reihenfolge_aus_werten({}), (REIHENFOLGE, {"MiniMax", "OpenRouter"}))
+        self.assertEqual(reihenfolge_aus_werten(None), (REIHENFOLGE, {"MiniMax", "OpenRouter"}))
+
+    def test_alter_standard_wird_beim_lesen_migriert(self):
+        for alt in (["Codex", "Claude", "Kimi", "Ergo", "DeepSeek"],
+                    " codex, CLAUDE, Kimi, Ergo, DeepSeek "):
+            with self.subTest(alt=alt):
+                self.assertEqual(
+                    reihenfolge_aus_werten({"revolver_reihenfolge": alt,
+                                            "revolver_aus": ["Ergo"]}),
+                    (["Claude", "Codex", "Ergo", "Kimi", "DeepSeek"],
+                     {"Ergo", "MiniMax", "OpenRouter"}),
+                )
 
     def test_eigene_reihenfolge_ergaenzt_fehlende_hinten(self):
         reihe, aus = reihenfolge_aus_werten(
             {"revolver_reihenfolge": ["claude", "Kimi", "kimi", "Unbekannt"],
              "revolver_aus": ["codex", "Quatsch"]})
-        self.assertEqual(reihe, ["Claude", "Kimi", "Codex", "MiniMax", "DeepSeek"])
-        self.assertEqual(aus, {"Codex"})
+        self.assertEqual(reihe, ["Claude", "Kimi", "Codex", "Ergo", "DeepSeek"])
+        self.assertEqual(aus, {"Codex", "MiniMax", "OpenRouter"})
 
     def test_text_statt_liste(self):
         reihe, aus = reihenfolge_aus_werten(
             {"revolver_reihenfolge": "DeepSeek, Claude", "revolver_aus": "Kimi"})
         self.assertEqual(reihe[:2], ["DeepSeek", "Claude"])
-        self.assertEqual(aus, {"Kimi"})
+        self.assertEqual(aus, {"Kimi", "MiniMax", "OpenRouter"})
 
     def test_reihe_folgt_konfiguration_und_ueberspringt_aus(self):
         revolver = Revolver()
         revolver.konfigurieren({"revolver_reihenfolge": ["Claude", "DeepSeek"],
                                 "revolver_aus": ["Codex"]})
         self.assertEqual(revolver.anbieter_reihe(self.jetzt),
-                         ["Claude", "DeepSeek", "Kimi", "MiniMax"])
+                         ["Claude", "DeepSeek", "Ergo", "Kimi"])
         self.assertEqual(revolver.naechster("Claude", self.jetzt), "DeepSeek")
-        self.assertEqual(revolver.naechster("DeepSeek", self.jetzt), "Kimi")
+        self.assertEqual(revolver.naechster("DeepSeek", self.jetzt), "Ergo")
 
     def test_sperre_bis_rueckkehrzeit(self):
         revolver = Revolver()

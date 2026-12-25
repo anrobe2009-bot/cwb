@@ -18,18 +18,22 @@ from pathlib import Path
 from PySide6.QtCore import QThread, Signal
 
 try:
+    from . import claude_openrouter, rollen, sicherheit
+    from .hintergrund import REGISTER
     from .revolver import bauer_aus_grund
     from .pfade import einstellungen_lesen
     from .grundlagen import LOG_DATEI  # noqa: F401  (richtet das Log ein)
     from .sicherheit import Projekt, Wache
-    from .claude_windows import ClaudeCodeFehlt
     from .sitzung import Sitzung
 except ImportError:
+    import claude_openrouter
+    import rollen
+    import sicherheit
+    from hintergrund import REGISTER
     from revolver import bauer_aus_grund
     from pfade import einstellungen_lesen
     from grundlagen import LOG_DATEI  # noqa: F401
     from sicherheit import Projekt, Wache
-    from claude_windows import ClaudeCodeFehlt
     from sitzung import Sitzung
 
 log = logging.getLogger("cwb.faden")
@@ -42,6 +46,7 @@ class SitzungsFaden(QThread):
     ereignis_da = Signal(str, str, str, str, str, bool, bool)
     text_da = Signal(str)
     fertig_da = Signal(dict)
+    openrouter_start_da = Signal(dict)
     frage_da = Signal(str, str)
     bereit_da = Signal()
     verbrauch_da = Signal(dict)
@@ -59,6 +64,7 @@ class SitzungsFaden(QThread):
         self.modell = modell or ""
         self.auftraege: queue.Queue = queue.Queue()
         self.sitzung: Sitzung | None = None
+        self._openrouter_sitzung: Sitzung | None = None
         self._schleife: asyncio.AbstractEventLoop | None = None
         self._antwort = threading.Event()
         self._antwort_wert = False
@@ -66,22 +72,26 @@ class SitzungsFaden(QThread):
 
     # -- vom Fenster gerufen ------------------------------------------------
 
-    def auftrag_geben(self, text: str, bilder: list[Path]) -> None:
-        self.auftraege.put(("auftrag", text, bilder))
+    def auftrag_geben(self, text: str, bilder: list[Path], auftragsnummer: int | str = "lokal") -> None:
+        self.auftraege.put(("auftrag", text, bilder, auftragsnummer))
+
+    def openrouter_auftrag_geben(self, text: str, bilder: list[Path], auftragsnummer) -> None:
+        self.auftraege.put(("claude-openrouter", text, bilder, auftragsnummer))
 
     def not_aus(self) -> None:
-        if self._schleife and self.sitzung:
-            asyncio.run_coroutine_threadsafe(self.sitzung.not_aus(), self._schleife)
+        sitzung = self._openrouter_sitzung or self.sitzung
+        if self._schleife and sitzung:
+            asyncio.run_coroutine_threadsafe(sitzung.not_aus(), self._schleife)
 
     def beenden(self) -> None:
-        self.auftraege.put(("ende", "", []))
+        self.auftraege.put(("ende", "", [], None))
 
     def modell_setzen(self, wert: str) -> None:
         """Legt ein anderes Modell fest. Der Wechsel laeuft im Arbeitsfaden,
         weil er die Sitzung trennt und neu verbindet; gemeldet wird er ueber
         'modelle_da' und 'bereit_da'."""
         self.modell = wert or ""
-        self.auftraege.put(("modell", self.modell, []))
+        self.auftraege.put(("modell", self.modell, [], None))
 
     def frage_beantworten(self, ja: bool) -> None:
         self._antwort_wert = ja
@@ -91,9 +101,10 @@ class SitzungsFaden(QThread):
         """Merkt den Zustand und reicht ihn an die Sitzung weiter, sobald es
         eine gibt. Ein einzelner Wahrheitswert, darum ohne Schleifenumweg."""
         self.nur_lesen = bool(an)
-        if self.sitzung is not None:
+        sitzung = self._openrouter_sitzung or self.sitzung
+        if sitzung is not None:
             try:
-                self.sitzung.nur_lesen_setzen(self.nur_lesen)
+                sitzung.nur_lesen_setzen(self.nur_lesen)
             except Exception as fehler:  # noqa: BLE001
                 log.exception("Nur-Lesen-Modus nicht gesetzt: %s", fehler)
 
@@ -133,8 +144,8 @@ class SitzungsFaden(QThread):
         self.sitzung.nur_lesen_setzen(self.nur_lesen)
         try:
             await self.sitzung.verbinden()
-        except ClaudeCodeFehlt as fehler:
-            self.ereignis_da.emit("fehler", str(fehler), "", "", "", False, False)
+        except Exception:
+            log.warning("Claude-Startverbindung fehlgeschlagen. Arbeitsfaden bleibt bereit.")
         self.modelle_da.emit(list(self.sitzung.modelle))
         if self.sitzung.modell_name:
             self.modell_verbunden_da.emit(self.sitzung.modell_name)
@@ -147,7 +158,7 @@ class SitzungsFaden(QThread):
         # lokaler Zwischenspeicher statt eines eigenen Signals.
         modell_fehler_hinweis = ""
         while True:
-            art, text, bilder = await asyncio.get_running_loop().run_in_executor(
+            art, text, bilder, auftragsnummer = await asyncio.get_running_loop().run_in_executor(
                 None, self.auftraege.get
             )
             if art == "ende":
@@ -175,27 +186,156 @@ class SitzungsFaden(QThread):
                 self.modell_verbunden_da.emit(self.sitzung.modell_name)
                 self.bereit_da.emit()
                 continue
+            if art == "claude-openrouter":
+                self.fertig_da.emit(await self._openrouter_auftrag(text, bilder, auftragsnummer))
+                continue
             grund = bauer_aus_grund("Claude", einstellungen_lesen())
             if grund:
                 modell_fehler_hinweis = ""
                 self.fertig_da.emit({"antwort": "", "geaendert": [], "fehler": grund,
                                      "abgebrochen": False, "schritte": 0})
                 continue
+            lauf = REGISTER.beginnen(auftragsnummer, text)
+            auftrag_begonnen = False
             try:
+                await self.sitzung.auftrag_markieren(lauf)
                 if self.sitzung.klient is None:
                     await self.sitzung.verbinden()
                     if self.sitzung.klient is not None:
                         self.modelle_da.emit(list(self.sitzung.modelle))
                         self.modell_verbunden_da.emit(self.sitzung.modell_name)
                 self.ereignis_da.emit("denkt", "Auftrag laeuft", text[:120], "", "", False, False)
+                auftrag_begonnen = True
                 bilanz = await self.sitzung.auftrag(text, bilder)
                 if modell_fehler_hinweis:
                     bilanz["modell_hinweis"] = modell_fehler_hinweis
                     modell_fehler_hinweis = ""
-                self.fertig_da.emit(bilanz)
             except Exception as fehler:  # noqa: BLE001
                 log.exception("Auftrag gescheitert: %s", fehler)
-                self.fertig_da.emit({"antwort": "", "geaendert": [], "fehler": str(fehler),
-                                     "abgebrochen": False, "schritte": 0})
+                bilanz = {"antwort": "", "geaendert": [], "fehler": str(fehler),
+                          "abgebrochen": False, "schritte": 0,
+                          "verbindungsfehler": not auftrag_begonnen}
+            bilanz["hintergrund_beendet"] = await asyncio.to_thread(REGISTER.abschluss_hinweis, lauf)
+            self.fertig_da.emit(bilanz)
 
         await self.sitzung.trennen()
+
+    async def _openrouter_auftrag(self, text, bilder, auftragsnummer) -> dict:
+        bilanz = {"ausfuehrer": claude_openrouter.NAME, "kosten_usd": None}
+        werte = einstellungen_lesen()
+        if (claude_openrouter.betriebsart(werte) != claude_openrouter.EILMODUS
+                or not claude_openrouter.kostenpflichtiger_bauauftrag(text)):
+            return {**bilanz, "fehler": "Claude über OpenRouter ist im Eilmodus für Bauaufträge verfügbar."}
+        familie = (claude_openrouter.SONNET if claude_openrouter.fehlersuche(text)
+                   else claude_openrouter.startmodell(werte))
+        try:
+            budget = claude_openrouter.Budget(werte, familie)
+        except ValueError as fehler:
+            return {**bilanz, "fehler": str(fehler)}
+
+        if await budget.pruefen(sofort=True):
+            return {**bilanz, "openrouter_modell": budget.modell, "fehler": budget.fehler,
+                    "tagesverbrauch_openrouter": budget.tagesverbrauch}
+
+        kosten_je_modell = {}
+        geaendert = []
+        hintergrund = []
+        aktionsberichte = []
+        modellwechsel = ""
+        auftrag = text
+        if familie == claude_openrouter.HAIKU:
+            auftrag += ("\n\nFühre die vorgesehenen Skripte aus und lies die nötigen Logs. "
+                        "Bei einem Fehlschlag melde den Befehl und das Ergebnis und beende "
+                        "den Versuch, damit Sonnet die Fehlersuche übernehmen kann.")
+
+        messungen = []
+        while True:
+            grund = rollen.auftragsgrund(getattr(getattr(self, "projekt", None), "pfad", None),
+                                         auftrag, claude_openrouter.NAME, budget.modell)
+            if grund:
+                ergebnis = {"fehler": grund, "rollenablehnung": grund,
+                            "werkzeug_aufgerufen": bool(aktionsberichte or geaendert
+                                                       or messungen)}
+                break
+            vorher = budget.kosten
+            ergebnis = await SitzungsFaden._openrouter_versuch(
+                self, auftrag, bilder, auftragsnummer, budget)
+            kosten_je_modell[budget.modell] = (
+                budget.kosten - vorher if budget.kostenstand_gueltig else None)
+            geaendert.extend(ergebnis.get("geaendert") or ())
+            aktionsberichte.extend(ergebnis.get("aktionsberichte") or ())
+            if ergebnis.get("hintergrund_beendet"):
+                hintergrund.append(ergebnis["hintergrund_beendet"])
+            if (familie == claude_openrouter.SONNET or budget.fehler
+                    or ergebnis.get("abgebrochen") or not (
+                        ergebnis.get("fehler") or ergebnis.get("kontingent")
+                        or (ergebnis.get("bilanz") or {}).get("wichtig"))):
+                break
+
+            try:
+                sonnet = claude_openrouter.modell(werte, claude_openrouter.SONNET)
+            except ValueError as fehler:
+                ergebnis["fehler"] = str(fehler)
+                break
+            if "qualitaet" in ergebnis and not ergebnis.get("kontingent"):
+                messungen.append(ergebnis)
+            familie = claude_openrouter.SONNET
+            modellwechsel = f"Nach Fehlschlag mit {budget.modell} übernimmt {sonnet}."
+            budget.modell = sonnet
+            auftrag = (text + "\n\nEin erster Versuch mit Haiku ist fehlgeschlagen. Prüfe "
+                       "den aktuellen Stand und setze dort mit der Fehlersuche fort. "
+                       "Bereits erfolgreiche Schritte nur bei Bedarf wiederholen.")
+            hinweise = ergebnis.get("werkzeughinweise") or ()
+            for hinweis in (ergebnis.get("fehler"), *hinweise, *aktionsberichte,
+                            ergebnis.get("antwort")):
+                if hinweis:
+                    auftrag += "\n" + str(hinweis)
+
+        return {**bilanz, **ergebnis, "openrouter_modell": budget.modell,
+                "kosten_usd": budget.kosten if budget.kostenstand_gueltig else None,
+                "openrouter_kosten_je_modell": kosten_je_modell,
+                "openrouter_modellwechsel": modellwechsel,
+                "qualitaet_vorversuche": messungen,
+                "geaendert": list(dict.fromkeys(geaendert)),
+                "aktionsberichte": aktionsberichte,
+                "hintergrund_beendet": "\n".join(hintergrund),
+                "tagesverbrauch_openrouter": budget.tagesverbrauch}
+
+    async def _openrouter_versuch(self, text, bilder, auftragsnummer, budget) -> dict:
+        bilanz = {}
+        melder = sicherheit.LESEFEHLER_MELDER
+        sitzung = Sitzung(
+            self.sitzung.wache,
+            bei_ereignis=self.sitzung.bei_ereignis,
+            bei_text=self.sitzung.bei_text,
+            bei_rueckfrage=self._rueckfrage,
+            bei_verbrauch=self.sitzung.bei_verbrauch,
+            modell=budget.modell,
+            openrouter=budget,
+        )
+        self._openrouter_sitzung = sitzung
+        lauf = None
+        try:
+            with budget.sdk_log_schuetzen():
+                try:
+                    lauf = REGISTER.beginnen(auftragsnummer, text)
+                    self.openrouter_start_da.emit(budget.tagesverbrauch)
+                    await sitzung.auftrag_markieren(lauf)
+                    if not sitzung._abbruch:
+                        bilanz.update(await sitzung.auftrag(text, bilder))
+                except Exception as fehler:
+                    meldung = budget.schwaerzen(str(fehler))
+                    log.error("Claude über OpenRouter fehlgeschlagen: %s", meldung)
+                    bilanz["fehler"] = meldung
+                finally:
+                    await sitzung.trennen()
+            if lauf is not None:
+                bilanz["hintergrund_beendet"] = await asyncio.to_thread(REGISTER.abschluss_hinweis, lauf)
+            if await budget.pruefen(sofort=True):
+                bilanz["fehler"] = budget.fehler
+            if sitzung._abbruch:
+                bilanz["abgebrochen"] = True
+            return bilanz
+        finally:
+            self._openrouter_sitzung = None
+            sicherheit.LESEFEHLER_MELDER = melder

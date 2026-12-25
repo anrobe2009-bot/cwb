@@ -200,5 +200,18 @@ def test_linux_erststart_marker_nur_im_datenordner(monkeypatch):
 
 
 @windows
-def test_windows_einstellungsordner_unveraendert():
-    assert datenordner.einstellungsordner() == datenordner.CWB_WURZEL
+def test_windows_einstellungsordner(tmp_path, monkeypatch):
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    assert datenordner.einstellungsordner() == tmp_path / "CWB"
+
+
+@pytest.mark.parametrize("plattform", ["win32", "linux"])
+def test_frischer_datenordner(tmp_path, monkeypatch, plattform):
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path))
+    monkeypatch.setattr(datenordner.sys, "platform", plattform)
+    datenordner.datenordner_anlegen()
+    datenordner.datenordner_anlegen()
+    for name in ("memory_hub", "index/chroma_db", "index/manifeste", "wissen"):
+        assert (datenordner.datenordner() / name).is_dir()
+    sqlite3.connect(datenordner.hub_datenbank()).close()

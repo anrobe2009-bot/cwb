@@ -17,7 +17,7 @@ Projektordner und Skill-Ordner werden beim ersten Start gefragt
 
     "pfade": {
       "projektwurzel": "D:/Arbeit",
-      "skills":        "~/.claude/skills"
+      "skills":        "C:/Users/Name/.claude/skills"
     }
 
 Fehlt ein Schluessel ganz, gilt der Vorschlag.
@@ -41,17 +41,18 @@ except ImportError:
 
 CWB_WURZEL = Path(__file__).resolve().parent.parent
 EINSTELLUNGEN_DATEI = _datenordner.einstellungsordner() / "einstellungen.json"
-LOG_DATEI = _datenordner.datenordner() / "cwb_fehler.log"
+LAUFZEITORDNER = EINSTELLUNGEN_DATEI.parent if sys.platform == "win32" else _datenordner.datenordner()
+LOG_DATEI = LAUFZEITORDNER / "cwb_fehler.log"
 # Block 424: faulthandler (core/fenster.py main()) schreibt hier den
 # C-Stapel eines harten Abbruchs hinein, den logging nie erreicht - etwa
 # ein Qt-qFatal() oder ein Segfault. Eigene Datei statt cwb_fehler.log,
 # weil faulthandler ohne Formatierung roh in das offene Handle schreibt.
-ABSTURZ_DATEI = _datenordner.datenordner() / "cwb_absturz.log"
+ABSTURZ_DATEI = LAUFZEITORDNER / "cwb_absturz.log"
 
 # Einzige Stelle, an der die Versionsnummer steht - Fenstertitel, Einstellungen,
 # Hilfe (F1) und der Start-Logeintrag lesen sie von hier. Wie sie kuenftig
 # steigt, steht in CLAUDE.md unter "Versionsnummer".
-VERSION = "1.12.0"
+VERSION = "1.19.1"
 
 # Das Log waechst sonst unbegrenzt. Ist die Datei voll, wandert sie nach
 # cwb_fehler.log.1, die aelteren rutschen nach; alles jenseits der dritten
@@ -250,6 +251,16 @@ def einstellungen_schreiben(werte: dict) -> bool:
 # Die Brücke muss ausdrücklich aktiviert werden.
 BRUECKE_SCHLUESSEL = "bruecke_aktiv"
 BRUECKE_STANDARD = False
+AUSFALLWECHSEL_SCHLUESSEL = "ausfallwechsel_automatisch"
+AUSFALLWECHSEL_STANDARD = False
+
+
+def ausfallwechsel_lesen(werte: dict | None = None) -> bool:
+    """Ob ein Startausfall automatisch zum nächsten geeigneten Ausführer geht."""
+    if werte is None:
+        werte = einstellungen_lesen()
+    wert = werte.get(AUSFALLWECHSEL_SCHLUESSEL, AUSFALLWECHSEL_STANDARD)
+    return AUSFALLWECHSEL_STANDARD if wert is None else bool(wert)
 
 
 def bruecke_aktiv_lesen(werte: dict | None = None) -> bool:
@@ -295,6 +306,8 @@ def pfad_merken(schluessel: str, pfad: Path | str | None) -> None:
 def projektwurzel_vorschlag() -> Path:
     """Der Ordner über dem CWB-Ordner. Dort liegen die Projekte üblicherweise
     nebeneinander, CWB selbst ist eines davon."""
+    if sys.platform == "win32":
+        return Path.home() / "CWB-Projekte"
     return Path.home() / "CWB-Projekte"
 
 
@@ -494,7 +507,7 @@ def zusatzprojekt_entfernen(name: str) -> None:
 # Freigabe unveraendert weiter (core/sicherheit.py).
 #
 #   "freigaben": [
-#     {"name": "Skill-Ordner", "pfad": "~/.claude/skills"}
+#     {"name": "Skill-Ordner", "pfad": "C:/Users/Name/.claude/skills"}
 #   ]
 #
 # Fehlt der Schluessel ganz - beim allerersten Aufruf - wird er mit den drei

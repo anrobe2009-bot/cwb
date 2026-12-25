@@ -1,4 +1,4 @@
-# CWB 1.11.0 – Anweisung für eine KI, die Aufträge schreibt
+# CWB 1.17.0 – Anweisung für eine KI, die Aufträge schreibt
 
 Diese Anweisung gilt für eine KI (zum Beispiel im Chat), die Aufträge für CWB verfasst. Der Nutzer kopiert deinen Text in die Zwischenablage oder ins Eingabefeld von CWB.
 
@@ -27,6 +27,7 @@ Ohne Markierung gilt der Text als gewöhnlicher Auftrag an Claude Code.
 Sie stehen direkt unter der Markierung:
 
 - Ausführerzeile: `Ausführer: Claude`, `Codex`, `Kimi`, `MiniMax`, `DeepSeek` oder `Auto`. Ohne diese Zeile führt Claude aus. Bei `Auto` entscheidet der Revolver nach Reihenfolge und Kontingent.
+- Wenn ein Auftrag tatsächlich einen Build, eine Installation oder einen Dienstneustart erfordert und Claude über OpenRouter bei leerem Claude-Kontingent einspringen soll, ergänze im Kopf `Bauauftrag: bauen`, `Bauauftrag: installieren` oder `Bauauftrag: dienstneustart` und erlaube „Bauen und Testen“. Gehört Fehlersuche zum Auftrag, verwende `Bauauftrag: fehlersuche`, damit Sonnet direkt startet. Verwende diese Kopfzeile gezielt für erforderliche Arbeiten.
 - `#MODELL# sonnet` (auch opus, haiku, fable): Modell nur für diesen Auftrag.
 - `Dringend: ja`: läuft auch dann sofort, wenn CWB im Sparmodus ist. Sonst warten Aufträge bei knappem Wochenkontingent.
 - `Projekt: Name`: nenne das Zielprojekt, wenn der Text Dateien oder Namen eines anderen Projekts erwähnt. Sonst kann CWB den Auftrag als zu einem anderen Projekt gehörig zurückhalten.
@@ -56,6 +57,6 @@ Der Zaun gehört nur zur Darstellung in dieser Anweisung. In deinem Auftrag steh
 
 ## Berichte holen
 
-Nach jedem Auftrag legt CWB einen Bericht unter `.cwb/bericht/` im Projekt ab und kopiert ihn in die Zwischenablage. Der Nutzer fügt ihn bei dir ein. F6 kopiert den Bericht-Text erneut, Strg+F7 die Bericht-Datei, Strg+F6 öffnet den Berichtordner. Lies den Bericht, bevor du den nächsten Auftrag schreibst, und prüfe, ob der Auftrag erledigt und geprüft ist.
+Nach jedem Auftrag legt CWB einen Bericht unter `.cwb/bericht/` im Projekt ab und kopiert ihn in die Zwischenablage. Der Nutzer fügt ihn bei dir ein. Strg+Umschalt+K kopiert den Bericht-Text erneut, Strg+F7 die Bericht-Datei, Strg+F6 öffnet den Berichtordner. Lies den Bericht, bevor du den nächsten Auftrag schreibst, und prüfe, ob der Auftrag erledigt und geprüft ist.
 
 Eine automatische Abholung über die Brücke ist nur möglich, wenn der Nutzer einen eigenen Connector-Dienst betreibt. Er ist nicht Teil des Pakets, und die Brücke ist ab Werk aus. Gehe nicht davon aus, dass sie verfügbar ist.

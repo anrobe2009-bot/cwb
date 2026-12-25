@@ -10,12 +10,16 @@ PROJEKT = Path(__file__).resolve().parents[1]
 PROGRAMMDATEIEN = {
     "README.md", "LICENSE", "DRITTLIZENZEN.md", "BARRIEREFREIHEIT.md", "VERSION",
     "docs/ANLEITUNG.md", "einstellungen.beispiel.json", "bilder/haken.svg",
-    "stil.qss", "verlauf.css", "waechter.qss",
+    *(f"bilder/{name}.svg" for name in (
+        "haken_weiss", "schalter_an", "schalter_aus", "pfeil_hoch", "pfeil_runter", "reiter_allgemein",
+        "reiter_vorlesen", "reiter_ki", "reiter_projekte", "reiter_sicherheit", "reiter_erweitert")),
+    "einstellungen.qss", "stil.qss", "verlauf.css", "waechter.qss",
 }
 PROGRAMMDATEIEN.update(
     datei.relative_to(PROJEKT).as_posix()
-    for datei in (PROJEKT / "core").glob("*")
-    if datei.name.endswith(".py") and not datei.name.startswith("test_")
+    for ordner in ("core", "memory_hub", "index")
+    for datei in (PROJEKT / ordner).glob("*.py")
+    if datei.is_file() and not datei.is_symlink() and not datei.name.startswith("test_")
 )
 ERWARTET = PROGRAMMDATEIEN | {
     "cwb_starten_windows.exe",

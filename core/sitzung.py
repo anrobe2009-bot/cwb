@@ -14,12 +14,15 @@ Liefert:
 import asyncio
 import base64
 import importlib.util
+import json
 import logging
 import mimetypes
+import os
 import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 from collections import deque
 from collections.abc import AsyncIterator, Awaitable, Callable
@@ -34,6 +37,7 @@ from claude_agent_sdk import (
     AssistantMessage,
     ClaudeAgentOptions,
     ClaudeSDKClient,
+    HookMatcher,
     McpSdkServerConfig,
     PermissionResultAllow,
     PermissionResultDeny,
@@ -52,8 +56,14 @@ from claude_agent_sdk import (
 )
 
 try:
-    from . import claude_limits, claude_windows, modellwechsel, revolver
+    from . import claude_zugang, auftragswerkzeuge as aw, claude_limits, claude_openrouter, modellwechsel, revolver
+    from . import rollen, werkzeugbruecke as wb
+    from .suchstatus import suchstatus
+    from . import meldungsklassen as mk
+    from . import fehlerbilanz as fb
+    from .bauer_extern import rechte_aus_kopfzeile
     from .grundlagen import suche_auftrag_anhaengen, such_effizienz_prozent
+    from .hintergrund import REGISTER, Auftragslauf, auftragsmarkierung
     from .landkarte import landkarte_erzeugen
     from .modelle import STANDARD as MODELL_STANDARD
     from .modelle import aufbereiten as modelle_aufbereiten
@@ -67,11 +77,20 @@ try:
         _ohne_dopplungen,
     )
 except ImportError:
+    import auftragswerkzeuge as aw
+    import rollen
+    import werkzeugbruecke as wb
+    from suchstatus import suchstatus
+    import meldungsklassen as mk
+    import fehlerbilanz as fb
+    from bauer_extern import rechte_aus_kopfzeile
+    import claude_zugang
     import claude_limits
-    import claude_windows
+    import claude_openrouter
     import modellwechsel
     import revolver
     from grundlagen import suche_auftrag_anhaengen, such_effizienz_prozent
+    from hintergrund import REGISTER, Auftragslauf, auftragsmarkierung
     from landkarte import landkarte_erzeugen
     from modelle import STANDARD as MODELL_STANDARD
     from modelle import aufbereiten as modelle_aufbereiten
@@ -116,7 +135,8 @@ def _unterdruecke_konsolenfenster() -> None:
     creationflags = subprocess.CREATE_NO_WINDOW
 
     def init_ohne_fenster(self, *args: Any, **kwargs: Any) -> None:
-        kwargs["creationflags"] = kwargs.get("creationflags", 0) | creationflags
+        if not kwargs.get("creationflags", 0) & subprocess.CREATE_NEW_CONSOLE:
+            kwargs["creationflags"] = kwargs.get("creationflags", 0) | creationflags
         original_init(self, *args, **kwargs)
 
     init_ohne_fenster._cwb_patched = True  # type: ignore[attr-defined]
@@ -125,20 +145,13 @@ def _unterdruecke_konsolenfenster() -> None:
 
 _unterdruecke_konsolenfenster()
 
+# Kurznamen "sonnet" und "opus" auf 5.6 festlegen (Wunsch der Nutzer, 23.12.2026).
+os.environ["ANTHROPIC_DEFAULT_SONNET_MODEL"] = "claude-sonnet-5-6"
+os.environ["ANTHROPIC_DEFAULT_OPUS_MODEL"] = "claude-opus-5-6"
+
 
 def _cli_startoptionen() -> dict[str, str]:
-    """Nutzt die lokal installierte CLI aus PATH oder den üblichen Ordnern."""
-    if sys.platform == "win32":
-        return {"cli_path": claude_windows.cli_pfad()}
-    if not sys.platform.startswith("linux"):
-        return {}
-    try:
-        pfad = shutil.which("claude") or shutil.which(
-            str(Path.home() / ".local" / "bin" / "claude")
-        )
-    except OSError:
-        log.exception("Claude-CLI-Pfadsuche gescheitert; SDK sucht selbst")
-        return {}
+    pfad = claude_zugang.programm()
     if not pfad:
         log.warning("Claude-CLI nicht gefunden; SDK sucht selbst")
         return {}
@@ -240,7 +253,6 @@ STROM_VORAB_SEKUNDEN = 0.3
 ZWISCHENSTAND_GRENZE_SEKUNDEN = 30 * 60
 # Takt, in dem das Warten auf Folgeantwort Frist und Not-Aus prueft.
 ZWISCHENSTAND_TAKT_SEKUNDEN = 1.0
-ZWISCHENSTAND_HINWEIS = "Zwischenstand, Hintergrund nicht beendet"
 _ZWISCHENSTAND_TEXT = re.compile(
     r"\bl(?:ä|ae)uft?\s+(?:noch\s+)?im\s+hintergrund|"
     r"\blaufen\s+(?:noch\s+)?im\s+hintergrund",
@@ -465,18 +477,6 @@ Regeln:
 HINTERGRUND_WERKZEUGE_GESPERRT = ["Agent", "Workflow"]
 
 
-def _hintergrund_warnung(aktive: dict[str, str]) -> str | None:
-    """Baut den Warnungstext fuer bericht_bauen() (core/fenster.py) aus den
-    beim Ende eines Auftrags noch nicht abgeschlossenen Hintergrundaufgaben
-    (task_id -> Beschreibung, siehe Sitzung._hintergrundaufgaben). None,
-    wenn keine mehr offen ist - dann bleibt der Bericht unveraendert."""
-    if not aktive:
-        return None
-    beschreibungen = ", ".join(
-        f"{beschreibung} ({task_id})" for task_id, beschreibung in aktive.items()
-    )
-    return f"Auftrag endete mit laufender Hintergrundaufgabe: {beschreibungen}"
-
 
 def _kontingent_aus_limit(info: Any) -> dict[str, Any] | None:
     """Baut das Rueckgabefeld "kontingent" von auftrag() aus der zuletzt
@@ -656,12 +656,14 @@ class Sitzung:
         bei_rueckfrage: FrageRuf | None = None,
         bei_verbrauch: VerbrauchRuf | None = None,
         modell: str | None = None,
+        openrouter: claude_openrouter.Budget | None = None,
     ):
         self.wache = wache
+        self.openrouter = openrouter
         self.bei_ereignis = bei_ereignis or (lambda e: None)
         # Unlesbare einstellungen.json: einmal laut ansagen (core/sicherheit.py).
         sicherheit_modul.LESEFEHLER_MELDER = lambda satz: self._melde(
-            Zustand.FEHLER, satz, satz, "", ablehnung=True)
+            Zustand.FUEHRT_AUS, satz, satz, "", ablehnung=True)
         self.bei_text = bei_text or (lambda t: None)
         self.bei_rueckfrage = bei_rueckfrage
         self.bei_verbrauch = bei_verbrauch or (lambda v: None)
@@ -673,6 +675,8 @@ class Sitzung:
         self.modelle: list[dict] = []
 
         self.klient: ClaudeSDKClient | None = None
+        self._auftragsnummer: int | str | Auftragslauf | None = None
+        self._sitzungs_id: str | None = None
         self.wissen: Wissen | None = None
         self.schritte: list[Ereignis] = []
         self.laeuft = False
@@ -727,13 +731,29 @@ class Sitzung:
             "sitzung_cache_gelesen": 0, "sitzung_cache_erstellt": 0,
         }
         self._protokoll: dict[str, Any] | None = None
+        self._werkzeuge = aw.Werkzeugzettel(aw.STANDARD, aw.STUFEN[0])
+        self._werkzeug_rechte = "normal"
+        self._werkzeug_abrechnung = False
+        self._vertrauensabsenkungen: list[str] = []
+        self._bilanz = fb.Protokoll()
 
     # -- Ereignisse ---------------------------------------------------------
 
     def _melde(self, zustand: Zustand, ansage: str, detail: str = "",
                pfad: str = "", taetigkeit: str = "", ablehnung: bool = False,
-               hinweis: bool = False) -> None:
-        ereignis = Ereignis(zustand, ansage, detail, pfad, taetigkeit, ablehnung, hinweis)
+               hinweis: bool = False, still: bool = False, befehl: str = "",
+               code=None, ursache: str = "") -> None:
+        if still or hinweis or ablehnung:
+            # Während des Laufs hört der Nutzer keine Fehler-, Hinweis- oder
+            # Verstoßmeldung: alles geht ins Auftrags-Ereignisprotokoll und wird
+            # nach dem Lauf ausgewertet (core/fehlerbilanz.py).
+            art = "still" if still else "ablehnung" if ablehnung else "hinweis"
+            klasse = mk.Klasse.STILL if still else mk.Klasse.HINWEIS
+            self._bilanz.ereignis(art, klasse, ursache or ansage or detail, befehl, code)
+            return
+        if getattr(self, "openrouter", None):
+            ansage, detail, pfad, taetigkeit = map(self._schwaerzen, (ansage, detail, pfad, taetigkeit))
+        ereignis = Ereignis(zustand, ansage, detail, pfad, taetigkeit, ablehnung, hinweis or ablehnung)
         self.schritte.append(ereignis)
         try:
             self.bei_ereignis(ereignis)
@@ -866,6 +886,7 @@ class Sitzung:
         begruendung = f"Hintergrund gesperrt ({name}), im Vordergrund erneut ausfuehren"
         log.warning("Hintergrund abgelehnt: %s | Ziel: %s", name, ziel)
         self._protokoll_ablehnung_erfassen(ziel, begruendung)
+        self._bilanz.ereignis("hintergrund", mk.Klasse.STILL, begruendung, ziel)
 
     async def _hintergrund_gestartet(self, nachricht: TaskStartedMessage) -> None:
         """Reaktion auf eine TaskStartedMessage (Block 52/80): SYSTEM_ZUSATZ
@@ -878,6 +899,9 @@ class Sitzung:
         bliebe sie unbemerkt im Hintergrund weiterlaufen, waehrend der
         Auftrag laengst als fertig gilt."""
         self._hintergrundaufgaben[nachricht.task_id] = nachricht.description
+        lauf = getattr(self, "_auftragsnummer", None)
+        if isinstance(lauf, Auftragslauf):
+            REGISTER.monitor_gestartet(lauf, nachricht.task_id, nachricht.description)
         log.warning(
             "Hintergrundaufgabe gestartet trotz Verbot, wird abgebrochen: %s (%s)",
             nachricht.task_id, nachricht.description,
@@ -888,6 +912,12 @@ class Sitzung:
             log.exception(
                 "Hintergrundaufgabe nicht abbrechbar: %s (%s)", nachricht.task_id, fehler,
             )
+
+    def _hintergrundstatus(self, nachricht) -> None:
+        if nachricht.status in TERMINAL_TASK_STATUSES:
+            self._hintergrundaufgaben.pop(nachricht.task_id, None)
+            if isinstance(self._auftragsnummer, Auftragslauf):
+                REGISTER.monitor_beendet(self._auftragsnummer, nachricht.task_id)
 
     def _suchpflicht_verletzt(self, name: str, eingabe: dict[str, Any]) -> bool:
         """Wahr, wenn dieser Aufruf eine schreibende Aktion ist, die
@@ -913,10 +943,81 @@ class Sitzung:
         log.info("Suchpflicht: Schreiben abgelehnt vor erster Suche (%s): %s", name, ziel)
         if self._protokoll is not None:
             self._protokoll["suchpflicht_ablehnungen"] += 1
-        meldung = MELDUNG_SUCHPFLICHT
-        if sys.platform == "win32":
-            meldung = "Erst nachschlagen: Rufe memory_search mit Stichworten zum Auftrag auf."
-        return PermissionResultDeny(message=meldung)
+        return PermissionResultDeny(message=MELDUNG_SUCHPFLICHT)
+
+    def _ausserhalb_freigegeben(self) -> bool:
+        return (getattr(self, "_werkzeug_rechte", "normal") != "normal"
+                and self._werkzeuge.erlaubt(aw.AUSSERHALB))
+
+    def _werkzeug_abwehr(self, grund: str) -> None:
+        if self._werkzeug_abrechnung:
+            aw.protokollieren(self._auftragsnummer_fuer_protokoll(), "Claude", "Abgewiesen", grund)
+            self._protokoll_ablehnung_erfassen("Werkzeugzettel", grund)
+
+    def _werkzeugverstoss(self, grund: str) -> None:
+        if self._werkzeug_abrechnung:
+            anzahl = len(self._vertrauensabsenkungen)
+            self._vertrauen_aktuell = aw.verstoss(
+                self._auftragsnummer_fuer_protokoll(), "Claude", grund,
+                absenkungen=self._vertrauensabsenkungen)
+            if len(self._vertrauensabsenkungen) > anzahl:
+                self._melde(Zustand.FUEHRT_AUS, self._vertrauensabsenkungen[-1], hinweis=True)
+
+    async def _werkzeug_hook(self, daten, _tool_use_id, _kontext) -> dict:
+        """PreToolUse läuft auch für Werkzeuge ohne eigene CLI-Rückfrage."""
+        self._werkzeug_aufgerufen = True
+        budget = getattr(self, "openrouter", None)
+        if budget:
+            grund = await budget.pruefen()
+            eingabe_text = str(daten["tool_input"])
+            if not grund and budget.schwaerzen(eingabe_text) != eingabe_text:
+                grund = "Zugangsdaten im Werkzeugaufruf gesperrt."
+            if grund:
+                return {"hookSpecificOutput": {"hookEventName": "PreToolUse",
+                                               "permissionDecision": "deny",
+                                               "permissionDecisionReason": grund}}
+        name = daten["tool_name"]
+        eingabe = daten["tool_input"]
+        zettel = self._werkzeuge
+        pfad = self._pfad_aus_eingabe(eingabe) or "."
+        grund = ""
+        if name in LESE_WERKZEUGE or name in SCHREIB_WERKZEUGE:
+            schreiben = name in SCHREIB_WERKZEUGE
+            if schreiben and self.wache.nur_lesen:
+                grund = "Nur-Lesen-Modus"
+            elif not zettel.erlaubt(aw.AENDERN if schreiben else aw.LESEN):
+                grund = "Dateizugriff ohne wirksame Freigabe"
+            elif not self._ausserhalb_freigegeben() and aw.ausserhalb(self.wache.projekt.pfad, pfad):
+                grund = "Dateizugriff außerhalb des Projekts"
+        elif name in NETZ_WERKZEUGE:
+            if not zettel.erlaubt(aw.NETZ):
+                grund = "Netzzugriff ohne wirksame Freigabe"
+        elif name == "Bash":
+            if not sys.platform.startswith("linux") and sys.platform != "darwin":
+                grund = "Bash-Sandbox auf dieser Plattform nicht verfügbar"
+            elif not zettel.erlaubt(aw.BAUEN) and not zettel.erlaubt(aw.NETZ):
+                grund = "Bash ohne wirksame Freigabe"
+            elif self._ist_hintergrund(name, eingabe) or eingabe.get("dangerouslyDisableSandbox"):
+                grund = "Bash außerhalb der Auftragskontrolle"
+        elif name in NACHSCHLAGE_WERKZEUGE or name in {
+            "mcp__memory-hub__memory_list", "mcp__memory-hub__memory_projects",
+        }:
+            if not zettel.erlaubt(aw.LESEN):
+                grund = "Nachschlagen ohne wirksame Freigabe"
+        elif name in {"TodoWrite", "ToolSearch", "AskUserQuestion"}:
+            pass
+        else:
+            grund = "Werkzeug außerhalb der Auftragskontrolle"
+        if not grund:
+            return {}
+        self._werkzeug_abwehr(f"{name}: {grund}")
+        if self._protokoll is not None and _tool_use_id:
+            self._protokoll.setdefault("abgewiesene_werkzeug_ids", set()).add(_tool_use_id)
+        self._melde(Zustand.FUEHRT_AUS, grund, grund, ablehnung=True,
+                    still=mk.zugriff_klasse(grund, False) is mk.Klasse.STILL)
+        return {"hookSpecificOutput": {"hookEventName": "PreToolUse",
+                                       "permissionDecision": "deny",
+                                       "permissionDecisionReason": grund}}
 
     async def _darf_werkzeug(
         self, name: str, eingabe: dict[str, Any], kontext: ToolPermissionContext
@@ -980,7 +1081,7 @@ class Sitzung:
             kurz, satz = self._ablehnungssaetze(
                 "Pruefung gescheitert, sicherheitshalber abgelehnt", ziel
             )
-            self._melde(Zustand.FEHLER, kurz, satz, ziel, ablehnung=True)
+            self._melde(Zustand.FUEHRT_AUS, kurz, satz, ziel, ablehnung=True)
             return PermissionResultDeny(message=satz)
 
     def _kurzes_ziel(self, ziel: str) -> str:
@@ -1015,7 +1116,8 @@ class Sitzung:
         ziel = (ziel or "").strip()
         kurz, satz = self._ablehnungssaetze(urteil.begruendung, ziel)
         log.warning("Abgelehnt: %s | Ziel: %s", urteil.begruendung, ziel or "(ohne Ziel)")
-        self._melde(Zustand.FEHLER, kurz, satz, ziel, ablehnung=True)
+        self._melde(Zustand.FUEHRT_AUS, kurz, satz, ziel, ablehnung=True,
+                    still=mk.zugriff_klasse(urteil.begruendung, False) is mk.Klasse.STILL)
         self._protokoll_ablehnung_erfassen(ziel, urteil.begruendung)
         return PermissionResultDeny(message=satz)
 
@@ -1051,7 +1153,7 @@ class Sitzung:
             log.warning("Keine Rueckfragestelle gesetzt, abgelehnt: %s", mit_ziel)
             satz = f"Keine Bestaetigung moeglich: {mit_ziel}"
             self._melde(
-                Zustand.FEHLER, f"Keine Bestaetigung moeglich, {kurz_grund}", satz, ziel,
+                Zustand.FUEHRT_AUS, f"Keine Bestaetigung moeglich, {kurz_grund}", satz, ziel,
                 ablehnung=True,
             )
             return PermissionResultDeny(message=satz)
@@ -1066,7 +1168,7 @@ class Sitzung:
             log.exception("Rueckfrage gescheitert (%s): %s", mit_ziel, fehler)
             fehlersatz = f"Rueckfrage gescheitert: {mit_ziel}"
             self._melde(
-                Zustand.FEHLER, f"Rueckfrage gescheitert, {kurz_grund}", fehlersatz, ziel,
+                Zustand.FUEHRT_AUS, f"Rueckfrage gescheitert, {kurz_grund}", fehlersatz, ziel,
                 ablehnung=True,
             )
             return PermissionResultDeny(message=fehlersatz)
@@ -1101,7 +1203,7 @@ class Sitzung:
             return
         eintrag = {
             "name": block.name,
-            "ziel": self._ziel_aus_eingabe(block.name, block.input or {}),
+            "ziel": self._schwaerzen(self._ziel_aus_eingabe(block.name, block.input or {})),
             "ergebnis": "",
         }
         self._protokoll["werkzeuge"].append(eintrag)
@@ -1113,10 +1215,8 @@ class Sitzung:
             inhalt = " ".join(
                 teil.get("text", "") for teil in inhalt if isinstance(teil, dict)
             )
-        text = " ".join(str(inhalt or "").split())
-        if len(text) > PROTOKOLL_ERGEBNIS_LAENGE:
-            text = text[:PROTOKOLL_ERGEBNIS_LAENGE] + " …"
-        return f"Fehler: {text}" if block.is_error else (text or "(kein Text)")
+        text = str(inhalt or "")
+        return self._schwaerzen(text)
 
     def _protokoll_ergebnisse_erfassen(self, nachricht: UserMessage) -> None:
         if self._protokoll is None or isinstance(nachricht.content, str):
@@ -1126,12 +1226,54 @@ class Sitzung:
                 continue
             eintrag = self._protokoll["werkzeug_index"].get(block.tool_use_id)
             if eintrag is not None:
-                eintrag["ergebnis"] = self._protokoll_ergebnis_text(block)
+                ausgabe = self._protokoll_ergebnis_text(block)
+                neutral = ""
+                if block.tool_use_id in self._protokoll.get("abgewiesene_werkzeug_ids", ()):
+                    eintrag["ergebnis"] = "Hinweis unter Ablehnungen"
+                    continue
+                if eintrag["name"] == "Bash" and block.is_error:
+                    code = re.match(r"^\s*Exit code ([-+]?\d+)\b", ausgabe)
+                    zahl = int(code[1]) if code else None
+                    if code:
+                        neutral = suchstatus(eintrag["ziel"], zahl, ausgabe)
+                    klasse = mk.befehl_klasse(eintrag["ziel"], zahl, ausgabe)
+                    sperrgrund = ""
+                    if not self._werkzeuge.erlaubt(aw.NETZ) and aw.netz_blockiert(ausgabe):
+                        sperrgrund = "Netzzugriff von der Sandbox blockiert"
+                    elif aw.dateizugriff_blockiert(ausgabe):
+                        sperrgrund = "Dateizugriff verweigert"
+                    if sperrgrund:
+                        self._werkzeug_abwehr(f"Bash: {sperrgrund}")
+                        self._melde(Zustand.FUEHRT_AUS, sperrgrund, ablehnung=True,
+                                    still=mk.zugriff_klasse(sperrgrund, False) is mk.Klasse.STILL,
+                                    befehl=eintrag["ziel"], code=zahl)
+                        eintrag["ergebnis"] = "Hinweis unter Ablehnungen"
+                        continue
+                    if klasse is mk.Klasse.STILL:
+                        neutral = neutral or "harmlos"
+                        self._melde(Zustand.SUCHT, neutral, neutral, still=True,
+                                    befehl=eintrag["ziel"], code=zahl)
+                    else:
+                        self._melde(Zustand.FUEHRT_AUS, "Befehl fehlgeschlagen", hinweis=True,
+                                    befehl=eintrag["ziel"], code=zahl,
+                                    ursache=f"Befehl endete mit Code {zahl}: "
+                                            f"{fb.kuerzen(eintrag['ziel'], 60)}")
+                if eintrag["name"] == "Bash":
+                    self._bilanz.test_ergebnis(eintrag["ziel"], not block.is_error)
+                if eintrag["name"] == "Bash" and not block.is_error:
+                    self._bilanz.erfolg(eintrag["ziel"])
+                text = " ".join(ausgabe.split())
+                if len(text) > PROTOKOLL_ERGEBNIS_LAENGE:
+                    text = text[:PROTOKOLL_ERGEBNIS_LAENGE] + " …"
+                eintrag["ergebnis"] = neutral or (
+                    f"Hinweis: {text}" if block.is_error else (text or "(kein Text)"))
 
     def _protokoll_ablehnung_erfassen(self, ziel: str, begruendung: str) -> None:
         if self._protokoll is None:
             return
-        self._protokoll["ablehnungen"].append({"ziel": ziel, "begruendung": begruendung})
+        eintrag = {"ziel": ziel, "begruendung": begruendung}
+        if eintrag not in self._protokoll["ablehnungen"]:
+            self._protokoll["ablehnungen"].append(eintrag)
 
     def _protokoll_hinweis_erfassen(self, ziel: str, hinweis: str) -> None:
         if self._protokoll is None:
@@ -1160,6 +1302,9 @@ class Sitzung:
         ziel_datei = ordner / f"{beginn.strftime('%Y-%m-%d_%H-%M-%S')}.md"
 
         zeilen = [f"# Auftrag vom {beginn.strftime('%d.%m.%Y %H:%M:%S')}", ""]
+        werkzeugbericht = self._protokoll.get("werkzeugbericht")
+        if werkzeugbericht:
+            zeilen.extend([werkzeugbericht, ""])
 
         zeilen.append("## Auftrag")
         zeilen.append(self._protokoll["auftrag"].strip() or "(leer)")
@@ -1175,7 +1320,7 @@ class Sitzung:
             zeilen.append("Keine Werkzeugaufrufe.")
         zeilen.append("")
 
-        zeilen.append("## Ablehnungen")
+        zeilen.append("## Ablehnungen (Hinweise)")
         ablehnungen = self._protokoll["ablehnungen"]
         if ablehnungen:
             for eintrag in ablehnungen:
@@ -1247,7 +1392,7 @@ class Sitzung:
         zeilen.append("")
 
         try:
-            ziel_datei.write_text("\n".join(zeilen), encoding="utf-8")
+            ziel_datei.write_text(self._schwaerzen("\n".join(zeilen)), encoding="utf-8")
             log.info("Auftragsprotokoll geschrieben: %s", ziel_datei)
         except OSError as fehler:
             log.error("Protokoll nicht schreibbar: %s", fehler)
@@ -1255,34 +1400,68 @@ class Sitzung:
     # -- Verbindung ---------------------------------------------------------
 
     def _einstellungen(self) -> ClaudeAgentOptions:
-        # Wird bei jedem Verbindungsaufbau neu gelesen, damit zwischenzeitlich
-        # von Hand (F12, Reiter Freigaben) hinzugekommene Freigaben in die
-        # naechste Sitzung uebernommen werden - automatisch traegt niemand mehr
-        # etwas ein. Fuer die bereits laufende Sitzung wirkt das nicht - add_dirs
-        # geht als Startparameter an den CLI-Unterprozess und laesst sich dort
-        # nicht nachtraeglich erweitern.
-        cli_optionen = _cli_startoptionen()
-        zusatzordner = [eintrag["pfad"] for eintrag in freigaben_lesen()]
+        werkzeuge = getattr(self, "_werkzeuge", aw.Werkzeugzettel(aw.STANDARD, "eng"))
+        projekt = Path(self.wache.projekt.pfad).resolve()
+        ausserhalb = self._ausserhalb_freigegeben()
+        zusatzordner = [e["pfad"] for e in freigaben_lesen()] if ausserhalb else []
+        schreiben = werkzeuge.erlaubt(aw.AENDERN) and not getattr(self.wache, "nur_lesen", False)
+        netz = werkzeuge.erlaubt(aw.NETZ)
+        gesperrt = [] if schreiben else [str(projekt)]
+        if sys.platform == "win32" and not (schreiben and ausserhalb):
+            temp = Path(tempfile.gettempdir()).resolve()
+            gesperrt.extend([str(temp / "claude"), "~/.npm/_logs", "~/.claude/debug"])
+            if not projekt.is_relative_to(temp):
+                gesperrt.append(str(temp))
+        elif not (schreiben and ausserhalb):
+            gesperrt.extend(["/tmp/claude", f"/tmp/claude-{os.getuid()}" if hasattr(os, "getuid")
+                             else "/tmp/claude", "~/.npm/_logs", "~/.claude/debug"])
+            if not projekt.is_relative_to(Path("/tmp")):
+                gesperrt.append("/tmp")
+            if not projekt.is_relative_to(Path("/var/tmp")):
+                gesperrt.append("/var/tmp")
+        dateiregeln = {"denyWrite": gesperrt}
+        if schreiben and ausserhalb:
+            dateiregeln["allowWrite"] = zusatzordner
+        if not werkzeuge.erlaubt(aw.LESEN) and not schreiben:
+            dateiregeln["denyRead"] = [str(projekt)]
+        sandbox_aus = einstellungen_lesen().get("claude_sandbox_aus") is True
+        sandbox = {
+            "enabled": not sandbox_aus and (sys.platform.startswith("linux") or sys.platform == "darwin"),
+            "failIfUnavailable": not sandbox_aus,
+            "autoAllowBashIfSandboxed": False,
+            "allowUnsandboxedCommands": False,
+            "filesystem": dateiregeln,
+            "network": {"strictAllowlist": True, "allowedDomains": ["*"] if netz else [],
+                        "allowAllUnixSockets": False},
+        }
         # Memory Hub eingebettet statt als externer, in ~/.claude.json
         # registrierter Prozess (Block 61, Teil A). Scheitert das Laden,
         # verbindet die Sitzung ohne diese Werkzeuge weiter (siehe
         # _memory_hub_server).
         mcp_server = _memory_hub_server()
         mcp_servers = {"memory-hub": mcp_server} if mcp_server else {}
-        gesperrt = HINTERGRUND_WERKZEUGE_GESPERRT
-        if sys.platform == "win32":
-            gesperrt = [*gesperrt, "mcp__code-index__*"]
+        budget = getattr(self, "openrouter", None)
+        umgebung = auftragsmarkierung(self._auftragsnummer)
+        if budget:
+            umgebung.update(budget.umgebung())
+        else:
+            umgebung.update(claude_zugang.api_umgebung(einstellungen_lesen()))
         return ClaudeAgentOptions(
-            **cli_optionen,
+            **_cli_startoptionen(),
             cwd=str(self.wache.projekt.pfad),
-            add_dirs=zusatzordner,
+            env=umgebung,
+            resume=self._sitzungs_id,
+            settings=json.dumps({"sandbox": sandbox, "permissions": {
+                "blockReadsOutsideWorkingDirectories": not ausserhalb}}),
+            strict_mcp_config=True,
+            hooks={"PreToolUse": [HookMatcher(hooks=[self._werkzeug_hook], on_failure="block")]},
             system_prompt={"type": "preset", "preset": "claude_code", "append": SYSTEM_ZUSATZ},
-            setting_sources=["user", "project"],
+            setting_sources=[],
             permission_mode="default",
             can_use_tool=self._darf_werkzeug,
             model=self.modell,
             include_partial_messages=False,
-            stderr=self.fehlerstrom.aufnehmen,
+            stderr=lambda zeile: self.fehlerstrom.aufnehmen(self._schwaerzen(zeile)),
             mcp_servers=mcp_servers,
             # Block 52: Unteragenten/Hintergrundaufgaben ganz abschalten,
             # nicht nur per SYSTEM_ZUSATZ verbieten - disallowed_tools
@@ -1292,26 +1471,23 @@ class Sitzung:
             # erlaubt (fuer #RUN#/#ADMIN# unverzichtbar); ein Bash-Befehl im
             # Hintergrund laesst sich damit nicht sperren, dafuer bleibt die
             # Erkennung in auftrag() (TaskStartedMessage).
-            disallowed_tools=gesperrt,
+            disallowed_tools=HINTERGRUND_WERKZEUGE_GESPERRT,
             # Werkzeugergebnisse mit eingebetteten Bildern ueberschreiten die
             # Vorgabe des SDK (1 MB) leicht; dann stirbt dessen Lesefaden
             # und die Sitzung liefert still nichts mehr (siehe auftrag()).
             max_buffer_size=NACHRICHT_MAX_BYTES,
         )
 
+    def _schwaerzen(self, text: str) -> str:
+        budget = getattr(self, "openrouter", None)
+        return budget.schwaerzen(text) if budget else text
+
     async def verbinden(self) -> None:
         if self.klient is not None:
             return
-        if revolver.bauer_aus_grund("Claude", einstellungen_lesen()):
+        if not getattr(self, "openrouter", None) and revolver.bauer_aus_grund("Claude", einstellungen_lesen()):
             return
-        self.klient = ClaudeSDKClient(options=self._einstellungen())
-        try:
-            await self.klient.connect()
-        except Exception as fehler:  # noqa: BLE001
-            self.klient = None
-            log.exception("Verbindung gescheitert: %s", fehler)
-            self.fehlerstrom.protokollieren("Verbindung gescheitert")
-            raise
+        await self._klient_verbinden()
         await self._modelle_lesen()
         await self._nachschlage_werkzeuge_lesen()
 
@@ -1325,6 +1501,36 @@ class Sitzung:
 
         self._code_index_anstossen()
         self._landkarte_anstossen()
+
+    def _auftragsnummer_fuer_protokoll(self):
+        nummer = self._auftragsnummer
+        return nummer.nummer if isinstance(nummer, Auftragslauf) else nummer
+
+    async def auftrag_markieren(self, nummer: int | str | Auftragslauf) -> None:
+        if not auftragsmarkierung(nummer) or nummer == self._auftragsnummer:
+            return
+        if isinstance(nummer, Auftragslauf):
+            self._hintergrundaufgaben.clear()
+        if self.klient is None:
+            self._auftragsnummer = nummer
+            return
+        # Die CLI übernimmt env beim Start. Mit resume bleibt der bisherige
+        # Gesprächsverlauf erhalten, wenn der nächste Auftrag eine neue Nummer hat.
+        sitzungs_id = self._sitzungs_id
+        await self.trennen()
+        self._auftragsnummer = nummer
+        self._sitzungs_id = sitzungs_id
+        await self._klient_verbinden()
+
+    async def _klient_verbinden(self) -> None:
+        self.klient = ClaudeSDKClient(options=self._einstellungen())
+        try:
+            await self.klient.connect()
+        except Exception as fehler:  # noqa: BLE001
+            self.klient = None
+            log.error("Verbindung gescheitert: %s", self._schwaerzen(str(fehler)))
+            self.fehlerstrom.protokollieren("Verbindung gescheitert")
+            raise
 
     def _landkarte_anstossen(self) -> None:
         """Erzeugt/aktualisiert wissen/landkarte.md im Hintergrund (core/
@@ -1351,12 +1557,6 @@ class Sitzung:
         Ansage markiert Start und Ende. Gibt es das Werkzeug nicht oder
         scheitert der Start, wird nur geloggt."""
         global _code_index_fehlend_gemeldet
-        if sys.platform == "win32":
-            if not _code_index_fehlend_gemeldet:
-                _code_index_fehlend_gemeldet = True
-                self._melde(Zustand.BEREIT, "Unter Windows ist der Code-Index ausgeschaltet. "
-                            "Die normale Textsuche steht zur Verfügung.", hinweis=True)
-            return
         if importlib.util.find_spec("chromadb") is None:
             if not _code_index_fehlend_gemeldet:
                 _code_index_fehlend_gemeldet = True
@@ -1368,10 +1568,14 @@ class Sitzung:
         pfad = str(self.wache.projekt.pfad)
         name = self.wache.projekt.name
         try:
+            startoptionen = (
+                {"creationflags": subprocess.CREATE_NO_WINDOW}
+                if sys.platform == "win32" else {}
+            )
             prozess = subprocess.Popen(
                 [sys.executable, str(cli), pfad],
                 cwd=str(INDEX_ORDNER), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                text=True,
+                text=True, **startoptionen,
             )
         except Exception as fehler:  # noqa: BLE001
             log.warning("Code-Index nicht gestartet: %s", fehler)
@@ -1427,7 +1631,7 @@ class Sitzung:
         try:
             info = await self.klient.get_server_info()
         except Exception as fehler:  # noqa: BLE001
-            log.warning("Serverinfo nicht abrufbar: %s", fehler)
+            log.warning("Serverinfo nicht abrufbar: %s", self._schwaerzen(str(fehler)))
             return
         roh = (info or {}).get("models", [])
         self.modelle = modelle_aufbereiten(roh)
@@ -1459,15 +1663,12 @@ class Sitzung:
            "pending" (der Verbindungsaufbau laeuft im Hintergrund weiter);
            eine einzelne Abfrage ohne kurzes Nachfragen traf so gut wie immer
            auf eine noch leere Liste."""
-        erwartete_werkzeuge = NACHSCHLAGE_WERKZEUGE
-        if sys.platform == "win32":
-            erwartete_werkzeuge = {MEMORY_SEARCH_WERKZEUG}
         self._nachschlage_verfuegbar = set()
         for versuch in range(NACHSCHLAGE_STATUS_VERSUCHE):
             try:
                 status = await self.klient.get_mcp_status()
             except Exception as fehler:  # noqa: BLE001
-                log.warning("MCP-Status nicht abrufbar, Suchpflicht entfaellt diese Sitzung: %s", fehler)
+                log.warning("MCP-Status nicht abrufbar, Suchpflicht entfaellt diese Sitzung: %s", self._schwaerzen(str(fehler)))
                 return
             for server in (status or {}).get("mcpServers", []):
                 if server.get("status") != "connected":
@@ -1482,8 +1683,8 @@ class Sitzung:
                 # bereits gefundenes Werkzeug bleibt erhalten, auch wenn ein
                 # spaeterer Versuch (anderer Server, andere Reihenfolge) es
                 # nicht erneut liefert.
-                self._nachschlage_verfuegbar |= (werkzeugnamen & erwartete_werkzeuge)
-            if self._nachschlage_verfuegbar >= erwartete_werkzeuge:
+                self._nachschlage_verfuegbar |= (werkzeugnamen & NACHSCHLAGE_WERKZEUGE)
+            if self._nachschlage_verfuegbar >= NACHSCHLAGE_WERKZEUGE:
                 return  # beide bekannten Werkzeuge gefunden, kein weiteres Warten noetig
             if versuch < NACHSCHLAGE_STATUS_VERSUCHE - 1:
                 await asyncio.sleep(NACHSCHLAGE_STATUS_WARTEZEIT)
@@ -1518,12 +1719,14 @@ class Sitzung:
         return self.modell_name
 
     async def trennen(self) -> None:
+        self._auftragsnummer = None
+        self._sitzungs_id = None
         if self.klient is None:
             return
         try:
             await self.klient.disconnect()
         except Exception as fehler:  # noqa: BLE001
-            log.exception("Trennen gescheitert: %s", fehler)
+            log.error("Trennen gescheitert: %s", self._schwaerzen(str(fehler)))
             self.fehlerstrom.protokollieren("Trennen gescheitert")
         finally:
             self.klient = None
@@ -1538,13 +1741,17 @@ class Sitzung:
             self._melde(Zustand.ABGEBROCHEN, "Abgebrochen")
             log.info("Not-Aus ausgeloest")
         except Exception as fehler:  # noqa: BLE001
-            log.exception("Not-Aus gescheitert: %s", fehler)
+            log.error("Not-Aus gescheitert: %s", self._schwaerzen(str(fehler)))
             self.fehlerstrom.protokollieren("Not-Aus gescheitert")
 
     # -- Auftrags-Schaerfung ------------------------------------------------
 
     async def schaerfen(self, roh: str) -> str:
         """Verdichtet den diktierten Text zu einem Satz zur Rueckbestaetigung."""
+        erlaubt, grund, _ = claude_limits.reserve_freigabe(einstellungen_lesen())
+        if not erlaubt:
+            log.info("Auftragsschärfung wegen Claude-Kontingent übersprungen (%s)", grund)
+            return " ".join(roh.split())[:200]
         self._melde(Zustand.SCHAERFT, "Auftrag wird geschaerft")
         anweisung = (
             "Fasse den folgenden diktierten Arbeitsauftrag in EINEM kurzen deutschen Satz "
@@ -1556,13 +1763,9 @@ class Sitzung:
             return PermissionResultDeny(message="Bei der Schaerfung sind keine Werkzeuge erlaubt")
 
         fehlerstrom = Fehlerstrom("Schaerfung")
-        try:
-            cli_optionen = _cli_startoptionen()
-        except claude_windows.ClaudeCodeFehlt as fehler:
-            self._melde(Zustand.FEHLER, str(fehler))
-            return " ".join(roh.split())[:200]
         einstellungen = ClaudeAgentOptions(
-            **cli_optionen,
+            env=claude_zugang.api_umgebung(einstellungen_lesen()),
+            **_cli_startoptionen(),
             cwd=str(self.wache.projekt.pfad),
             model="claude-haiku-4-5",
             max_turns=1,
@@ -1629,26 +1832,63 @@ class Sitzung:
     async def auftrag(self, text: str, bilder: list[Path] | None = None) -> dict[str, Any]:
         """Fuehrt einen Auftrag aus. Rueckgabe: Bilanz fuer die Ansage."""
         bilder = bilder or []
-        await self.verbinden()
+        budget = getattr(self, "openrouter", None)
+        werte = einstellungen_lesen()
+        try:
+            werkzeuge = aw.Werkzeugzettel(aw.lesen(text), aw.stufe(werte, "Claude"))
+        except ValueError as fehler:
+            return {"antwort": "", "geaendert": [], "fehler": str(fehler),
+                    "abgebrochen": False, "schritte": 0}
+        rechte = rechte_aus_kopfzeile(text)
+        if rechte == "voll" and werte.get("externe_ausfuehrer_volle_rechte") is not True:
+            rechte = "normal"
+        neu_verbinden = (self.klient is not None and
+                         (werkzeuge, rechte) != (self._werkzeuge, self._werkzeug_rechte))
+        self._werkzeuge = werkzeuge
+        self._werkzeug_rechte = rechte
+        aw.protokollieren(self._auftragsnummer_fuer_protokoll(), "Claude", "Werkzeuge",
+                          werkzeuge.bericht().replace("\n", " | "))
+        if neu_verbinden:
+            nummer, sitzungs_id = self._auftragsnummer, self._sitzungs_id
+            await self.trennen()
+            self._auftragsnummer, self._sitzungs_id = nummer, sitzungs_id
+        try:
+            await self.verbinden()
+        except Exception as fehler:
+            if budget or not claude_openrouter.bauauftrag(text):
+                raise
+            return {"fehler": str(fehler), "verbindungsfehler": True}
         if self.klient is None:
             return {"antwort": "", "geaendert": [], "fehler": "Bauer ausgeschaltet: Claude",
+                    "werkzeugbericht": werkzeuge.bericht(),
                     "abgebrochen": False, "schritte": 0}
+
+        projekt = getattr(getattr(self.wache, "projekt", None), "pfad", None)
+        ausfuehrer = claude_openrouter.NAME if budget else "Claude"
+        modell_id = budget.modell if budget else getattr(self, "modell_name", "")
+        grund = rollen.auftragsgrund(projekt, text, ausfuehrer, modell_id)
+        if grund:
+            return {"fehler": grund, "rollenablehnung": grund}
 
         self.fehlerstrom.leeren()
         self._abbruch = False
         self.laeuft = True
         self.begonnen = datetime.now()
         self.schritte.clear()
+        self._werkzeug_aufgerufen = False
         self._nachschlage_erfuellt = False
         self._limit_erkannt = None
         self._aufgaben_vor_auftrag = set(self._hintergrundaufgaben)
         self._endrunde_ab = 0
         self._zwischenstand_abgelaufen = False
-        werte = einstellungen_lesen()
         suchpflicht_erforderlich = (
             bool(self._nachschlage_verfuegbar)
             and werte.get("suchpflicht_vor_aenderungen", False)
         )
+        self._werkzeug_abrechnung = True
+        self._vertrauen_aktuell = werkzeuge.vertrauen
+        self._vertrauensabsenkungen.clear()
+        self._bilanz = fb.Protokoll()
         self._protokoll = {
             "auftrag": text,
             "beginn": self.begonnen,
@@ -1664,7 +1904,10 @@ class Sitzung:
         punkt = self.wache.auftrag_beginnen(text)
         if punkt is None:
             grund = getattr(self.wache.netz, "letzter_grund", "") or "Grund unbekannt, siehe cwb_fehler.log"
-            self._melde(Zustand.FEHLER, f"Kein Sicherungspunkt moeglich: {grund}")
+            self._melde(Zustand.DENKT, f"Kein Sicherungspunkt möglich: {grund}", hinweis=True)
+        elif sys.platform == "win32" and punkt.archiv and not self.wache.netz.verfuegbar:
+            self._melde(Zustand.DENKT, "Git ist nicht installiert. Eine einfache "
+                        f"Sicherungskopie wurde angelegt: {punkt.archiv}", hinweis=True)
 
         self._melde(Zustand.DENKT, "Auftrag laeuft")
         antwort: list[str] = []
@@ -1677,6 +1920,9 @@ class Sitzung:
         verbindung_tot = False
 
         sendetext = text
+        aktionen = wb.laden(projekt) if projekt is not None else {}
+        aktionsberichte = []
+        test_ergebnisse = {}
         self._auftraege_seit_kontext += 1
         block = self._kontext_ausstehend
         self._kontext_ausstehend = ""
@@ -1720,86 +1966,148 @@ class Sitzung:
         if not await self._strom_vorab_leeren():
             await self._neu_verbinden()
 
-        grund = revolver.bauer_aus_grund("Claude", einstellungen_lesen())
+        werte = einstellungen_lesen()
+        grund = "" if budget else revolver.bauer_aus_grund("Claude", werte)
         if grund:
             self.laeuft = False
+            self._werkzeug_abrechnung = False
             return {"antwort": "", "geaendert": [], "fehler": grund,
+                    "werkzeugbericht": werkzeuge.bericht(),
                     "abgebrochen": False, "schritte": 0, "sicherungspunkt": punkt}
 
+        erlaubt, grund, _ = (True, "", ()) if budget else claude_limits.reserve_freigabe(werte)
+        if not erlaubt:
+            self.laeuft = False
+            self._werkzeug_abrechnung = False
+            log.info("Auftrag vor SDK-Aufruf wegen Claude-Kontingent angehalten (%s)", grund)
+            return {"antwort": "", "geaendert": [], "schritte": 0,
+                    "fehler": grund, "kontingent_reserve": grund, "abgebrochen": False}
+
         try:
+            sendetext += wb.hinweis(aktionen)
             if bilder:
                 await self.klient.query(self._eingabe(sendetext, bilder))
             else:
                 await self.klient.query(sendetext)
 
-            async for nachricht in self._antwortstrom(antwort):
+            for runde in range(wb.MAX_RUNDEN + 1):
+                anfang = len(antwort)
+                ergebnis_da = False
+                async for nachricht in self._antwortstrom(antwort):
+                    if self._abbruch:
+                        break
+
+                    if isinstance(nachricht, AssistantMessage):
+                        for block in nachricht.content:
+                            if isinstance(block, TextBlock):
+                                textblock = self._schwaerzen(block.text)
+                                antwort.append(textblock)
+                                self.bei_text(textblock)
+                            elif isinstance(block, ThinkingBlock):
+                                self._melde(Zustand.DENKT, "Ueberlegt")
+                            elif isinstance(block, ToolUseBlock):
+                                self._melde_werkzeug(block)
+                                self._protokoll_werkzeug_erfassen(block)
+
+                    elif isinstance(nachricht, UserMessage):
+                        self._protokoll_ergebnisse_erfassen(nachricht)
+
+                    elif isinstance(nachricht, TaskStartedMessage):
+                        await self._hintergrund_gestartet(nachricht)
+                        self._werkzeugverstoss("Hintergrundaufgabe trotz Verbot gestartet")
+
+                    elif isinstance(nachricht, (TaskNotificationMessage, TaskUpdatedMessage)):
+                        self._hintergrundstatus(nachricht)
+
+                    elif isinstance(nachricht, RateLimitEvent) and not budget:
+                        # Status "rejected" heisst: das Max-Kontingent (Fuenf-
+                        # Stunden- oder Wochenfenster) ist erschoepft. Nur
+                        # gemerkt - ausgewertet wird das erst nach dem Strom,
+                        # unabhaengig davon, ob danach noch eine ResultMessage
+                        # oder eine Ausnahme kommt.
+                        self._limit_erkannt = nachricht.rate_limit_info
+                        log.warning(
+                            "RateLimitEvent erhalten: status=%s typ=%s auslastung=%s "
+                            "freigabe=%s",
+                            self._limit_erkannt.status, self._limit_erkannt.rate_limit_type,
+                            self._limit_erkannt.utilization, self._limit_erkannt.resets_at,
+                        )
+                        # Block 77: unabhaengig vom Auftrag je Fenster gemerkt,
+                        # siehe Docstring von self.limit_funf_stunden.
+                        eintrag = _limit_eintrag(self._limit_erkannt)
+                        typ = (eintrag or {}).get("rate_limit_type")
+                        if typ == "five_hour":
+                            self.limit_funf_stunden = eintrag
+                        elif typ in WOCHENFENSTER_TYPEN:
+                            self.limit_woche = eintrag
+                        # Dauerhaft merken (kontingent.json, Quelle "sdk"); ein
+                        # Schreibfehler darf den Strom nie stoeren.
+                        try:
+                            claude_limits.festhalten(eintrag)
+                        except Exception:  # noqa: BLE001
+                            log.exception("Ratenlimit nicht dauerhaft gemerkt")
+
+                    elif isinstance(nachricht, ResultMessage):
+                        ergebnis_da = True
+                        self._sitzungs_id = nachricht.session_id
+                        self._verbrauch_erfassen(nachricht)
+                        if nachricht.is_error:
+                            self.fehlerstrom.protokollieren("Claude Code meldet einen Fehler")
+                            fehlermeldung = self.fehlerstrom.ergaenzt(
+                                self._schwaerzen(str(nachricht.result or "Claude Code meldet einen Fehler"))
+                            )
+                if (fehlermeldung or not ergebnis_da or self._abbruch
+                        or _kontingent_aus_limit(self._limit_erkannt) is not None):
+                    break
+                aktionsname = wb.anforderung("\n".join(antwort[anfang:]))
+                if aktionsname is None:
+                    break
+                aktion = aktionen.get(aktionsname)
+                modell = (budget.modell if budget else
+                          f"Claude {modellwechsel.kurzname(self.modell).title()}")
+                aktuelle_werte = einstellungen_lesen()
+                aktuell = aw.vertrauen_gedeckelt(aktuelle_werte, "Claude",
+                                                 self._vertrauen_aktuell)
+                modellstufe = aktuelle_werte.get(aw.schluessel(modell))
+                if modellstufe in aw.STUFEN:
+                    aktuell = aw.STUFEN[min(aw.STUFEN.index(aktuell), aw.STUFEN.index(modellstufe))]
+                zettel = aw.Werkzeugzettel(werkzeuge.zettel, aktuell)
+                sperre = wb.ablehnung(aktion, zettel, modell, self.wache.nur_lesen)
+                if not sperre:
+                    sperre = rollen.grund(projekt, rollen.aktion_rolle(aktion), ausfuehrer, modell_id)
+                if runde == wb.MAX_RUNDEN:
+                    sperre = "Rundengrenze erreicht."
+                if not sperre and aktion.freigabepflichtig:
+                    freigabe = await self._frage("Geräteaktion freigeben",
+                                                f"{aktionsname} · {modell} · {projekt}")
+                    if not isinstance(freigabe, PermissionResultAllow) or self.wache.nur_lesen:
+                        sperre = "der Nutzer hat die Aktion nicht freigegeben."
+                if sperre:
+                    code, ende = sperre, ""
+                else:
+                    code, ende = await asyncio.to_thread(wb.starten, projekt, aktion,
+                                                         lambda: self._abbruch)
+                teststatus = rollen.teststatus(code) if not sperre and aktion.art == "testen" else None
+                if teststatus is not None:
+                    test_ergebnisse[aktionsname] = teststatus
+                bericht = wb.ergebnis(aktionsname, modell, self._auftragsnummer_fuer_protokoll(),
+                                      code, ende)
+                aktionsberichte.append(bericht)
+                self.bei_text(bericht.splitlines()[0])
+                if runde == wb.MAX_RUNDEN:
+                    fehlermeldung = sperre
+                    break
                 if self._abbruch:
                     break
-
-                if isinstance(nachricht, AssistantMessage):
-                    for block in nachricht.content:
-                        if isinstance(block, TextBlock):
-                            antwort.append(block.text)
-                            self.bei_text(block.text)
-                        elif isinstance(block, ThinkingBlock):
-                            self._melde(Zustand.DENKT, "Ueberlegt")
-                        elif isinstance(block, ToolUseBlock):
-                            self._melde_werkzeug(block)
-                            self._protokoll_werkzeug_erfassen(block)
-
-                elif isinstance(nachricht, UserMessage):
-                    self._protokoll_ergebnisse_erfassen(nachricht)
-
-                elif isinstance(nachricht, TaskStartedMessage):
-                    await self._hintergrund_gestartet(nachricht)
-
-                elif isinstance(nachricht, (TaskNotificationMessage, TaskUpdatedMessage)):
-                    if nachricht.status in TERMINAL_TASK_STATUSES:
-                        self._hintergrundaufgaben.pop(nachricht.task_id, None)
-
-                elif isinstance(nachricht, RateLimitEvent):
-                    # Status "rejected" heisst: das Max-Kontingent (Fuenf-
-                    # Stunden- oder Wochenfenster) ist erschoepft. Nur
-                    # gemerkt - ausgewertet wird das erst nach dem Strom,
-                    # unabhaengig davon, ob danach noch eine ResultMessage
-                    # oder eine Ausnahme kommt.
-                    self._limit_erkannt = nachricht.rate_limit_info
-                    log.warning(
-                        "RateLimitEvent erhalten: status=%s typ=%s auslastung=%s "
-                        "freigabe=%s",
-                        self._limit_erkannt.status, self._limit_erkannt.rate_limit_type,
-                        self._limit_erkannt.utilization, self._limit_erkannt.resets_at,
-                    )
-                    # Block 77: unabhaengig vom Auftrag je Fenster gemerkt,
-                    # siehe Docstring von self.limit_funf_stunden.
-                    eintrag = _limit_eintrag(self._limit_erkannt)
-                    typ = (eintrag or {}).get("rate_limit_type")
-                    if typ == "five_hour":
-                        self.limit_funf_stunden = eintrag
-                    elif typ in WOCHENFENSTER_TYPEN:
-                        self.limit_woche = eintrag
-                    # Dauerhaft merken (kontingent.json, Quelle "sdk"); ein
-                    # Schreibfehler darf den Strom nie stoeren.
-                    try:
-                        claude_limits.festhalten(eintrag)
-                    except Exception:  # noqa: BLE001
-                        log.exception("Ratenlimit nicht dauerhaft gemerkt")
-
-                elif isinstance(nachricht, ResultMessage):
-                    ergebnis_da = True
-                    self._verbrauch_erfassen(nachricht)
-                    if nachricht.is_error:
-                        self.fehlerstrom.protokollieren("Claude Code meldet einen Fehler")
-                        fehlermeldung = self.fehlerstrom.ergaenzt(
-                            str(nachricht.result or "Claude Code meldet einen Fehler")
-                        )
+                await self.klient.query(wb.fortsetzung(bericht))
 
         except Exception as fehler:  # noqa: BLE001
             # Ein Fehler aus dem Strom stammt vom Lesefaden des SDK, der
             # danach beendet ist - der Klient ist damit unbrauchbar.
-            log.exception("Auftrag gescheitert: %s", fehler)
+            meldung = self._schwaerzen(str(fehler))
+            log.error("Auftrag gescheitert: %s", meldung)
             self.fehlerstrom.protokollieren("Auftrag gescheitert")
-            fehlermeldung = self.fehlerstrom.ergaenzt(str(fehler))
+            fehlermeldung = self.fehlerstrom.ergaenzt(meldung)
             verbindung_tot = True
 
         finally:
@@ -1812,7 +2120,7 @@ class Sitzung:
         # den laufenden Aufruf bei "rejected" ab, eine frische Verbindung
         # ist die sicherere Grundlage fuer den Fortsetzungsversuch.
         kontingent = _kontingent_aus_limit(self._limit_erkannt)
-        if kontingent is None and fehlermeldung and not self._abbruch \
+        if not budget and kontingent is None and fehlermeldung and not self._abbruch \
                 and modellwechsel.ist_limit_text(fehlermeldung):
             # Kein RateLimitEvent, aber der Fehlertext (Ausnahme oder
             # ResultMessage mit is_error) nennt Limit/Ueberlastung.
@@ -1850,7 +2158,13 @@ class Sitzung:
                 "bitte den Auftrag noch einmal geben."
             )
 
+        if self._zwischenstand_abgelaufen and not (self._abbruch or fehlermeldung or kontingent):
+            fehlermeldung = "Zeitgrenze erreicht, abschließendes Auftragsergebnis fehlt."
         geaendert = self.wache.auftrag_bilanz()
+        self._werkzeug_abrechnung = False
+        werkzeugbericht = werkzeuge.bericht(
+            self._vertrauen_aktuell, tuple(self._vertrauensabsenkungen))
+        self._protokoll["werkzeugbericht"] = werkzeugbericht
         self._protokoll_schreiben(geaendert)
 
         if kontingent is not None:
@@ -1859,14 +2173,17 @@ class Sitzung:
             self._melde(Zustand.FEHLER, "Fehler", fehlermeldung)
         elif self._abbruch:
             self._melde(Zustand.ABGEBROCHEN, "Auftrag abgebrochen")
-        else:
+        elif not isinstance(self._auftragsnummer, Auftragslauf):
             self._melde(Zustand.FERTIG, self._bilanz_satz(geaendert))
 
-        if verbindung_tot:
+        if verbindung_tot and not budget:
             # Neue Sitzung statt weiterer stiller Leerlaeufe; der Nachtrag
             # entfaellt, eine frische Sitzung weiss nichts vom Auftrag.
-            await self._neu_verbinden()
-        elif not self._abbruch:
+            if claude_openrouter.bauauftrag(text):
+                await self.trennen()
+            else:
+                await self._neu_verbinden()
+        elif not self._abbruch and not budget:
             await self._nachtrag_stellen()
 
         # Bei einem Zwischenstand mit Folgeantwort ist nur die letzte Runde
@@ -1877,27 +2194,34 @@ class Sitzung:
             endtext = "\n".join(antwort).strip()
         ergebnis = {
             "antwort": endtext,
+            "aktionsberichte": aktionsberichte,
+            "werkzeugbericht": werkzeugbericht,
             "geaendert": geaendert,
             "fehler": fehlermeldung,
             "abgebrochen": self._abbruch,
             "schritte": len(self.schritte),
             "sicherungspunkt": punkt,
         }
+        ergebnis["werkzeug_aufgerufen"] = (self._werkzeug_aufgerufen
+                                           or bool(self._protokoll["werkzeuge"])
+                                           or bool(aktionsberichte))
         if kontingent is not None:
             ergebnis["kontingent"] = kontingent
-        # Block 52: wiederkehrender Fehler, bei dem Claude Code eine
-        # Hintergrundaufgabe startete und den Auftrag mit "ich warte auf das
-        # Ergebnis" beendete, ohne selbst etwas umzusetzen - der naechste
-        # Auftrag bekam dann das spaete Ergebnis statt seiner eigenen Arbeit.
-        # Eine Warnung hier heisst: der Auftrag ist zu Ende, aber mindestens
-        # eine Hintergrundaufgabe laeuft noch.
-        warnung = _hintergrund_warnung(self._hintergrundaufgaben)
         if self._zwischenstand_abgelaufen:
-            warnung = ZWISCHENSTAND_HINWEIS
             ergebnis["zwischenstand"] = True
-        if warnung:
-            ergebnis["hintergrund_warnung"] = warnung
-            log.warning(warnung)
+        bilanz = self._bilanz.auswerten(gescheitert=bool(fehlermeldung))
+        signale = {}
+        if bilanz.get("tests") is not None:
+            signale["tests"] = bilanz["tests"]
+        if test_ergebnisse:
+            signale["tests"] = all(test_ergebnisse.values()) and signale.get("tests", True)
+        if self._protokoll["rueckfragen"] or any(
+                werkzeug["name"] == "AskUserQuestion" for werkzeug in self._protokoll["werkzeuge"]):
+            signale["rueckfragen"] = False
+        ergebnis["qualitaet"] = signale
+        ergebnis["qualitaet_modell"] = modell_id
+        ergebnis["bilanz"] = bilanz
+        ergebnis["werkzeughinweise"] = bilanz["wichtig_texte"]
         return ergebnis
 
     @staticmethod
@@ -1918,6 +2242,9 @@ class Sitzung:
         Erst die Folgeantwort ist das Ende des Auftrags."""
         frist: float | None = None
         loop = asyncio.get_running_loop()
+        budget = getattr(self, "openrouter", None)
+        auftrag = (getattr(self, "_protokoll", None) or {}).get("auftrag", "")
+        antwortfrist = loop.time() + 60 if not budget and claude_openrouter.bauauftrag(auftrag) else None
         while True:
             runde_start = len(antwort)
             self._endrunde_ab = runde_start
@@ -1931,7 +2258,7 @@ class Sitzung:
                     # Erzeuger. Die Leseaufgabe bleibt stehen, bis sie fertig ist.
                     if lesen is None:
                         lesen = asyncio.ensure_future(quelle.__anext__())
-                    if frist is None:
+                    if frist is None and antwortfrist is None and not budget:
                         await asyncio.wait({lesen})
                     else:
                         fertig, _ = await asyncio.wait(
@@ -1939,7 +2266,12 @@ class Sitzung:
                         if not fertig:
                             if self._abbruch:
                                 return
-                            if loop.time() >= frist:
+                            if budget and await budget.pruefen():
+                                await asyncio.wait_for(self.klient.interrupt(), timeout=3)
+                                return
+                            if antwortfrist is not None and loop.time() >= antwortfrist:
+                                return
+                            if frist is not None and loop.time() >= frist:
                                 log.warning("Zwischenstand: keine Folgeantwort nach %ss, "
                                             "Auftrag wird abgeschlossen",
                                             ZWISCHENSTAND_GRENZE_SEKUNDEN)
@@ -1951,6 +2283,11 @@ class Sitzung:
                         nachricht = aufgabe.result()
                     except StopAsyncIteration:
                         break
+                    if isinstance(nachricht, AssistantMessage):
+                        antwortfrist = None
+                    if budget and await budget.pruefen():
+                        await asyncio.wait_for(self.klient.interrupt(), timeout=3)
+                        return
                     yield nachricht
                     if isinstance(nachricht, ResultMessage):
                         ergebnis = True
@@ -1958,6 +2295,7 @@ class Sitzung:
             finally:
                 if lesen is not None and not lesen.done():
                     lesen.cancel()
+                    await asyncio.gather(lesen, return_exceptions=True)
                 aclose = getattr(quelle, "aclose", None)
                 if aclose is not None:
                     try:
@@ -1969,7 +2307,7 @@ class Sitzung:
             if _kontingent_aus_limit(self._limit_erkannt) is not None:
                 return
             runde_text = "\n".join(antwort[runde_start:])
-            if not self._ist_zwischenstand(runde_text):
+            if wb.anforderung(runde_text) or not self._ist_zwischenstand(runde_text):
                 return
             if frist is None:
                 frist = loop.time() + ZWISCHENSTAND_GRENZE_SEKUNDEN
@@ -1997,7 +2335,7 @@ class Sitzung:
             except (asyncio.TimeoutError, StopAsyncIteration):
                 return True
             except Exception as fehler:  # noqa: BLE001
-                log.warning("Strom vor dem Auftrag nicht pruefbar: %s", fehler)
+                log.warning("Strom vor dem Auftrag nicht pruefbar: %s", self._schwaerzen(str(fehler)))
                 return False
             while True:
                 anzahl += 1
@@ -2041,7 +2379,12 @@ class Sitzung:
 
         async def _abholen() -> bool:
             async for nachricht in self.klient.receive_response():
-                if isinstance(nachricht, ResultMessage):
+                if isinstance(nachricht, (TaskNotificationMessage, TaskUpdatedMessage)):
+                    self._hintergrundstatus(nachricht)
+                elif isinstance(nachricht, TaskStartedMessage):
+                    await self._hintergrund_gestartet(nachricht)
+                elif isinstance(nachricht, ResultMessage):
+                    self._sitzungs_id = nachricht.session_id
                     return True
             return False
 
@@ -2065,11 +2408,13 @@ class Sitzung:
         Scheitert das, bleibt klient None und der naechste Auftrag versucht
         es ueber verbinden() erneut."""
         log.warning("Sitzung wird neu verbunden")
+        auftragsnummer = self._auftragsnummer
         await self.trennen()
+        self._auftragsnummer = auftragsnummer
         try:
             await self.verbinden()
         except Exception as fehler:  # noqa: BLE001
-            log.error("Neu verbinden gescheitert: %s", fehler)
+            log.error("Neu verbinden gescheitert: %s", self._schwaerzen(str(fehler)))
 
     async def _nachtrag_stellen(self) -> None:
         """Fragt sich selbst nach dem Auftrag kurz ab und schreibt die Antwort
@@ -2077,7 +2422,12 @@ class Sitzung:
         Punkte. Laeuft still, ohne Sprachausgabe."""
         if self.wissen is None or self.klient is None:
             return
-        if revolver.bauer_aus_grund("Claude", einstellungen_lesen()):
+        werte = einstellungen_lesen()
+        if revolver.bauer_aus_grund("Claude", werte):
+            return
+        erlaubt, grund, _ = claude_limits.reserve_freigabe(werte)
+        if not erlaubt:
+            log.info("Tagebuch-Nachtrag wegen Claude-Kontingent übersprungen (%s)", grund)
             return
         try:
             await self.klient.query(NACHTRAG_ANWEISUNG)
@@ -2182,6 +2532,10 @@ async def _selbsttest() -> None:
             if not input(f"\nVerstanden: {satz}\nAbschicken? [j/n] ").strip().lower().startswith("j"):
                 continue
 
+            erlaubt, grund, _ = claude_limits.reserve_freigabe(einstellungen_lesen())
+            if not erlaubt:
+                print(f"Claude-Kontingentgrenze erreicht. {grund}.")
+                continue
             bilanz = await sitzung.auftrag(roh)
             print("\n---")
             print("Schritte:", bilanz["schritte"])

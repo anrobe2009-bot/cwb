@@ -176,12 +176,12 @@ def test_leere_eingabe_laesst_vorhandenen_schluessel_stehen(dialog):
     assert "Nichts gespeichert" in fenster.schluessel_status.text()
 
 
-def test_fokusansage_liest_den_schluessel_nie_vor(dialog):
+def test_screenreader_bekommt_den_schluessel_nie(dialog):
     fenster, _sprecher, _datei, _app = dialog
     fenster.schluessel_feld.setText(TESTSCHLUESSEL)
-    text = fenster._ansage_fuer(fenster.schluessel_feld)
+    text = (fenster.schluessel_feld.accessibleName()
+            + fenster.schluessel_feld.accessibleDescription())
     assert TESTSCHLUESSEL not in text
-    assert "gefüllt" in text
 
 
 def _warten(app, bedingung):

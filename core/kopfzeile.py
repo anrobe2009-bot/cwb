@@ -4,7 +4,7 @@ import logging
 from time import monotonic
 
 from PySide6.QtCore import QPoint, QRect, QSize, Qt, QTimer, Signal
-from PySide6.QtGui import QColor, QIcon, QPainter, QPen, QPixmap, QPolygonF
+from PySide6.QtGui import QColor, QFontMetrics, QIcon, QPainter, QPen, QPixmap, QPolygonF
 from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
@@ -16,13 +16,13 @@ from PySide6.QtWidgets import (
 )
 
 try:
-    from .barrierefrei import beschreibung_setzen
+    from .barrierefrei import beschreibung_setzen, schalter_rolle_anmelden
     from .lebenszeichen import Projektaktivitaet
     from .grundlagen import (  # noqa: F401  (richtet das Log ein)
         LOG_DATEI, SUCHE_MINDEST_AUFTRAEGE, such_effizienz_details,
     )
 except ImportError:
-    from barrierefrei import beschreibung_setzen
+    from barrierefrei import beschreibung_setzen, schalter_rolle_anmelden
     from lebenszeichen import Projektaktivitaet
     from grundlagen import (  # noqa: F401
         LOG_DATEI, SUCHE_MINDEST_AUFTRAEGE, such_effizienz_details,
@@ -73,9 +73,11 @@ class KlickbaresFeld(Schrumpffeld):
     "Warteschlange verwalten" direkt, ohne den Umweg ueber Umschalt+F4."""
 
     geklickt = Signal()
+    ist_schalter = True
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
+        schalter_rolle_anmelden()
         # Per Tabulator erreichbar; Eingabe- oder Leertaste wirkt wie ein Klick.
         self.setFocusPolicy(Qt.StrongFocus)
 
@@ -103,7 +105,6 @@ class SchalterChip(QPushButton):
         self.setFocusPolicy(Qt.StrongFocus)
         self.setCursor(Qt.PointingHandCursor)
         self.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
-        self.setStyleSheet(f"#{objektname}:focus {{ border-color: #ffcc33; }}")
 
     def keyPressEvent(self, ereignis) -> None:
         if ereignis.key() in (Qt.Key_Return, Qt.Key_Enter):
@@ -370,6 +371,7 @@ class Ausgabekopf(QWidget):
     leitstand_umschalten_angefordert = Signal()
     such_effizienz_angetippt = Signal()
     lebenszeichen_rot = Signal()
+    arbeitsquelle_gewechselt = Signal(str)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -455,12 +457,6 @@ class Ausgabekopf(QWidget):
         for feld in (self.modellanzeige, self.such_effizienz):
             feld.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
             feld.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
-            feld.setStyleSheet(
-                f"#{feld.objectName()} {{ color: #FFD54A; font-weight: bold; }}"
-                # Fokus (Tabulator): goldene Flaeche mit dunkler Schrift. Muss
-                # hier stehen, weil dieses Blatt die Farbe aus stil.qss ueberstimmt.
-                f"#{feld.objectName()}:focus {{ background-color: #ffcc33; color: #101216; }}"
-            )
         quer.skalierbare_felder = [
             self.sicherheitshinweis, self.freigabenanzeige, self.bruecke_anzeige,
             self.leitstand_anzeige, self.modellanzeige,
@@ -512,6 +508,7 @@ class Ausgabekopf(QWidget):
         self._lebenszeichen_zeichnen()
         self._lebenszeichen.show()
         self._lebenszeichen_uhr.start()
+        self.arbeitsquelle_gewechselt.emit(quelle)
 
     def lebenszeichen_stoppen(self) -> None:
         self._lebenszeichen_uhr.stop()
@@ -522,6 +519,7 @@ class Ausgabekopf(QWidget):
         self._letzte_ausgabe = None
         self._lebenszeichen_stufe = None
         self._lebenszeichen.hide()
+        self.arbeitsquelle_gewechselt.emit("")
 
     def lebenszeichen_melden(self, quelle: str) -> None:
         if self._letzte_ausgabe is not None and quelle == self._lebenszeichen_quelle:
@@ -535,21 +533,20 @@ class Ausgabekopf(QWidget):
         zuletzt = max(self._letzte_ausgabe, dateizeit or self._letzte_ausgabe)
         sekunden = int(monotonic() - zuletzt)
         if sekunden >= 300:
-            stufe, form, farbe = "Rot", "■", "#b91c1c"
+            stufe, form = "Rot", "■"
         elif sekunden >= 60:
-            stufe, form, farbe = "Gelb", "▲", "#facc15"
+            stufe, form = "Gelb", "▲"
         else:
-            stufe, form, farbe = "Grün", "●", "#15803d"
+            stufe, form = "Grün", "●"
         text = f"Letzte Aktivität vor {sekunden} s"
         self._lebenszeichen.setText(f"{form}  {text}")
         self._lebenszeichen.setAccessibleName(f"{text}, {stufe}")
         if stufe == self._lebenszeichen_stufe:
             return
         self._lebenszeichen_stufe = stufe
-        schrift = "#171717" if stufe == "Gelb" else "#ffffff"
-        self._lebenszeichen.setStyleSheet(
-            f"QLabel#lebenszeichen {{ background-color: {farbe}; color: {schrift}; padding: 2px 6px; }}"
-        )
+        self._lebenszeichen.setProperty("stufe", stufe)
+        self._lebenszeichen.style().unpolish(self._lebenszeichen)
+        self._lebenszeichen.style().polish(self._lebenszeichen)
         if stufe == "Rot":
             self.lebenszeichen_rot.emit()
 
@@ -773,8 +770,14 @@ class Ausgabekopf(QWidget):
         """Haelt das Feld schmal: Breite nach dem breitesten Text, nicht nach
         dem aktuellen Wert (Schrift bestimmt das Mass, keine festen Pixel)."""
         feld = self.such_effizienz
-        breite = feld.fontMetrics().horizontalAdvance(SUCHE_BREITESTER_TEXT) \
-            + 2 * feld.fontMetrics().averageCharWidth()
+        # Das Feld ist fett (Stilblatt): mit fetter Schrift messen, sonst wird
+        # der Wert rechts abgeschnitten.
+        feld.ensurePolished()
+        schrift = feld.font()
+        schrift.setBold(True)
+        metrik = QFontMetrics(schrift)
+        breite = metrik.horizontalAdvance(SUCHE_BREITESTER_TEXT) \
+            + 3 * metrik.averageCharWidth()
         feld.setMinimumWidth(breite)
         feld.setMaximumWidth(breite)
 

@@ -13,15 +13,11 @@ import logging
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-
-try:
-    from .zeit import zeitzone_laden
-except ImportError:  # Start ohne Paket
-    from zeit import zeitzone_laden
+from zoneinfo import ZoneInfo
 
 log = logging.getLogger("cwb.codex_limits")
 
-ZEITZONE = zeitzone_laden("Europe/Berlin")
+ZEITZONE = ZoneInfo("Europe/Berlin")
 SITZUNGEN = Path.home() / ".codex" / "sessions"
 FENSTER_FUENF_STUNDEN = 300
 FENSTER_WOCHE = 10080

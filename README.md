@@ -1,15 +1,6 @@
-# CWB 1.12.0
+# CWB 1.19.1
 
 CWB ist eine per Tastatur bedienbare grafische Werkbank für Claude Code mit optionaler Sprachausgabe.
-
-## Neu in 1.12.0
-
-- Windows-Fassung für x64 als MSI und ZIP, ungetestet.
-- Eigene Sprachausgabe mit den Modi „Automatisch“, „Immer“ und „Aus“, ohne Doppelansagen. Tab-Reihenfolge und Statusfelder überarbeitet.
-- Beim Tastatur-Durchlauf wurden fünf Lücken geschlossen. Dazu gehören die Tastaturfalle im Eingabefeld, das Öffnen von Kacheln per Enter und der Aufruf des Kontextmenüs per Tastatur.
-- Der Absturz unter Windows bei fehlenden Zeitzonendaten und Probleme bei der Installation wurden behoben.
-
-Für NVDA und reine Tastaturbedienung gebaut, Test mit NVDA steht noch aus, Rückmeldungen willkommen.
 
 ## Voraussetzungen und Installation
 
@@ -23,21 +14,7 @@ CWB über das Anwendungsmenü oder mit `./cwb_starten.sh`. Die Projektwahl
 zeigt vorhandene Projektordner unter `~/CWB-Projekte`. Lege dort bei Bedarf
 einen Ordner für dein erstes Projekt an.
 
-## Windows
-
-Die Windows-Fassung für x64 ist ungetestet. Das MSI installiert CWB nach
-`C:\Program Files\CWB` und legt Verknüpfungen im Startmenü und auf dem Desktop
-an. Alternativ kannst du das ZIP vollständig entpacken und
-`cwb_starten_windows.exe` öffnen. Das Paket enthält Python und die
-Abhängigkeiten für Chat, Einstellungen und Sprache. Der Autostart ist aus.
-
-Installiere Claude Code für Windows separat und melde dich mit deinem
-Claude-Code-Zugang per Abo oder API an. CWB speichert Einstellungen und
-andere beschreibbare Daten unter `%LOCALAPPDATA%\CWB`.
-
-Hinweise zur Tastaturbedienung und Barrierefreiheit stehen in [BARRIEREFREIHEIT.md](BARRIEREFREIHEIT.md).
-
-## Erster Start unter Linux
+## Erster Start
 
 CWB erzeugt seine Einstellungsvorlage unter `~/.config/cwb/einstellungen.json`
 (bzw. unter `XDG_CONFIG_HOME`) und legt `~/CWB-Projekte` an. Eigene
@@ -48,9 +25,20 @@ Für Fensterübergabe wird unter Linux X11 mit `xdotool` benötigt. Der optional
 Android-Screenshot verwendet `adb`. In der Beispieldatei stehen die Schlüssel
 für den Fenstertitel, den Codex-Pfad, adb, den Downloadordner und die lokalen
 Screenshot-Tasten. Ein leerer Tastenwert deaktiviert die jeweilige Belegung.
-Die Claude-Anmeldung erfolgt in Claude Code. Der Memory Hub beginnt mit
+Beim ersten Start wählst du dein Claude-Abo oder deinen API-Schlüssel.
+Danach wählst du ein Projekt. Escape verschiebt die Anmeldung auf den nächsten Start.
+Unter F12 findest du „Claude-Zugang“ an erster Stelle.
+Der Memory Hub beginnt mit
 einer leeren SQLite-Datenbank. Seine Daten liegen standardmäßig unter
 `~/.local/share/cwb-public`.
+
+## Sicherheit – bitte vor dem ersten Einsatz lesen
+
+CWB startet mit sicheren Standardwerten: Rückfrage vor Befehlen, Löschen,
+Installieren und Internetzugriff ist an, automatisches Pushen ist aus, die
+Ordnergrenze ist streng und Zugangsdaten in Befehlen sind gesperrt.
+Jeden dieser Punkte kannst du in den Einstellungen (F12) selbst lockern.
+Was du dort lockerst, geschieht auf deine eigene Verantwortung.
 
 ## Optionaler Code-Index
 

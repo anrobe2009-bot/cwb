@@ -2,7 +2,7 @@
 CWB - Code Workbench
 Tastatur-Durchlauf: ist alles ohne Maus bedienbar?
 
-Das Skript oeffnet Hauptfenster, Einstellungen (alle Reiter), Ersteinrichtung,
+Das Skript oeffnet Hauptfenster, Einstellungen (alle Bereiche), Ersteinrichtung,
 Projektwahl und die Dialoge der Werkbank offscreen, mit leeren Testdaten in
 einem temporaeren Ordner (HOME und XDG_* zeigen dorthin, es gibt keine
 Zugangsdaten, kein Netz, keine Claude-Sitzung), und prueft:
@@ -11,7 +11,7 @@ Zugangsdaten, kein Netz, keine Claude-Sitzung), und prueft:
      sich, nirgends haengt Tab fest (echte Tastendruecke);
   b) jede Mausfunktion hat einen Tastaturweg (statische Suche im Quelltext);
   c) Escape schliesst jeden Dialog, der Fokus kehrt zurueck, Pfeiltasten
-     bewegen die Reiterleiste, Kuerzel kollidieren nicht;
+     bewegen die Einstellungsliste, Kuerzel kollidieren nicht;
   d) jedes bedienbare Widget hat einen accessibleName und im Stylesheet
      einen Fokusrahmen.
 
@@ -41,14 +41,6 @@ SCHRITTE_GRENZE = 400
 # Bare Tasten, die ein Fensterkuerzel dem fokussierten Element wegnimmt.
 EMPFINDLICHE_TASTEN = {"Return", "Enter", "Space", "Esc", "Tab", "Backtab", "Backspace", "Del"}
 
-# Elemente, die selbst nie den Fokus bekommen, weil ihr Besitzer die Tastatur
-# fuer sie uebernimmt (Reiterleiste: Pfeiltasten, ein Tab-Stopp).
-STELLVERTRETER_ELTERN = {"Reiterleiste"}
-# Klassen, deren Fokus nicht ueber ":focus" im Stylesheet gezeigt wird,
-# sondern ueber eine Eigenschaft (stil.qss, "leistenfokus").
-FOKUS_UEBER_EIGENSCHAFT = {"Reiterleiste": "leistenfokus"}
-
-
 # ---------------------------------------------------------------------------
 # Umgebung
 # ---------------------------------------------------------------------------
@@ -65,6 +57,16 @@ def _isolieren() -> Path:
     for name in list(os.environ):
         if "KEY" in name or "TOKEN" in name or "SECRET" in name:
             os.environ.pop(name, None)
+    # Schlank hat auch projektlokale Daten. Nur Quelltext und Stile in die
+    # Testkopie übernehmen, bevor das erste Anwendungsmodul importiert wird.
+    global WURZEL, CORE
+    ziel = ordner / "programm"
+    for teil in ("core", "index", ""):
+        (ziel / teil).mkdir(parents=True, exist_ok=True)
+        for muster in (("*.py", "*.qss") if teil else ("*.qss", "*.css")):
+            for datei in (WURZEL / teil).glob(muster):
+                (ziel / teil / datei.name).write_bytes(datei.read_bytes())
+    WURZEL, CORE = ziel, ziel / "core"
     return ordner
 
 
@@ -158,7 +160,7 @@ class _Qt:
 
 
 def _importe() -> None:
-    sys.path.insert(0, str(WURZEL))
+    sys.path[:0] = [str(WURZEL), str(CORE), str(WURZEL / "index")]
     from PySide6 import QtCore, QtGui, QtTest, QtWidgets
     _Qt.QtCore, _Qt.QtGui, _Qt.QtTest, _Qt.QtWidgets = QtCore, QtGui, QtTest, QtWidgets
     W = QtWidgets
@@ -180,8 +182,6 @@ def _intern(w) -> bool:
             return True
         eltern = eltern.parent()
     if isinstance(w, W.QLineEdit) and isinstance(w.parent(), (W.QAbstractSpinBox, W.QComboBox)):
-        return True
-    if isinstance(w.parent(), W.QWidget) and type(w.parent()).__name__ in STELLVERTRETER_ELTERN:
         return True
     return False
 
@@ -245,7 +245,33 @@ def tab_lauf(app, fenster, start) -> dict:
         besucht.append(neu)
     else:
         falle = f"Tab-Kette schliesst sich nicht nach {SCHRITTE_GRENZE} Schritten"
+    if geschlossen:
+        for erwartet in reversed(besucht):
+            QTest.keyClick(QApplication.focusWidget(), Qt.Key_Tab, Qt.ShiftModifier)
+            app.processEvents()
+            if QApplication.focusWidget() is not erwartet:
+                falle = f"Umschalt+Tab erreicht {_kennung(erwartet)} nicht"
+                break
     return {"besucht": besucht, "geschlossen": geschlossen, "falle": falle}
+
+
+# Fokusrahmen und grosse Bedienelemente brauchen mindestens 3:1, Text 4,5:1
+# (WCAG 2.1, Erfolgskriterien 1.4.3 und 1.4.11).
+KONTRAST_TEXT = 4.5
+KONTRAST_BEDIENELEMENT = 3.0
+
+
+def kontrast(vordergrund: str, hintergrund: str) -> float:
+    """WCAG-Kontrast zweier sRGB-Farben im Format #rrggbb."""
+    def helligkeit(farbe):
+        def kanal(wert):
+            x = wert / 255
+            return x / 12.92 if x <= 0.04045 else ((x + 0.055) / 1.055) ** 2.4
+        r, g, b = map(kanal, bytes.fromhex(farbe.removeprefix("#")))
+        return 0.2126 * r + 0.7152 * g + 0.0722 * b
+
+    dunkel, hell = sorted((helligkeit(vordergrund), helligkeit(hintergrund)))
+    return (hell + 0.05) / (dunkel + 0.05)
 
 
 def _fokus_regeln(app_text: str) -> list[tuple[str, str]]:
@@ -265,9 +291,7 @@ def _fokus_regeln(app_text: str) -> list[tuple[str, str]]:
 
 def hat_fokusrahmen(w, regeln) -> bool:
     namen = {k.__name__ for k in type(w).__mro__}
-    if namen & set(FOKUS_UEBER_EIGENSCHAFT):
-        return True
-    eigene = _fokus_regeln(w.styleSheet() or "")
+    eigene = _fokus_regeln((w.styleSheet() or "") + (w.window().styleSheet() or ""))
     for klasse, name in list(regeln) + eigene:
         if name and name != w.objectName():
             continue
@@ -359,6 +383,41 @@ def fenster_pruefen(app, name: str, fenster, start, regeln, *, reiter=None) -> d
     return bericht
 
 
+def knoepfe_pruefen(app, bank) -> dict:
+    """Jeder sichtbare Knopf im Hauptfenster: per Tab erreichbar, in der
+    Reihenfolge von oben links, mit Eingabe- und Leertaste ausloesbar."""
+    W, QTest, Qt = _Qt.QtWidgets, _Qt.QtTest.QTest, _Qt.QtCore.Qt
+    knoepfe = [w for w in bank.findChildren(W.QWidget)
+               if (isinstance(w, W.QAbstractButton) or getattr(w, "ist_schalter", False))
+               and w.isVisibleTo(bank) and w.isEnabledTo(bank)]
+    besucht = tab_lauf(app, bank, bank.pauseknopf)["besucht"]
+    fehler, davor = [], None
+    for w in besucht:
+        oben = w.mapTo(bank, _Qt.QtCore.QPoint(0, 0))
+        jetzt = (oben.y(), oben.y() + w.height(), oben.x(), _kennung(w))
+        if davor and not (jetzt[0] >= (davor[0] + davor[1]) / 2 or
+                          (jetzt[1] > davor[0] and jetzt[2] > davor[2])):
+            fehler.append(f"Reihenfolge: {jetzt[3]} folgt auf {davor[3]}")
+        davor = jetzt
+    fehler += [f"Per Tab nicht erreicht: {_kennung(w)}" for w in knoepfe if w not in besucht]
+    for w in knoepfe:
+        signal = w.geklickt if getattr(w, "ist_schalter", False) else w.clicked
+        try:
+            signal.disconnect()  # keine echte Wirkung ausloesen
+        except (RuntimeError, TypeError):
+            pass
+        treffer = []
+        signal.connect(lambda *_: treffer.append(1))
+        for name, taste in (("Eingabe", Qt.Key_Return), ("Leertaste", Qt.Key_Space)):
+            vorher = len(treffer)
+            w.setFocus()
+            QTest.keyClick(w, taste)
+            app.processEvents()
+            if len(treffer) != vorher + 1:
+                fehler.append(f"{name} loest nicht aus: {_kennung(w)}")
+    return {"anzahl": len(knoepfe), "fehler": fehler}
+
+
 def escape_schliesst(app, name: str, dialog) -> str | None:
     """Gibt einen Fehlertext zurueck, wenn Escape den Dialog nicht schliesst."""
     QTest, Qt = _Qt.QtTest.QTest, _Qt.QtCore.Qt
@@ -399,13 +458,13 @@ def fokus_rueckkehr(app, bank, name: str, bauen) -> str | None:
 def pfeiltasten_reiter(app, dialog) -> str | None:
     QTest, Qt = _Qt.QtTest.QTest, _Qt.QtCore.Qt
     leiste = dialog.reiter.tabBar()
+    dialog.reiter.setCurrentIndex(0)
     _fokussieren(app, dialog, leiste)
-    vorher = leiste.stelle()
     QTest.keyClick(leiste, Qt.Key_Right)
-    nach_rechts = leiste.stelle()
+    weiter = dialog.reiter.currentIndex()
     QTest.keyClick(leiste, Qt.Key_Left)
-    if nach_rechts == vorher or leiste.stelle() != vorher:
-        return "Reiterleiste: Pfeiltasten wechseln den Reiter nicht"
+    if weiter != 1 or dialog.reiter.currentIndex() != 0:
+        return "Reiter der Einstellungen reagieren nicht auf Pfeiltasten"
     return None
 
 
@@ -423,7 +482,6 @@ def kontextmenue_per_tastatur(app, liste) -> list[str]:
         for taste, mod, name in ((Qt.Key_Menu, Qt.NoModifier, "Menütaste"),
                                  (Qt.Key_F10, Qt.ShiftModifier, "Umschalt+F10")):
             davor = menue.exec.call_count
-            liste.parentWidget()._menue_zuletzt = 0.0  # Doppelschutz der Dialoge
             QTest.keyClick(liste, taste, mod)
             app.processEvents()
             if menue.exec.call_count == davor:
@@ -457,8 +515,9 @@ def dynamische_pruefung() -> dict:
     projektordner.mkdir(parents=True, exist_ok=True)
 
     # Alles Modale und alles mit Wirkung nach aussen ist ausgeschaltet.
-    with mock.patch.object(fenster, "stil_verzoegert", mock.Mock()), \
-            mock.patch("core.einstellungen.stil_verzoegert", mock.Mock()), \
+    with mock.patch.object(fenster, "einstellungen_lesen", return_value={}), \
+            mock.patch.object(fenster.Werkbank, "_hintergrund_aktualisieren"), \
+            mock.patch.object(fenster, "stil_verzoegert", mock.Mock()), \
             mock.patch.object(W.QFileDialog, "getExistingDirectory", return_value=""), \
             mock.patch.object(W.QFileDialog, "getOpenFileName", return_value=("", "")), \
             mock.patch.object(W.QFileDialog, "getOpenFileNames", return_value=([], "")), \
@@ -473,13 +532,18 @@ def dynamische_pruefung() -> dict:
         bank._bericht_nachlegen = mock.Mock()
         bank._verlauf_waechst = False
         bank.frage_offen = False
+        bank._warteschlange_pausiert = False
         bank._aufbauen()
+        bank._sanduhr_uhr.stop()
+        bank._hintergrund_uhr.stop()
         bank._tasten()
+        bank._pauseknopf_anzeigen()
         bank.resize(1100, 800)
         for name in list(fenster.KACHELN_SCHALTBAR):
             bank.kacheln.kachel_zeigen(name, True)
         bank._vormerkung_zeigen(True)
         berichte.append(fenster_pruefen(app, "Hauptfenster", bank, lambda: bank.eingabe, regeln))
+        oben_nach_unten = knoepfe_pruefen(app, bank)
 
         # -- Dialoge der Werkbank ------------------------------------------
         warteschlange = [("Test", [], None, None, None, None, None, "tastatur",
@@ -497,16 +561,16 @@ def dynamische_pruefung() -> dict:
         berichte.append(fenster_pruefen(app, "Brücke ausschalten", bruecke,
                                         lambda: bruecke.nein, regeln))
 
-        # -- Einstellungen, alle Reiter ------------------------------------
+        # -- Einstellungen, alle Bereiche ------------------------------------
         speicher: dict = {}
         einst = EinstellungenFenster(bank, _sprecher_attrappe(), lambda: dict(speicher),
                                      lambda werte: speicher.update(werte) or True,
                                      projektordner, pausetaste_status={})
         einst.resize(1100, 800)
-        seiten = [(lambda i=i: einst.reiter.setCurrentIndex(i))
+        seiten = [lambda i=i: einst.reiter.setCurrentIndex(i)
                   for i in range(einst.reiter.count())]
-        berichte.append(fenster_pruefen(app, "Einstellungen (alle Reiter)", einst,
-                                        lambda: einst.reiter.tabBar(), regeln, reiter=seiten))
+        berichte.append(fenster_pruefen(app, "Einstellungen (alle Bereiche)", einst,
+                                        einst.focusWidget, regeln, reiter=seiten))
         fehler = pfeiltasten_reiter(app, einst)
         if fehler:
             probleme.append(fehler)
@@ -520,7 +584,10 @@ def dynamische_pruefung() -> dict:
         projekte = [Projekt("alpha", projektordner), Projekt("beta", projektordner)]
         with mock.patch.object(projektwahl, "projekte_finden", return_value=projekte):
             start = projektwahl.Start(_sprecher_attrappe(), fenster.Werkbank, automatisch=False)
-        berichte.append(fenster_pruefen(app, "Projektwahl", start, lambda: start.liste, regeln))
+        berichte.append(fenster_pruefen(
+            app, "Projektwahl", start,
+            lambda: (start.vorhanden, start.liste, start.name)[start.seiten.currentIndex()],
+            regeln, reiter=[lambda: None, start._liste_zeigen, start._eingabe_zeigen]))
 
         # -- Escape und Fokus-Rueckkehr ------------------------------------
         for name, dialog in (
@@ -551,7 +618,7 @@ def dynamische_pruefung() -> dict:
 
         bank.hide()
 
-    return {"berichte": berichte, "probleme": probleme,
+    return {"berichte": berichte, "probleme": probleme, "knoepfe": oben_nach_unten,
             "unumhuellte_dialoge": unumhuellte_dialoge()}
 
 
@@ -563,6 +630,7 @@ def tasten_auf_eigenen_elementen(app, bank) -> list[str]:
     ziele = list(bank.kacheln.kacheln) + [
         bank.ausgabekopf.bruecke_anzeige, bank.ausgabekopf.leitstand_anzeige,
         bank.ausgabekopf.warteanzeige, bank.ausgabekopf.such_effizienz, bank.kopieren,
+        bank.senden, bank.pauseknopf, bank.hintergrundanzeige, bank.kontingent_entsperren,
     ]
     _fokussieren(app, bank)
     for w in ziele:
@@ -574,8 +642,8 @@ def tasten_auf_eigenen_elementen(app, bank) -> list[str]:
         # nur noch das Signal selbst. Die Werkbank wird danach verworfen.
         try:
             signal.disconnect()
-        except (RuntimeError, TypeError):
-            pass
+        except (RuntimeError, TypeError) as fehler_beim_trennen:
+            raise RuntimeError(f"Signal von {_kennung(w)} nicht getrennt") from fehler_beim_trennen
         zaehler = []
         signal.connect(lambda *_: zaehler.append(1))
         for taste in (Qt.Key_Space, Qt.Key_Return, Qt.Key_Enter):
@@ -584,8 +652,8 @@ def tasten_auf_eigenen_elementen(app, bank) -> list[str]:
             app.processEvents()
             QTest.keyClick(w, taste)
             app.processEvents()
-            if len(zaehler) == davor:
-                fehler.append(f"{_kennung(w)}: Taste {taste.name} löst nicht aus")
+            if len(zaehler) != davor + 1:
+                fehler.append(f"{_kennung(w)}: Taste {taste.name} löst nicht genau einmal aus")
     return fehler
 
 

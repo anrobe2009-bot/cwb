@@ -15,10 +15,7 @@ import sys
 import unittest
 from pathlib import Path
 
-try:
-    from . import tastatur_pruefung
-except ImportError:
-    import tastatur_pruefung
+from core import tastatur_pruefung
 
 log = logging.getLogger("cwb.test_tastatur")
 
@@ -51,7 +48,7 @@ class TastaturDurchlaufTest(unittest.TestCase):
 
     def test_alle_fenster_wurden_geprueft(self):
         namen = {b["fenster"] for b in self.bericht["dynamisch"]["berichte"]}
-        for erwartet in ("Hauptfenster", "Einstellungen (alle Reiter)", "Ersteinrichtung",
+        for erwartet in ("Hauptfenster", "Einstellungen (alle Bereiche)", "Ersteinrichtung",
                          "Projektwahl", "Warteschlange verwalten", "Such-Effizienz",
                          "Brücke ausschalten"):
             self.assertIn(erwartet, namen)
@@ -64,6 +61,11 @@ class TastaturDurchlaufTest(unittest.TestCase):
         einstellungen = next(b for b in self.bericht["dynamisch"]["berichte"]
                              if b["fenster"].startswith("Einstellungen"))
         self.assertGreater(einstellungen["bedienbar"], 40)
+
+    def test_knoepfe_im_hauptfenster(self):
+        knoepfe = self.bericht["dynamisch"]["knoepfe"]
+        self.assertGreater(knoepfe["anzahl"], 15)
+        self.assertEqual(knoepfe["fehler"], [], "\n".join(knoepfe["fehler"]))
 
     def test_keine_doppelten_kuerzel(self):
         for b in self.bericht["dynamisch"]["berichte"]:
@@ -85,6 +87,22 @@ class StatischePruefungTest(unittest.TestCase):
         self.assertIn(("QPushButton", "senden"), regeln)
         self.assertIn(("", "kachel"), regeln)
         self.assertIn(("QCheckBox", ""), regeln)
+
+
+class KontrastTest(unittest.TestCase):
+    def test_verhaeltnis(self):
+        self.assertAlmostEqual(tastatur_pruefung.kontrast("#ffffff", "#000000"), 21.0, places=1)
+        self.assertAlmostEqual(tastatur_pruefung.kontrast("#777777", "#777777"), 1.0, places=2)
+
+    def test_fokusrahmen_und_grundtext(self):
+        self.assertGreaterEqual(
+            tastatur_pruefung.kontrast("#ffcc33", "#101216"), tastatur_pruefung.KONTRAST_BEDIENELEMENT)
+        self.assertGreaterEqual(
+            tastatur_pruefung.kontrast("#ffcc33", "#0b0d10"), tastatur_pruefung.KONTRAST_BEDIENELEMENT)
+        self.assertGreaterEqual(
+            tastatur_pruefung.kontrast("#f2f4f8", "#101216"), tastatur_pruefung.KONTRAST_TEXT)
+        self.assertGreaterEqual(
+            tastatur_pruefung.kontrast("#101216", "#ffcc33"), tastatur_pruefung.KONTRAST_TEXT)
 
 
 if __name__ == "__main__":

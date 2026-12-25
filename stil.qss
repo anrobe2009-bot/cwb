@@ -210,11 +210,12 @@ QToolTip {
 
 /* Fokus der anklickbaren Statusfelder (per Tabulator erreichbar): goldener
    Rand beziehungsweise goldene Flaeche, Kontrast zum Fenster ueber 12:1. */
+QPushButton#kontingent_entsperren:focus,
 #warteanzeige:focus {
     border: 2px solid #ffcc33;
 }
 
-#such_effizienz:focus {
+QLabel#such_effizienz:focus {
     background-color: #ffcc33;
     color: #101216;
 }
@@ -350,9 +351,21 @@ QPushButton#kopieren:focus {
     border-radius: 6px;
 }
 
-/* Ausgabefeld: ruhige dunkle Flaeche, deutlich abgesetzter Rahmen in der
-   Farbe der Kopfzeile. Die Farben der einzelnen Textarten - Auftrag,
-   Antwort, Rueckfrage - stehen in verlauf.css. */
+/* Der Ausführerrahmen liegt außen um das Feld mit seinem eigenen Fokusrahmen. */
+#ausgaberahmen {
+    border: @ausgaberahmen_breite@ solid transparent;
+}
+
+#ausgaberahmen[ausfuehrerfarbe="@ausfuehrer_claude@"]   { border-color: @ausfuehrer_claude@; }
+#ausgaberahmen[ausfuehrerfarbe="@ausfuehrer_codex@"]    { border-color: @ausfuehrer_codex@; }
+#ausgaberahmen[ausfuehrerfarbe="@ausfuehrer_kimi@"]     { border-color: @ausfuehrer_kimi@; }
+#ausgaberahmen[ausfuehrerfarbe="@ausfuehrer_minimax@"]  { border-color: @ausfuehrer_minimax@; }
+#ausgaberahmen[ausfuehrerfarbe="@ausfuehrer_ergo@"]    { border-color: @ausfuehrer_ergo@; }
+#ausgaberahmen[ausfuehrerfarbe="@ausfuehrer_deepseek@"] { border-color: @ausfuehrer_deepseek@; }
+#ausgaberahmen[ausfuehrerfarbe="@ausfuehrer_openrouter@"] { border-color: @ausfuehrer_openrouter@; }
+#ausgaberahmen[ausfuehrerfarbe="@ausfuehrer_unbekannt@"] { border-color: @ausfuehrer_unbekannt@; }
+
+/* Die Textfarben für Auftrag, Antwort und Rückfrage stehen in verlauf.css. */
 #verlauf {
     background-color: #080a0d;
     border: 3px solid #3c4657;
@@ -428,9 +441,9 @@ QPushButton#kopieren:focus {
     background-color: #262c36;
     color: #101216;
     min-width: 0;
-    min-height: 3.4em;
-    padding: 6px 4px;
-    margin: 2px;
+    /* Das innere Layout reserviert Platz fuer Fokusrahmen und Text. */
+    padding: 0;
+    margin: 0;
     border: 2px solid #4a5160;
     border-radius: 8px;
 }
@@ -443,7 +456,7 @@ QPushButton#kopieren:focus {
 }
 
 #kachelsymbol {
-    font-size: 20pt;
+    font-size: 16pt;
     font-weight: bold;
     padding: 0;
 }
@@ -471,7 +484,7 @@ QPushButton#kopieren:focus {
     border: 2px solid #333a47;
 }
 
-#kachel:disabled QLabel {
+#kachel QLabel:disabled {
     color: #6c7484;
 }
 
@@ -985,3 +998,53 @@ QPushButton#senden:disabled {
     color: #6c7484;
     border: 3px solid #333a47;
 }
+
+QPushButton#warteschlangenpause {
+    background-color: #174e67;
+    color: #ffffff;
+    border: 3px solid #174e67;
+    border-radius: 6px;
+    min-height: 40px;
+    padding: 0px 10px;
+    font-size: 12pt;
+    font-weight: bold;
+}
+QPushButton#warteschlangenpause[pausiert="true"] {
+    background-color: #ffbf3d;
+    color: #201400;
+    border: 3px solid #201400;
+    border-radius: 22px;
+}
+QPushButton#warteschlangenpause:focus {
+    border-style: dashed;
+    border-color: #ffffff;
+}
+QPushButton#warteschlangenpause[pausiert="true"]:focus {
+    border-color: #201400;
+}
+
+/* Kurze Statusangaben und mehrzeilige Verbrauchswerte. */
+#brueckenanzeige, #leitstandanzeige, QLabel#verbrauchszeile {
+    font-size: @statusgrad@;
+}
+
+/* Aus dem Code hierher verlegt: keine Stile am einzelnen Element. */
+QPushButton#kopieren, #verlauf { padding-top: 0; padding-bottom: 0; }
+#eingabe { min-height: 1.5em; max-height: 1.5em; padding-top: 0; padding-bottom: 0; }
+QPushButton#senden { font-size: 22pt; }
+#brueckenanzeige:focus, #leitstandanzeige:focus { border-color: #ffcc33; }
+QLabel#modellanzeige, QLabel#such_effizienz { color: #FFD54A; font-weight: bold; }
+QLabel#modellanzeige:focus, QLabel#such_effizienz:focus { background-color: #ffcc33; color: #101216; }
+QLabel#lebenszeichen { padding: 2px 6px; }
+QLabel#lebenszeichen[stufe="Grün"] { background-color: #15803d; color: #ffffff; }
+QLabel#lebenszeichen[stufe="Gelb"] { background-color: #facc15; color: #171717; }
+QLabel#lebenszeichen[stufe="Rot"] { background-color: #b91c1c; color: #ffffff; }
+QLabel[kontingent="frei"] { background-color: #c5e8ce; color: #153821; }
+QLabel[kontingent="gesperrt"] { background-color: #ffd0cc; color: #601912; }
+QLabel[kontingent="unbekannt"] { background-color: #e3e3e3; color: #303030; }
+
+/* Hilfefenster (F1) */
+#hilfetitel { font-size: 20pt; font-weight: bold; }
+#hilfetext { border: 2px solid #4a5160; border-radius: 6px; }
+#hilfetext:focus { border: 3px solid #ffcc33; }
+QDialog#hilfefenster QPushButton:focus { border: 3px solid #ffcc33; }

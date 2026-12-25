@@ -437,6 +437,11 @@ def _fokus_setzen(hwnd) -> None:
             _u32.AttachThreadInput(eigener, fremder, False)
 
 
+def eigenes_fenster_nach_vorn(hwnd) -> bool:
+    """Holt ein eigenes CWB-Fenster nach vorn (Programmstart unter Windows)."""
+    return _in_vordergrund(hwnd)
+
+
 def _in_vordergrund(hwnd) -> bool:
     """Holt das Zielfenster nach vorn und wartet, bis Windows den Wechsel
     wirklich vollzogen hat. Ein einzelner Versuch reicht nicht: je nach

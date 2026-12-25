@@ -38,11 +38,12 @@ import requests
 from PySide6.QtCore import QThread, Signal
 
 try:
-    from . import eingangsordner
-    from .pfade import BRUECKE_ZUGANG_DATEI, log_einrichten
+    from . import eingangsordner, rollen
+    from .pfade import BRUECKE_ZUGANG_DATEI, einstellungen_lesen, log_einrichten
 except ImportError:
     import eingangsordner
-    from pfade import BRUECKE_ZUGANG_DATEI, log_einrichten
+    import rollen
+    from pfade import BRUECKE_ZUGANG_DATEI, einstellungen_lesen, log_einrichten
 
 log_einrichten()
 log = logging.getLogger("cwb.bruecke")
@@ -207,9 +208,10 @@ class BrueckenFaden(QThread):
 
     nicht_erreichbar = Signal()
 
-    def __init__(self, markierung_erkennen, eltern=None):
+    def __init__(self, markierung_erkennen, eltern=None, *, rollenprojekt=None):
         super().__init__(eltern)
         self._markierung_erkennen = markierung_erkennen
+        self._rollenprojekt = rollenprojekt
         self._laeuft = True
         self._letzter_erfolg = time.monotonic()
         self._ausfall_gemeldet = False
@@ -273,6 +275,22 @@ class BrueckenFaden(QThread):
         if nummer in self._abgelegt:
             log.info("Brücke: Auftrag %s erneut zugestellt (Quittung wohl verloren) - "
                       "nicht erneut abgelegt, nur erneut quittiert", nummer)
+            self._quittieren_versuchen(zugang, nummer)
+            return
+        if text.lstrip().startswith("#ROLLEN#"):
+            ziel = self._rollenprojekt
+            if ziel is None or projekt != ziel.name:
+                antwort = "Rollenbefehl erfordert den genauen Namen des in CWB geöffneten Projekts."
+            else:
+                antwort = rollen.brueckenbefehl(ziel.pfad, projekt, text.lstrip()[len("#ROLLEN#"):])
+            bericht_hochladen(zugang, nummer, antwort)
+            self._abgelegt.add(nummer)
+            self._quittieren_versuchen(zugang, nummer)
+            return
+        if text.strip().casefold() == "status":
+            pausiert = einstellungen_lesen().get("warteschlange_pausiert") is True
+            bericht_hochladen(zugang, nummer, "pausiert" if pausiert else "aktiv")
+            self._abgelegt.add(nummer)
             self._quittieren_versuchen(zugang, nummer)
             return
         art, _ = self._markierung_erkennen(text)

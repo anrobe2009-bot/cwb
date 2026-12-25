@@ -52,8 +52,8 @@ def test_rueckkehrzeit_prioritaet():
 def test_codex_nach_hinten_bei_null_prozent():
     r = rv.Revolver()
     jetzt = datetime(2026, 11, 24, 12, 0)
-    assert r.anbieter_reihe(jetzt)[0] == "Codex"
+    assert r.anbieter_reihe(jetzt) == ["Claude", "Codex", "Ergo", "Kimi", "DeepSeek"]
     r.codex_woche_leer = True
-    assert r.anbieter_reihe(jetzt)[-1] == "Codex"
+    assert r.anbieter_reihe(jetzt) == ["Claude", "Ergo", "Kimi", "DeepSeek", "Codex"]
     r.codex_woche_leer = False
-    assert r.anbieter_reihe(jetzt)[0] == "Codex"
+    assert r.anbieter_reihe(jetzt) == ["Claude", "Codex", "Ergo", "Kimi", "DeepSeek"]

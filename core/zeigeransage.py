@@ -21,7 +21,6 @@ Hier steht keine Gestaltung; das Modul hat keine eigene Oberflaeche.
 
 import logging
 import re
-from pathlib import Path
 
 from PySide6.QtCore import QEvent, QObject, QTimer
 from PySide6.QtWidgets import (
@@ -42,9 +41,6 @@ try:
     from .pfade import log_einrichten
 except ImportError:
     from pfade import log_einrichten
-
-CWB_WURZEL = Path(__file__).resolve().parent.parent
-LOG_DATEI = CWB_WURZEL / "cwb_fehler.log"
 
 log_einrichten()
 log = logging.getLogger("cwb.zeigeransage")

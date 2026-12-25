@@ -57,6 +57,7 @@ import re
 from dataclasses import dataclass, field
 from datetime import date, datetime
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import requests
 from PySide6.QtCore import QThread, Signal
@@ -97,9 +98,21 @@ ANTHROPIC_VERSION = "2023-06-01"
 ANTHROPIC_MAX_TOKENS = 2048
 ANTHROPIC_MAX_TOKENS_TEST = 16
 
+# Lokales Modell ueber Ollama: ohne Schluessel, nur die eigene Maschine
+# (127.0.0.1), kein Datenabfluss und keine Kosten. Ein 20-Milliarden-Modell
+# braucht auf der CPU Minuten, daher ein eigenes, grosses Zeitlimit.
+OLLAMA_MODELL = "gpt-oss:20b"
+OLLAMA_HOST = "127.0.0.1"
+OLLAMA_URL = f"http://{OLLAMA_HOST}:11434/api/chat"
+OLLAMA_ZEITLIMIT_SEKUNDEN = 300
+# Ollama rechnet ohne Angabe nur mit 4096 Token und schneidet laengere Eingaben
+# still ab; Plan, offene Punkte und Bericht sind deutlich laenger.
+OLLAMA_KONTEXT_TOKEN = 32768
+
 ANBIETER_GEMINI = "gemini"
 ANBIETER_ANTHROPIC = "anthropic"
-GUELTIGE_ANBIETER = (ANBIETER_GEMINI, ANBIETER_ANTHROPIC)
+ANBIETER_OLLAMA = "ollama"
+GUELTIGE_ANBIETER = (ANBIETER_GEMINI, ANBIETER_ANTHROPIC, ANBIETER_OLLAMA)
 
 # Grenzen (wissen/plan_leitstand.md): fest eingebaute Vorgaben, in F12 ->
 # Leitstand aenderbar (einstellungen.json, siehe die drei Lese-Funktionen
@@ -184,6 +197,13 @@ def zeitlimit_sekunden() -> int:
         return STANDARD_ZEITLIMIT_SEKUNDEN
 
 
+def zeitlimit_fuer(benutzter_anbieter: str) -> int:
+    """Das Zeitlimit des Anbieters: lokal fest 300 s, sonst die F12-Einstellung."""
+    if benutzter_anbieter == ANBIETER_OLLAMA:
+        return OLLAMA_ZEITLIMIT_SEKUNDEN
+    return zeitlimit_sekunden()
+
+
 def _zugangsfeld_lesen(feld: str) -> str | None:
     """Liest `"<feld>=..."` aus LEITSTAND_ZUGANG_DATEI. `None`, wenn die Datei
     fehlt oder das Feld leer ist - der Inhalt wird dabei nie geloggt, nur dass
@@ -226,6 +246,10 @@ def wirksamer_anbieter() -> AnbieterAufloesung:
     mit Gemini weitermacht. Fehlt danach auch der Gemini-Schluessel, bleibt
     `api_schluessel` `None` - das behandelt der Aufrufer wie bisher."""
     gewuenscht = anbieter()
+    if gewuenscht == ANBIETER_OLLAMA:
+        # Kein Schluessel noetig; "" (nicht None) heisst "bereit". Nie ein
+        # Ausweichen auf einen Bezahlanbieter.
+        return AnbieterAufloesung(ANBIETER_OLLAMA, "", False)
     if gewuenscht == ANBIETER_ANTHROPIC:
         schluessel = anthropic_api_schluessel_lesen()
         if schluessel is not None:
@@ -391,7 +415,8 @@ def nutzung_erfassen(zustand: Zustand, benutzter_anbieter: str,
     eintrag["ausgabe_token"] = int(eintrag.get("ausgabe_token", 0)) + int(ausgabe_token)
 
 
-_ANBIETER_ANZEIGE = {ANBIETER_GEMINI: "Gemini", ANBIETER_ANTHROPIC: "Anthropic"}
+_ANBIETER_ANZEIGE = {ANBIETER_GEMINI: "Gemini", ANBIETER_ANTHROPIC: "Anthropic",
+                     ANBIETER_OLLAMA: "Lokal (gpt-oss)"}
 
 
 def anbieter_anzeigename(benutzter_anbieter: str) -> str:
@@ -541,8 +566,67 @@ def _anthropic_aufrufen(api_schluessel: str, prompt: str, zeitlimit: int,
         raise LeitstandAntwortFehler("Antwort ohne verwertbaren Text") from fehler
 
 
+def _ollama_sitzung() -> requests.Session:
+    """Eine Sitzung ohne Umgebungs-Proxys: der lokale Aufruf darf nie ueber
+    einen Proxy nach aussen laufen."""
+    sitzung = requests.Session()
+    sitzung.trust_env = False
+    return sitzung
+
+
+def _ollama_aufrufen(prompt: str, zeitlimit: int, json_erzwingen: bool) -> tuple[str, dict]:
+    """Ein POST an das lokale Ollama (/api/chat, stream false), gibt (Antworttext,
+    Nutzung) zurueck. Jeder Fehler wird zu einem Fehler mit verstaendlichem
+    Grund - es gibt hier nie ein stilles Ausweichen auf einen anderen Anbieter."""
+    if urlsplit(OLLAMA_URL).hostname != OLLAMA_HOST:
+        raise LeitstandNetzFehler("Ollama-Adresse ist nicht 127.0.0.1")
+    body = {
+        "model": OLLAMA_MODELL,
+        "messages": [{"role": "user", "content": prompt}],
+        "stream": False,
+        "think": "low",
+        "options": {"num_ctx": OLLAMA_KONTEXT_TOKEN},
+    }
+    if json_erzwingen:
+        body["format"] = "json"
+    try:
+        with _ollama_sitzung() as sitzung:
+            antwort = sitzung.post(OLLAMA_URL, json=body, timeout=zeitlimit)
+    except requests.Timeout as fehler:
+        log.info("Leitstand: Ollama Zeit ueberschritten (%d s)", zeitlimit)
+        raise LeitstandNetzFehler(
+            f"Lokales Modell antwortete nicht innerhalb von {zeitlimit} Sekunden") from fehler
+    except requests.ConnectionError as fehler:
+        log.info("Leitstand: Ollama nicht erreichbar (%s)", type(fehler).__name__)
+        raise LeitstandNetzFehler(
+            "Lokales Modell nicht erreichbar, Dienst ollama-dienst läuft nicht") from fehler
+    except requests.RequestException as fehler:
+        log.info("Leitstand: Ollama-Fehler (%s)", type(fehler).__name__)
+        raise LeitstandNetzFehler(
+            f"Lokales Modell: Netzfehler {type(fehler).__name__}") from fehler
+    if antwort.status_code == 404:
+        log.info("Leitstand: Ollama kennt das Modell %s nicht", OLLAMA_MODELL)
+        raise LeitstandNetzFehler(f"Lokales Modell {OLLAMA_MODELL} ist nicht installiert")
+    if antwort.status_code >= 400:
+        log.info("Leitstand: Ollama antwortete mit Status %d", antwort.status_code)
+        raise LeitstandNetzFehler(f"Lokales Modell meldet Fehler (Status {antwort.status_code})")
+    try:
+        daten = antwort.json()
+        text = str(daten["message"]["content"])
+        return text, {
+            "eingabe_token": int(daten.get("prompt_eval_count", 0) or 0),
+            "ausgabe_token": int(daten.get("eval_count", 0) or 0),
+        }
+    except (ValueError, KeyError, TypeError) as fehler:
+        log.warning("Leitstand: Ollama-Antwort ohne verwertbaren Text (%s)",
+                    type(fehler).__name__)
+        raise LeitstandAntwortFehler("Antwort ohne verwertbaren Text") from fehler
+
+
 def _aufrufen(benutzter_anbieter: str, api_schluessel: str, prompt: str, zeitlimit: int,
               json_erzwingen: bool) -> tuple[str, dict]:
+    if benutzter_anbieter == ANBIETER_OLLAMA:
+        return _ollama_aufrufen(prompt, zeitlimit, json_erzwingen)
     if benutzter_anbieter == ANBIETER_ANTHROPIC:
         return _anthropic_aufrufen(api_schluessel, prompt, zeitlimit)
     return _gemini_aufrufen(api_schluessel, prompt, zeitlimit, json_erzwingen)
@@ -615,6 +699,10 @@ class EntscheidungsFaden(QThread):
         self._offen_text = offen_text
         self._bericht_text = bericht_text
         self._zeitlimit = zeitlimit
+
+    @property
+    def zeitlimit(self) -> int:
+        return self._zeitlimit
 
     def run(self) -> None:
         try:

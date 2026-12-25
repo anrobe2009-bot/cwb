@@ -18,12 +18,14 @@ import threading
 from datetime import date, datetime, timedelta
 from pathlib import Path
 
-from PySide6.QtCore import QRect, QtMsgType, QTimer, qInstallMessageHandler
+from PySide6.QtCore import QEvent, QObject, QRect, QtMsgType, QTimer, qInstallMessageHandler
 from PySide6.QtWidgets import QApplication
 
 # Die Einstellungsdatei und alle einstellbaren Pfade liegen in pfade.py, weil
 # auch Module ohne Oberflaeche (sicherheit.py, wissen.py) dort lesen muessen.
 try:
+    from . import systemdarstellung
+    from .bildschirm import einpassen, startbereich
     from .pfade import (
         CWB_WURZEL,
         EINSTELLUNGEN_DATEI,
@@ -33,6 +35,8 @@ try:
         log_einrichten,
     )
 except ImportError:
+    import systemdarstellung
+    from bildschirm import einpassen, startbereich
     from pfade import (
         CWB_WURZEL,
         EINSTELLUNGEN_DATEI,
@@ -76,23 +80,101 @@ _stil_zeitgeber: QTimer | None = None
 _stil_wird_angewandt = False
 
 
-def _stil_skaliert(text: str, faktor: float) -> str:
+AUSGABERAHMEN_BREITE = 6
+
+_AUSFUEHRER_FARBEN = {
+    "claude": "#3b82f6", "codex": "#22c55e", "ergo": "#2dd4bf",
+    "kimi": "#fb923c", "deepseek": "#facc15",
+    "minimax": "#a78bfa", "openrouter": "#ff85bb",
+}
+
+
+def farbe_fuer_ausfuehrer(name: str) -> str:
+    name = re.split(r"[\s-]", name.casefold().strip(), maxsplit=1)[0]
+    if name in {"anthropic", "opus", "sonnet", "haiku"}:
+        name = "claude"
+    elif name == "openai":
+        name = "codex"
+    return _AUSFUEHRER_FARBEN.get(name, "#9ca3af")
+
+
+def _ausgaberahmen_stil(stil: str) -> str:
+    # Die Rahmenbreite bleibt beim Skalieren des Fensters fest.
+    stil = stil.replace("@ausgaberahmen_breite@", f"{AUSGABERAHMEN_BREITE}px")
+    for name in (*_AUSFUEHRER_FARBEN, "unbekannt"):
+        stil = stil.replace(f"@ausfuehrer_{name}@", farbe_fuer_ausfuehrer(name))
+    return stil
+
+
+# Aus den Systemeinstellungen, gesetzt beim Laden des Stilblatts.
+_system_faktor = 1.0
+_hochkontrast = False
+_system_kontrast = False
+
+# Schalter in den Einstellungen; ab Werk an (DIN EN 301 549, 11.7).
+KONTRAST_SCHLUESSEL = "system_hochkontrast"
+
+
+def kontrast_anwenden(an: bool) -> None:
+    """Uebernimmt den hohen Kontrast des Systems oder laesst die eigenen Farben
+    gelten. Die Systemschrift bleibt davon unberuehrt."""
+    global _hochkontrast, _stil_wird_angewandt
+    neu = _system_kontrast and bool(an)
+    if neu == _hochkontrast:
+        return
+    _hochkontrast = neu
+    anwendung = QApplication.instance()
+    if anwendung is not None and _roh_stil:
+        _stil_wird_angewandt = True
+        try:
+            anwendung.setStyleSheet(_stil_skaliert(_roh_stil, _letzter_faktor or 1.0))
+        finally:
+            _stil_wird_angewandt = False
+
+
+def farbe_sichtbar() -> bool:
+    return not _hochkontrast
+
+
+def system_kontrast_vorhanden() -> bool:
+    return _system_kontrast
+
+
+def systemfaktor() -> float:
+    return _system_faktor
+
+
+def _stil_skaliert(text: str, faktor: float, hell: bool = False) -> str:
+    grundfaktor = faktor
+    faktor *= _system_faktor
+    if _hochkontrast:
+        text = systemdarstellung.hochkontrast(text, hell)
     def ersetzen(treffer: re.Match) -> str:
         wert = max(1.0, float(treffer.group(1)) * faktor)
         einheit = treffer.group(2)
         return f"{wert:.1f}{einheit}" if einheit == "pt" else f"{round(wert)}{einheit}"
 
-    return _STIL_MASS_MUSTER.sub(ersetzen, text)
+    stil = _ausgaberahmen_stil(_STIL_MASS_MUSTER.sub(ersetzen, text))
+    # Status bleibt auch auf großen Monitoren kompakt.
+    # Sonst sucht Qt die Bilder im Arbeitsordner statt im Programmordner.
+    stil = stil.replace("url(bilder/", f"url({(CWB_WURZEL / 'bilder').as_posix()}/")
+    return stil.replace("@statusgrad@", f"{max(10, min(13, 13 * grundfaktor)) * _system_faktor:.1f}pt")
 
 
 def stil_laden(anwendung: QApplication) -> None:
     """Liest stil.qss ein und legt es an. Fehlt die Datei, laeuft CWB ohne
     Gestaltung weiter - bedienbar bleibt es in jedem Fall."""
-    global _roh_stil
+    global _roh_stil, _system_faktor, _hochkontrast, _system_kontrast
+    _system_faktor = systemdarstellung.schriftfaktor(anwendung)
+    _system_kontrast = systemdarstellung.hoher_kontrast()
+    _hochkontrast = _system_kontrast and bool(
+        einstellungen_lesen().get(KONTRAST_SCHLUESSEL, True))
+    log.info("Systemdarstellung: Schriftfaktor %.2f, hoher Kontrast %s",
+             _system_faktor, _hochkontrast)
     try:
         if STIL_DATEI.exists():
             _roh_stil = STIL_DATEI.read_text(encoding="utf-8")
-            anwendung.setStyleSheet(_roh_stil)
+            anwendung.setStyleSheet(_stil_skaliert(_roh_stil, 1.0))
         else:
             log.warning("stil.qss fehlt, Fenster läuft ohne Gestaltung")
     except OSError as fehler:
@@ -154,7 +236,8 @@ def verlauf_stil_lesen() -> str:
     deshalb liegt dieser Teil in verlauf.css. Fehlt sie, bleibt die Ausgabe
     einfarbig - die Vorsatzzeichen unterscheiden die Arten weiterhin."""
     try:
-        return VERLAUF_CSS.read_text(encoding="utf-8")
+        css = VERLAUF_CSS.read_text(encoding="utf-8")
+        return systemdarstellung.hochkontrast(css) if _hochkontrast else css
     except OSError as fehler:
         log.error("verlauf.css nicht lesbar: %s", fehler)
         return ""
@@ -258,16 +341,20 @@ SUCHE_VERLAUF_LAENGE = 15
 SUCHE_MINDEST_AUFTRAEGE = 5
 # Geschätzte Token pro Lesezugriff, ohne Messung.
 TOKEN_PRO_LESEZUGRIFF = 1500
+# Grundwert vom 21.09.2026 (CWB + beispielprojekt, 41 Aufträge, Block C10). Gilt,
+# wenn er in einstellungen.json fehlt (ging dort verloren, dann zeigte das Feld
+# nie einen Wert); ein gespeicherter Wert hat Vorrang.
+SUCHE_GRUNDWERT_STANDARD = 8.49
 
 
 def suche_grundwert_lesen() -> float | None:
-    """Der einmalig gemessene Grundwert, oder None, wenn er noch fehlt."""
+    """Der gemessene Grundwert; fehlt er in den Einstellungen, der Standard."""
     eintrag = einstellungen_lesen().get(SUCHE_SCHLUESSEL)
     grundwert = eintrag.get("grundwert") if isinstance(eintrag, dict) else None
     try:
-        return float(grundwert) if grundwert is not None else None
+        return float(grundwert) if grundwert is not None else SUCHE_GRUNDWERT_STANDARD
     except (TypeError, ValueError):
-        return None
+        return SUCHE_GRUNDWERT_STANDARD
 
 
 def suche_grundwert_setzen(grundwert: float) -> None:
@@ -501,35 +588,51 @@ def _fenster_geometrie_gelesen() -> QRect | None:
 
 
 def fenster_geometrie_anwenden(fenster) -> None:
-    """Stellt die gemerkte Position und Größe wieder her. Fehlt sie, oder
-    liegt sie außerhalb jedes sichtbaren Bildschirms, erscheint das Fenster
-    stattdessen mittig in Vorschlagsgröße."""
-    bildschirme = [
-        (b.name(), b.availableGeometry()) for b in QApplication.screens()
-    ]
+    """Qt liefert die Arbeitsflächen bereits in DPI-unabhängigen Einheiten."""
+    flaechen = [schirm.availableGeometry().getRect() for schirm in QApplication.screens()]
+    if not flaechen:
+        return
     try:
-        rechteck = _fenster_geometrie_gelesen()
-        treffer = rechteck is not None and any(
-            geo.intersects(rechteck) for _, geo in bildschirme
-        )
-        log.info(
-            "Fenstergeometrie: gemerkt=%s, Bildschirme=%s, Treffer=%s, Fallback=%s",
-            rechteck.getRect() if rechteck is not None else None,
-            [(name, geo.getRect()) for name, geo in bildschirme],
-            treffer,
-            not treffer,
-        )
-        if treffer:
-            fenster.setGeometry(rechteck)
-            return
+        gespeichert = _fenster_geometrie_gelesen()
     except Exception as fehler:  # noqa: BLE001
         log.exception("Fenstergeometrie nicht lesbar: %s", fehler)
-    fenster.resize(FENSTER_BREITE_VORSCHLAG, FENSTER_HOEHE_VORSCHLAG)
-    bildschirm = QApplication.primaryScreen()
-    if bildschirm is not None:
+        gespeichert = None
+    wunsch = gespeichert.getRect() if gespeichert is not None else None
+    flaeche = startbereich(flaechen, wunsch)
+    mittig = gespeichert is None or not QRect(*flaeche).intersects(gespeichert)
+    if wunsch is None:
+        wunsch = (0, 0, FENSTER_BREITE_VORSCHLAG, FENSTER_HOEHE_VORSCHLAG)
+    x, y, b, h = wunsch
+    wunsch = x, y, max(b, fenster.minimumWidth()), max(h, fenster.minimumHeight())
+    fenster.setGeometry(*einpassen(flaeche, wunsch, zentrieren=mittig))
+
+    # Erst nach show() kennt Qt den tatsächlichen Windows-Rahmen. Die
+    # Startgrenze soll späteres manuelles Vergrößern nicht blockieren.
+    def rahmen_pruefen():
+        if not fenster.isVisible():
+            return
         rahmen = fenster.frameGeometry()
-        rahmen.moveCenter(bildschirm.availableGeometry().center())
-        fenster.move(rahmen.topLeft())
+        x, y, b, h = einpassen(fenster.screen().availableGeometry().getRect(),
+                               rahmen.getRect(), zentrieren=mittig)
+        innen = fenster.geometry()
+        fenster.resize(b - (rahmen.width() - innen.width()),
+                       h - (rahmen.height() - innen.height()))
+        fenster.move(x, y)
+
+    # Andere Fenster können die Ereignisschleife schon vor unserem show()
+    # starten. Erst beim eigenen Anzeigen die einmalige Korrektur einplanen.
+    class BeimAnzeigen(QObject):
+        def eventFilter(self, objekt, ereignis):
+            if ereignis.type() == QEvent.Type.Show:
+                objekt.removeEventFilter(self)
+                QTimer.singleShot(0, objekt, rahmen_pruefen)
+                self.deleteLater()
+            return False
+
+    if fenster.isVisible():
+        rahmen_pruefen()
+    else:
+        fenster.installEventFilter(BeimAnzeigen(fenster))
 
 
 # ---------------------------------------------------------------------------

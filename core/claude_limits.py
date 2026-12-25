@@ -17,34 +17,45 @@ import threading
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-
-try:
-    from .zeit import zeitzone_laden
-    from . import datenordner as _datenordner
-except ImportError:  # Start ohne Paket
-    from zeit import zeitzone_laden
-    import datenordner as _datenordner
+from zoneinfo import ZoneInfo
 
 log = logging.getLogger("cwb.claude_limits")
 
-ZEITZONE = zeitzone_laden("Europe/Berlin")
+try:
+    from . import datenordner as _datenordner
+except ImportError:  # Start ohne Paket
+    log.debug("Claude-Limits ohne Paket gestartet")
+    import datenordner as _datenordner
+
+ZEITZONE = ZoneInfo("Europe/Berlin")
 QUELLE = "sdk"
 STATI = ("allowed", "allowed_warning", "rejected")
 FUENF_STUNDEN = "five_hour"
 WOCHE = "seven_day"
 WOCHEN_TYPEN = ("seven_day", "seven_day_opus", "seven_day_sonnet")
-# Schlüssel, die in kontingent.json stehen dürfen (nur Kontingentfelder). Steht
-# etwas anderes darin, wird die Datei nicht angefasst.
+# Schlüssel, die festhalten() in kontingent.json akzeptiert.
 ERLAUBTE_SCHLUESSEL = {
-    "sdk", "codex", "quelle", "gemessen", "sitzung_prozent", "sitzung_reset",
+    "sdk", "verbrauch", "codex", "quelle", "gemessen", "sitzung_prozent", "sitzung_reset",
     "woche_prozent", "woche_reset", "woche_quelle", "woche_gemessen"}
 PAUSE_AB_AUSLASTUNG = 0.90
 WOCHE_STUNDEN = 168.0
 MANUELL_VERALTET_NACH = timedelta(hours=24)
+ABLEHNUNG_VERALTET_NACH = timedelta(minutes=30)
+RESERVE_VERALTET_NACH = timedelta(minutes=30)
+RESERVE_FENSTER = (
+    (FUENF_STUNDEN, "5 Stunden", "claude_grenze_fuenf_stunden", 95),
+    (WOCHE, "Woche", "claude_grenze_woche", 90),
+)
+RESERVE_HILFE = (
+    "Diese Vorwarnung bietet keine Garantie, da der Browser-Verbrauch nur in einem "
+    "kontoweiten SDK-Wert enthalten wäre (im Code unbelegt) und das Kontingent "
+    "zwischen zwei Messungen über die Grenze steigen kann."
+)
 SCHLUESSEL_MANUELL = "claude_woche_manuell"
 SCHLUESSEL_MANUELL_ZEIT = "claude_woche_manuell_zeit"
 
 _SPERRE = threading.Lock()
+_ENTSPERRT = None  # (Dateipfad, SDK-Stand beim Klick), für diesen CWB-Prozess
 
 
 def datei():
@@ -79,7 +90,7 @@ def eintrag_bilden(roh, jetzt=None):
         log.warning("Ratenlimit-Meldung ist kein dict: %r", type(roh).__name__)
         return None
     if fenster_name(typ) is None or status not in STATI:
-        log.warning("Ratenlimit-Meldung nicht verwertbar: typ=%r status=%r", typ, status)
+        log.warning("Ratenlimit-Meldung mit unbekanntem Typ oder Status")
         return None
     auslastung = roh.get("utilization")
     try:
@@ -87,16 +98,18 @@ def eintrag_bilden(roh, jetzt=None):
         if auslastung is not None and not 0.0 <= auslastung <= 1.0:
             auslastung = None
     except (TypeError, ValueError):
+        log.debug("SDK-Auslastung ist ungültig")
         auslastung = None
     reset = roh.get("resets_at")
     try:
         reset = (datetime.fromtimestamp(float(reset), ZEITZONE).isoformat(timespec="seconds")
                  if reset else None)
     except (TypeError, ValueError, OverflowError, OSError):
+        log.debug("SDK-Rücksetzzeit ist ungültig")
         reset = None
     return {"quelle": QUELLE, "typ": typ, "status": status, "utilization": auslastung,
             "resets_at": reset,
-            "gemessen": jetzt.astimezone(ZEITZONE).isoformat(timespec="seconds")}
+            "gemessen": jetzt.astimezone(ZEITZONE).isoformat()}
 
 
 def _datei_lesen(pfad):
@@ -104,13 +117,16 @@ def _datei_lesen(pfad):
     try:
         text = Path(pfad).read_text(encoding="utf-8")
     except FileNotFoundError:
+        log.debug("kontingent.json fehlt")
         return {}, ""
-    except OSError as fehler:
-        return None, str(fehler)
+    except (OSError, UnicodeError) as fehler:
+        log.warning("kontingent.json nicht lesbar (%s)", type(fehler).__name__)
+        return None, "Lesefehler"
     try:
         inhalt = json.loads(text) if text.strip() else {}
-    except ValueError as fehler:
-        return None, f"kein gültiges JSON: {fehler}"
+    except ValueError:
+        log.warning("kontingent.json enthält ungültiges JSON")
+        return None, "kein gültiges JSON"
     return (inhalt, "") if isinstance(inhalt, dict) else (None, "kein JSON-Objekt")
 
 
@@ -118,6 +134,7 @@ def festhalten(roh, jetzt=None, pfad=None):
     """Schreibt das Ereignis in den Abschnitt "sdk" von kontingent.json
     (übrige Schlüssel bleiben). True, wenn geschrieben. Ist die Datei kaputt,
     wird sie NICHT überschrieben."""
+    global _ENTSPERRT
     eintrag = eintrag_bilden(roh, jetzt)
     if eintrag is None:
         return False
@@ -129,7 +146,7 @@ def festhalten(roh, jetzt=None, pfad=None):
             return False
         fremd = sorted(set(inhalt) - ERLAUBTE_SCHLUESSEL)
         if fremd:
-            log.error("kontingent.json NICHT geschrieben, enthält Fremdfelder: %s", fremd)
+            log.error("kontingent.json NICHT geschrieben, enthält Fremdfelder")
             return False
         abschnitt = inhalt.get(QUELLE)
         if not isinstance(abschnitt, dict):
@@ -137,25 +154,76 @@ def festhalten(roh, jetzt=None, pfad=None):
         abschnitt["quelle"] = QUELLE
         abschnitt[fenster_name(eintrag["typ"])] = eintrag
         inhalt[QUELLE] = abschnitt
-        temp = pfad.with_name(pfad.name + ".tmp")
-        try:
-            pfad.parent.mkdir(parents=True, exist_ok=True)
-            temp.write_text(json.dumps(inhalt, ensure_ascii=False, indent=2),
-                            encoding="utf-8")
-            os.replace(temp, pfad)
-        except OSError as fehler:
-            log.error("kontingent.json nicht geschrieben: %s", fehler)
-            return False
+        geschrieben = _datei_schreiben(pfad, inhalt)
+        if geschrieben and _ENTSPERRT is not None and _ENTSPERRT[0] == pfad:
+            _ENTSPERRT = None
+        return geschrieben
+
+
+def verbrauch_speichern(limits, jetzt):
+    """Die CLI liefert Prozent und ISO-Zeit, das SDK Bruchteile und Unixzeit.
+    SDK-Ablehnungen bleiben unabhängig von der Verbrauchsabfrage erhalten.
+    """
+    global _ENTSPERRT
+    neu = {}
+    for typ, *_ in RESERVE_FENSTER:
+        roh = limits.get(typ)
+        if not isinstance(roh, dict):
+            continue
+        wert = roh.get("utilization")
+        reset = _zeit(roh.get("resets_at"))
+        if (type(wert) in (float, int) and 0 <= wert <= 100 and reset
+                and reset.timestamp() > jetzt.timestamp()):
+            neu[typ] = {"utilization": wert / 100, "gemessen": jetzt.isoformat(),
+                        "resets_at": reset.isoformat(), "typ": typ, "quelle": "verbrauch"}
+    if neu:
+        pfad = datei()
+        with _SPERRE:
+            daten, _ = _datei_lesen(pfad)
+            if daten is None or set(daten) - ERLAUBTE_SCHLUESSEL:
+                raise ValueError("Kontingentdatei ungültig")
+            if not isinstance(daten.get("verbrauch"), dict):
+                daten["verbrauch"] = {}
+            daten["verbrauch"].update(neu)
+            if not _datei_schreiben(pfad, daten):
+                raise OSError("Kontingentdatei nicht gespeichert")
+            if _ENTSPERRT and _ENTSPERRT[0] == pfad:
+                _ENTSPERRT = None
+    return neu
+
+
+def _datei_schreiben(pfad, inhalt):
+    temp = pfad.with_name(pfad.name + ".tmp")
+    try:
+        pfad.parent.mkdir(parents=True, exist_ok=True)
+        temp.write_text(json.dumps(inhalt, ensure_ascii=False, indent=2),
+                        encoding="utf-8")
+        os.replace(temp, pfad)
+    except OSError as fehler:
+        log.error("kontingent.json nicht geschrieben (%s)", type(fehler).__name__)
+        return False
     return True
 
 
-def laden(pfad=None):
-    """{'five_hour': Eintrag, 'seven_day': Eintrag} aus der Datei; leer bei
-    fehlender oder kaputter Datei (Grund im Protokoll)."""
-    inhalt, fehler = _datei_lesen(pfad or datei())
-    if inhalt is None:
-        log.warning("kontingent.json nicht lesbar: %s", fehler)
-        return {}
+def sitzung_verwerfen(pfad=None):
+    """Verwirft den Sitzungswert und gibt Claude bis zur nächsten SDK-Messung frei."""
+    global _ENTSPERRT
+    pfad = Path(pfad or datei())
+    with _SPERRE:
+        inhalt, fehler = _datei_lesen(pfad)
+        if inhalt is None:
+            log.error("Claude-Sitzungskontingent nicht verworfen: %s", fehler)
+            return False
+        abschnitt = inhalt.get(QUELLE)
+        if isinstance(abschnitt, dict) and FUENF_STUNDEN in abschnitt:
+            del abschnitt[FUENF_STUNDEN]
+            if not _datei_schreiben(pfad, inhalt):
+                return False
+        _ENTSPERRT = (pfad, _sdk_fenster(inhalt))
+        return True
+
+
+def _sdk_fenster(inhalt):
     abschnitt = inhalt.get(QUELLE)
     if not isinstance(abschnitt, dict):
         return {}
@@ -163,11 +231,49 @@ def laden(pfad=None):
             if isinstance(abschnitt.get(name), dict)}
 
 
+def _verbrauchsfenster(inhalt):
+    """Jüngster Prozentwert je Fenster. Statusmeldungen separat aus dem SDK lesen."""
+    fenster = _sdk_fenster(inhalt)
+    verbrauch = inhalt.get("verbrauch")
+    if isinstance(verbrauch, dict):
+        for typ, *_ in RESERVE_FENSTER:
+            live = verbrauch.get(typ)
+            if not isinstance(live, dict):
+                continue
+            zeit = _zeit(live.get("gemessen"))
+            sdk = fenster.get(typ, {})
+            sdk_zeit = _zeit(sdk.get("gemessen"))
+            if zeit and (not sdk_zeit or zeit > sdk_zeit or sdk.get("utilization") is None):
+                fenster[typ] = live
+    return fenster
+
+
+def messstaende():
+    """Status und Verbrauch aus demselben Dateistand lesen."""
+    inhalt, fehler = _datei_lesen(datei())
+    if inhalt is None:
+        raise ValueError(fehler)
+    return _sdk_fenster(inhalt), _verbrauchsfenster(inhalt)
+
+
+def laden(pfad=None, *, streng=False):
+    """{'five_hour': Eintrag, 'seven_day': Eintrag} aus der Datei; leer bei
+    fehlender oder kaputter Datei (Grund im Protokoll)."""
+    inhalt, fehler = _datei_lesen(pfad or datei())
+    if inhalt is None:
+        if streng:
+            raise ValueError(fehler)
+        log.warning("kontingent.json nicht lesbar: %s", fehler)
+        return {}
+    return _sdk_fenster(inhalt)
+
+
 def _zeit(text):
     """ISO-Text -> aware-Zeit oder None."""
     try:
         zeit = datetime.fromisoformat(str(text))
     except (TypeError, ValueError):
+        log.debug("SDK-Zeit fehlt oder ist ungültig")
         return None
     return zeit if zeit.tzinfo else zeit.replace(tzinfo=ZEITZONE)
 
@@ -216,6 +322,97 @@ def weiche(eintrag, jetzt=None):
     return reset, f"{name}: {grund}"
 
 
+def reserve_grenze(werte, schluessel, standard):
+    zahl = werte.get(schluessel)
+    return zahl if type(zahl) is int and 50 <= zahl <= 100 else standard
+
+
+def _messung_gueltig(gemessen, reset, jetzt, hoechstalter):
+    return (gemessen is not None and reset is not None
+            and 0 <= jetzt.timestamp() - gemessen.timestamp() <= hoechstalter.total_seconds()
+            and reset.timestamp() > jetzt.timestamp())
+
+
+@dataclass(frozen=True)
+class ReserveFenster:
+    name: str
+    grenze: int
+    auslastung: float | None
+    gemessen: datetime | None
+    zustand: str
+    reset: datetime | None = None
+    hinweis: str = ""
+
+    @property
+    def prozent_text(self):
+        if self.auslastung is None:
+            return "—"
+        prozent = f"{self.auslastung * 100:.6f}".rstrip("0").rstrip(".")
+        return f"{prozent} %"
+
+
+def reserve_freigabe(werte, jetzt=None, pfad=None):
+    """(erlaubt, Grund, Fenster) aus der aktuellen Datei.
+
+    Ohne frischen Prozentwert und künftigen Reset bleibt das Fenster
+    unbekannt und sperrt nicht. Eine manuelle Freigabe gilt bis zur
+    nächsten SDK-Meldung oder erfolgreichen Verbrauchsabfrage.
+    """
+    jetzt = jetzt or jetzt_berlin()
+    pfad = Path(pfad or datei())
+    with _SPERRE:
+        daten, fehler = _datei_lesen(pfad)
+        freigegeben = _ENTSPERRT == (pfad, _sdk_fenster(daten or {}))
+        messungen = _verbrauchsfenster(daten or {})
+    fenster, gruende = [], []
+    for typ, name, schluessel, standard in RESERVE_FENSTER:
+        grenze = reserve_grenze(werte, schluessel, standard)
+        messung = messungen.get(typ, {})
+        gemessen = _zeit(messung.get("gemessen"))
+        reset = _zeit(messung.get("resets_at"))
+        auslastung = messung.get("utilization")
+        frisch = (type(auslastung) in (int, float) and 0 <= auslastung <= 1
+                  and _messung_gueltig(gemessen, reset, jetzt, RESERVE_VERALTET_NACH))
+        zustand = "unbekannt"
+        if frisch:
+            zustand = "gesperrt" if auslastung >= grenze / 100 and not freigegeben else "frei"
+        hinweis = ""
+        if fehler:
+            hinweis = "Kontingentdatei nicht lesbar."
+        elif type(auslastung) not in (int, float) or not 0 <= auslastung <= 1:
+            hinweis = "Claude hat keinen Prozentwert geliefert."
+            gemessen = None
+        elif not gemessen or not reset or gemessen.timestamp() > jetzt.timestamp():
+            hinweis = "Die Mess- oder Rücksetzzeit ist ungültig."
+            gemessen = None
+        elif not frisch:
+            hinweis = "Die Messung ist veraltet."
+        stand = ReserveFenster(name, grenze, auslastung if frisch else None, gemessen,
+                               zustand, reset, hinweis)
+        fenster.append(stand)
+        if zustand == "gesperrt":
+            gruende.append(f"{name} bei {stand.prozent_text} (Grenze {grenze} %)")
+    return not gruende, ", ".join(gruende), tuple(fenster)
+
+
+def sdk_ablehnung(jetzt=None, pfad=None):
+    """Rücksetzzeit einer frischen tatsächlichen Ablehnung durch das SDK."""
+    jetzt = jetzt or jetzt_berlin()
+    pfad = Path(pfad or datei())
+    with _SPERRE:
+        messungen = laden(pfad)
+        if _ENTSPERRT == (pfad, messungen):
+            return None
+    zeiten = []
+    for eintrag in messungen.values():
+        if eintrag.get("status") == "rejected":
+            reset = _zeit(eintrag.get("resets_at"))
+            if _messung_gueltig(_zeit(eintrag.get("gemessen")), reset, jetzt,
+                                 ABLEHNUNG_VERALTET_NACH):
+                zeiten.append(reset)
+    return lokal_naiv(max(zeiten, default=None))
+
+
 def woche_warnung(fenster, jetzt=None):
     """(warnt, prozent) für das Wochenfenster: True bei allowed_warning oder
     utilization ab 0.90, solange resets_at in der Zukunft liegt und nicht
@@ -249,6 +446,7 @@ def tagesbudget(stand, jetzt, warnung=False):
     try:
         from . import revolver
     except ImportError:  # Start ohne Paket
+        log.debug("Revolver ohne Paket geladen")
         import revolver
     puffer = 0.0 if warnung else revolver.PUFFER_STANDARD
     reset = lokal_naiv(stand.reset or woche_ende(jetzt))
@@ -257,10 +455,18 @@ def tagesbudget(stand, jetzt, warnung=False):
 
 def pause_aus_datei(jetzt=None, pfad=None, fenster=None):
     """Späteste Pause über beide Fenster: (bis als naive Ortszeit, Grund)
-    oder (None, ""). `fenster` ersetzt das Laden (für Tests)."""
+    oder (None, ""). Ablehnungen über 30 Minuten werden übersprungen.
+    `fenster` ersetzt das Laden."""
     fenster = fenster if fenster is not None else laden(pfad)
+    jetzt = jetzt or jetzt_berlin()
     beste, grund = None, ""
     for eintrag in fenster.values():
+        if isinstance(eintrag, dict) and eintrag.get("status") == "rejected":
+            gemessen = _zeit(eintrag.get("gemessen"))
+            if gemessen is not None and (
+                    jetzt.timestamp() - gemessen.timestamp()
+                    > ABLEHNUNG_VERALTET_NACH.total_seconds()):
+                continue
         bis, text = weiche(eintrag, jetzt)
         if bis is not None and (beste is None or bis > beste):
             beste, grund = bis, text
@@ -310,6 +516,7 @@ def _manuell(werte, jetzt):
     try:
         prozent = float((werte or {}).get(SCHLUESSEL_MANUELL) or 0)
     except (TypeError, ValueError):
+        log.debug("Manueller Wochenwert ist ungültig")
         return None
     if not 0 < prozent <= 100:
         return None

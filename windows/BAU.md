@@ -1,6 +1,6 @@
 # CWB für Windows x64 bauen
 
-Die Windows-Fassung ist ungetestet. Der Workflow `windows-paket.yml` wird in
+Die Windows-Fassung ist nur teilweise erprobt. Der Workflow `windows-paket.yml` wird in
 GitHub Actions manuell auf `windows-latest` gestartet. Er liest die Version aus
 `VERSION` und stellt MSI, ZIP und `SHA256SUMS.txt` als Artefakt bereit.
 Der UpgradeCode `A20246BE-E4A8-4F39-A782-936484650F35` bleibt für alle CWB-x64-MSI-Versionen gleich.
@@ -18,7 +18,7 @@ Der UpgradeCode `A20246BE-E4A8-4F39-A782-936484650F35` bleibt für alle CWB-x64-
    Minimalpaket ausgelassen. CWB erzeugt Sprach- und Tondaten bei Bedarf im
    Benutzerdatenordner. Die vorhandene Grafik liegt unter `bilder/`.
 3. Der Workflow kompiliert `windows/cwb_starten_windows.cs` mit dem
-   x64-C#-Compiler aus dem .NET Framework als Windows-Anwendung und legt
+   x64-C#-Compiler aus dem .NET Framework als Windows-Anwendung mit dem Symbol `windows/cwb.ico` (`/win32icon`) und legt
    `cwb_starten_windows.exe` direkt im Paketordner für MSI und ZIP ab.
    Der Starter ruft `pythonw.exe -B -m core.fenster` im
    Programmordner und setzt `PYTHONPATH` auf diesen Ordner. Das eingebettete
@@ -33,3 +33,15 @@ Lokal lassen sich die Paketregeln mit
 `python3 -B -m unittest discover -s windows -p test_paket.py` prüfen.
 Für ein gebautes Paket akzeptiert `python3 -B windows/paket_pruefen.py PFAD`
 ein ZIP oder einen entpackten Ordner.
+
+## Deinstallation
+
+Bei echter Deinstallation (nie beim Upgrade) fragt die MSI, ob Einstellungen und
+Schlüssel gelöscht werden sollen. Gelöscht werden nur bekannte CWB-Einträge
+(Liste in `cwb_starten_windows.cs`); neue Datendateien dort ergänzen. Projekte,
+`sicherungen` und Unbekanntes bleiben.
+
+## Fenster der Installation
+
+Die MSI braucht eigene Fortschritts- und Abschlussfenster. Ohne sie läuft die
+Installation minutenlang unsichtbar und wirkt wie ein Hänger.

@@ -1,30 +1,21 @@
 """
 CWB - Code Workbench
 Hilfen fuer Screenreader (NVDA unter Windows, Orca unter Linux) und reine
-Tastaturbedienung: Barrierefreiheits-Ereignisse, Tab-Reihenfolge, Kontrast.
+Tastaturbedienung: Barrierefreiheits-Ereignisse, Tab-Reihenfolge.
 
 Nichts hier darf den Start oder die Bedienung gefaehrden: jede Funktion faengt
 ihre Fehler selbst, schreibt sie ins Log und tut dann nichts.
 """
 
 import logging
+import sys
 
-from PySide6.QtCore import Qt
-from PySide6.QtGui import QAccessible, QAccessibleEvent, QColor
-from PySide6.QtWidgets import QWidget
+from PySide6.QtCore import QObject, Qt, Signal
+from PySide6.QtGui import QAccessible, QAccessibleActionInterface, QAccessibleEvent
+from PySide6.QtWidgets import QAccessibleWidget, QApplication, QWidget
+from shiboken6 import isValid
 
-try:
-    from .pfade import log_einrichten
-except ImportError:
-    from pfade import log_einrichten
-
-log_einrichten()
 log = logging.getLogger("cwb.barrierefrei")
-
-# Fokusrahmen und grosse Bedienelemente brauchen mindestens 3:1, Text 4,5:1
-# (WCAG 2.1, Erfolgskriterien 1.4.3 und 1.4.11).
-KONTRAST_TEXT = 4.5
-KONTRAST_BEDIENELEMENT = 3.0
 
 
 def _melden(widget, ereignis) -> None:
@@ -59,11 +50,6 @@ def beschreibung_setzen(widget, text: str) -> None:
         log.warning("Beschreibung nicht gesetzt: %s", fehler)
 
 
-def wert_gewechselt(widget) -> None:
-    """Meldet, dass sich der angezeigte Wert eines Felds geaendert hat."""
-    _melden(widget, QAccessible.Event.ValueChanged)
-
-
 def ansage_senden(widget, text: str) -> bool:
     """Schickt eine Ansage an den Screenreader (Orca, NVDA lesen sie als
     Hinweis vor). Gibt an, ob das Ereignis gebaut werden konnte; ob ein
@@ -84,6 +70,26 @@ def ansage_senden(widget, text: str) -> bool:
         return False
 
 
+class AnsageBruecke(QObject):
+    """Bringt Meldungen aus jedem Faden in den Oberflächenfaden und sendet sie
+    über das gerade aktive Fenster an den Screenreader."""
+
+    ansage_da = Signal(str)
+
+    def __init__(self, eltern=None):
+        super().__init__(eltern)
+        self.ansage_da.connect(self._senden)
+
+    def senden(self, text: str) -> None:
+        self.ansage_da.emit(text)
+
+    def _senden(self, text: str) -> None:
+        ziel = QApplication.activeWindow() or next(
+            (w for w in QApplication.topLevelWidgets() if w.isVisible()), None)
+        if not ansage_senden(ziel, text):
+            log.warning("Ansage an den Screenreader nicht möglich")
+
+
 def ist_fokussierbar(widget: QWidget) -> bool:
     """Kommt das Widget per Tabulator dran? Innere Hilfswidgets von Qt (zum
     Beispiel das Eingabefeld eines Drehfelds) zaehlen nicht."""
@@ -92,6 +98,75 @@ def ist_fokussierbar(widget: QWidget) -> bool:
     if widget.objectName().startswith("qt_"):
         return False
     return widget.isEnabledTo(widget.window())
+
+
+def nach_vorn(fenster) -> None:
+    """Holt das eigene Fenster in den Vordergrund und setzt den Fokus auf ein
+    Bedienelement. Windows laesst ein frisch gestartetes Programm sonst oft im
+    Hintergrund: die Maus geht, Tastatur und Screenreader bleiben draussen."""
+    try:
+        if fenster is None or not isValid(fenster) or not fenster.isVisible():
+            return
+        fenster.raise_()
+        fenster.activateWindow()
+        if sys.platform == "win32":
+            try:
+                from .zielfenster import eigenes_fenster_nach_vorn
+            except ImportError:
+                from zielfenster import eigenes_fenster_nach_vorn
+            if not eigenes_fenster_nach_vorn(int(fenster.winId())):
+                log.warning("Windows hat das CWB-Fenster nicht nach vorn gelassen")
+        ziel = fenster.focusWidget()
+        if ziel is None:
+            kandidat = fenster.nextInFocusChain()
+            while kandidat is not None and kandidat is not fenster:
+                if kandidat.isVisibleTo(fenster) and ist_fokussierbar(kandidat):
+                    ziel = kandidat
+                    break
+                kandidat = kandidat.nextInFocusChain()
+        if ziel is not None:
+            ziel.setFocus(Qt.ActiveWindowFocusReason)
+    except Exception as fehler:  # noqa: BLE001
+        log.warning("Fenster nicht aktiviert: %s", fehler)
+
+
+class _SchalterSchnittstelle(QAccessibleWidget):
+    """Anklickbares Textfeld: fuer den Screenreader ein Schalter."""
+
+    def __init__(self, widget):
+        super().__init__(widget, QAccessible.Role.Button)
+
+    def text(self, art):
+        inhalt = super().text(art)
+        if not inhalt and art == QAccessible.Text.Name:
+            return self.widget().text()
+        return inhalt
+
+    def actionNames(self):
+        return [QAccessibleActionInterface.pressAction()]
+
+    def doAction(self, name):
+        if name == QAccessibleActionInterface.pressAction():
+            self.widget().geklickt.emit()
+
+
+_schnittstellen: list = []
+
+
+def _schalter_fabrik(_klasse, objekt):
+    if isinstance(objekt, QWidget) and getattr(objekt, "ist_schalter", False):
+        schnittstelle = _SchalterSchnittstelle(objekt)
+        _schnittstellen.append(schnittstelle)
+        return schnittstelle
+    return None
+
+
+def schalter_rolle_anmelden() -> None:
+    """Vor dem Anlegen der Fenster aufrufen. Mehrfach ist unschaedlich."""
+    try:
+        QAccessible.installFactory(_schalter_fabrik)
+    except Exception as fehler:  # noqa: BLE001
+        log.warning("Schalter-Rolle nicht angemeldet: %s", fehler)
 
 
 def tab_reihenfolge_setzen(widgets: list) -> list:
@@ -107,16 +182,21 @@ def tab_reihenfolge_setzen(widgets: list) -> list:
     return kette
 
 
-def _helligkeit(farbe: QColor) -> float:
-    def kanal(wert: float) -> float:
-        return wert / 12.92 if wert <= 0.03928 else ((wert + 0.055) / 1.055) ** 2.4
-    return (0.2126 * kanal(farbe.redF()) + 0.7152 * kanal(farbe.greenF())
-            + 0.0722 * kanal(farbe.blueF()))
+def erstes_fokussieren(fenster, widgets: list) -> bool:
+    """Setzt den Fokus auf das erste erreichbare Element der Liste."""
+    for widget in widgets:
+        # Die Reiterleiste heisst bei Qt "qt_...", zaehlt hier aber mit.
+        if (widget.focusPolicy() & Qt.TabFocus and widget.isVisibleTo(fenster)
+                and widget.isEnabledTo(fenster) and widget.focusProxy() is None):
+            widget.setFocus(Qt.ShortcutFocusReason)
+            return True
+    return False
 
 
-def kontrast(vordergrund: str, hintergrund: str) -> float:
-    """Kontrastverhaeltnis nach WCAG, etwa '#ffffff' gegen '#000000' = 21."""
-    hell_1 = _helligkeit(QColor(vordergrund))
-    hell_2 = _helligkeit(QColor(hintergrund))
-    oben, unten = max(hell_1, hell_2), min(hell_1, hell_2)
-    return (oben + 0.05) / (unten + 0.05)
+def bereich_wechseln(fenster, bereiche: list) -> None:
+    """F6: Fokus in den naechsten Bereich, der etwas Erreichbares enthaelt."""
+    fokus = fenster.focusWidget()
+    jetzt = next((i for i, teile in enumerate(bereiche) if fokus in teile), -1)
+    for schritt in range(1, len(bereiche) + 1):
+        if erstes_fokussieren(fenster, bereiche[(jetzt + schritt) % len(bereiche)]):
+            return

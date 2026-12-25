@@ -4,24 +4,52 @@
            UpgradeCode="A20246BE-E4A8-4F39-A782-936484650F35"
            Scope="perMachine" Language="1031">
     <MajorUpgrade DowngradeErrorMessage="Eine neuere Version von CWB ist bereits installiert." />
+    <!-- Keine Neustartabfrage und kein automatischer Neustart durch Windows Installer. -->
+    <Property Id="REBOOT" Value="ReallySuppress" />
     <MediaTemplate EmbedCab="yes" />
+
+    <!-- Die Exe trägt das Symbol für Verknüpfungen und Programmliste. -->
+    <Icon Id="CwbSymbol.exe" SourceFile="$(var.Payload)\cwb_starten_windows.exe" />
+    <Property Id="ARPPRODUCTICON" Value="CwbSymbol.exe" />
+
+    <!-- Echte Deinstallation: fragen, CWB-Prozesse beenden, auf Wunsch eigene Daten
+         löschen. Beim Upgrade (UPGRADINGPRODUCTCODE) läuft davon nichts. -->
+    <Binary Id="CwbEntfernen" SourceFile="$(var.Payload)\cwb_starten_windows.exe" />
+    <CustomAction Id="CwbFragen" BinaryRef="CwbEntfernen" Return="ignore"
+                  ExeCommand="frage &quot;[INSTALLFOLDER].&quot;" />
+    <CustomAction Id="CwbStoppen" BinaryRef="CwbEntfernen" Return="ignore"
+                  Execute="deferred" Impersonate="no"
+                  ExeCommand="stoppen &quot;[INSTALLFOLDER].&quot;" />
+    <CustomAction Id="CwbLoeschen" BinaryRef="CwbEntfernen" Return="ignore"
+                  ExeCommand="loeschen" />
+    <InstallExecuteSequence>
+      <Custom Action="CwbFragen" Before="InstallValidate"
+              Condition="REMOVE=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE AND UILevel &gt; 2" />
+      <Custom Action="CwbStoppen" Before="RemoveFiles"
+              Condition="REMOVE=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
+      <Custom Action="CwbLoeschen" After="InstallFinalize"
+              Condition="REMOVE=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE AND UILevel &gt; 2" />
+    </InstallExecuteSequence>
 
     <StandardDirectory Id="ProgramFiles64Folder">
       <Directory Id="INSTALLFOLDER" Name="CWB">
         <Component Id="CwbStarter" Guid="*" Bitness="always64">
           <File Id="CwbExe" Source="$(var.Payload)\cwb_starten_windows.exe" KeyPath="yes">
+            <!-- Normale Verknüpfungen: beworbene erschienen nicht verlässlich auf dem Desktop. -->
             <Shortcut Id="CwbStartMenu" Directory="ProgramMenuFolder" Name="CWB"
-                      Advertise="yes" WorkingDirectory="INSTALLFOLDER" />
+                      Icon="CwbSymbol.exe" Advertise="no" WorkingDirectory="INSTALLFOLDER" />
             <Shortcut Id="CwbDesktop" Directory="DesktopFolder" Name="CWB"
-                      Advertise="yes" WorkingDirectory="INSTALLFOLDER" />
+                      Icon="CwbSymbol.exe" Advertise="no" WorkingDirectory="INSTALLFOLDER" />
           </File>
+          <Shortcut Id="CwbDeinstallieren" Directory="ProgramMenuFolder" Name="CWB deinstallieren"
+                    Target="[System64Folder]msiexec.exe" Arguments="/x [ProductCode]" />
         </Component>
       </Directory>
     </StandardDirectory>
     <StandardDirectory Id="ProgramMenuFolder" />
     <StandardDirectory Id="DesktopFolder" />
 
-    <Feature Id="Cwb" Title="CWB" Level="1">
+    <Feature Id="Cwb" Title="CWB" Level="1" AllowAbsent="no">
       <ComponentRef Id="CwbStarter" />
       <ComponentGroupRef Id="Paketdateien" />
     </Feature>
@@ -32,7 +60,7 @@
       <Dialog Id="CwbInstallieren" Width="370" Height="155" Title="CWB-Installation">
         <Control Id="Text" Type="Text" X="16" Y="18" Width="338" Height="54"
                  TabSkip="yes"
-                 Text="CWB wird im Windows-Programmordner installiert. Die Windows-Fassung ist ungetestet." />
+                 Text="CWB wird im Windows-Programmordner installiert. Bitte schließen Sie CWB vor dem Update. Nach Installieren fragt Windows nach Adminrechten. Erscheint keine Rückfrage, mit Alt+Tab dorthin wechseln." />
         <Control Id="Installieren" Type="PushButton" X="178" Y="115" Width="80" Height="18"
                  Text="&amp;Installieren" Default="yes">
           <Publish Event="EndDialog" Value="Return" />
@@ -42,10 +70,70 @@
           <Publish Event="EndDialog" Value="Exit" />
         </Control>
       </Dialog>
+      <Dialog Id="CwbFortschritt" Width="370" Height="155" Title="CWB-Installation läuft" Modeless="yes">
+        <Control Id="Text" Type="Text" X="16" Y="18" Width="338" Height="40"
+                 TabSkip="yes"
+                 Text="Bitte warten. CWB wird eingerichtet, das kann mehrere Minuten dauern. Am Ende erscheint eine Meldung." />
+        <Control Id="Balken" Type="ProgressBar" X="16" Y="72" Width="338" Height="12" ProgressBlocks="no" TabSkip="yes">
+          <Subscribe Event="SetProgress" Attribute="Progress" />
+        </Control>
+        <Control Id="Abbrechen" Type="PushButton" X="270" Y="115" Width="80" Height="18"
+                 Text="&amp;Abbrechen" Cancel="yes">
+          <Publish Event="SpawnDialog" Value="CwbAbbruch" />
+        </Control>
+      </Dialog>
+      <Dialog Id="CwbAbbruch" Width="370" Height="155" Title="Installation abbrechen?">
+        <Control Id="Text" Type="Text" X="16" Y="18" Width="338" Height="54"
+                 TabSkip="yes"
+                 Text="Soll die CWB-Installation wirklich abgebrochen werden?" />
+        <Control Id="Nein" Type="PushButton" X="178" Y="115" Width="80" Height="18"
+                 Text="&amp;Nein" Default="yes" Cancel="yes">
+          <Publish Event="EndDialog" Value="Return" />
+        </Control>
+        <Control Id="Ja" Type="PushButton" X="270" Y="115" Width="80" Height="18"
+                 Text="&amp;Ja">
+          <Publish Event="EndDialog" Value="Exit" />
+        </Control>
+      </Dialog>
+      <Dialog Id="CwbFertig" Width="370" Height="155" Title="CWB-Installation abgeschlossen">
+        <Control Id="Installiert" Type="Text" X="16" Y="18" Width="338" Height="54"
+                 TabSkip="yes" HideCondition="REMOVE=&quot;ALL&quot;"
+                 Text="CWB wurde installiert. Die Verknüpfung CWB liegt auf dem Desktop und im Startmenü." />
+        <Control Id="Entfernt" Type="Text" X="16" Y="18" Width="338" Height="54"
+                 TabSkip="yes" ShowCondition="REMOVE=&quot;ALL&quot;"
+                 Text="CWB wurde deinstalliert." />
+        <Control Id="Fertig" Type="PushButton" X="270" Y="115" Width="80" Height="18"
+                 Text="&amp;Fertig" Default="yes" Cancel="yes">
+          <Publish Event="EndDialog" Value="Return" />
+        </Control>
+      </Dialog>
+      <Dialog Id="CwbFehler" Width="370" Height="155" Title="CWB-Installation fehlgeschlagen">
+        <Control Id="Text" Type="Text" X="16" Y="18" Width="338" Height="54"
+                 TabSkip="yes"
+                 Text="Der Vorgang ist fehlgeschlagen. Läuft gerade eine andere Installation, diese erst abschließen und dann erneut starten." />
+        <Control Id="Schliessen" Type="PushButton" X="270" Y="115" Width="80" Height="18"
+                 Text="&amp;Schließen" Default="yes" Cancel="yes">
+          <Publish Event="EndDialog" Value="Return" />
+        </Control>
+      </Dialog>
+      <Dialog Id="CwbAbgebrochen" Width="370" Height="155" Title="CWB-Installation abgebrochen">
+        <Control Id="Text" Type="Text" X="16" Y="18" Width="338" Height="54"
+                 TabSkip="yes"
+                 Text="Der Vorgang wurde abgebrochen. Es wurde nichts geändert." />
+        <Control Id="Schliessen" Type="PushButton" X="270" Y="115" Width="80" Height="18"
+                 Text="&amp;Schließen" Default="yes" Cancel="yes">
+          <Publish Event="EndDialog" Value="Return" />
+        </Control>
+      </Dialog>
     </UI>
     <InstallUISequence>
       <Show Dialog="CwbInstallieren" Before="CostFinalize"
             Condition="NOT Installed AND NOT RESUME AND UILevel = 5" />
+      <!-- Ohne diese Fenster läuft die Installation minutenlang unsichtbar. -->
+      <Show Dialog="CwbFortschritt" Before="ExecuteAction" />
+      <Show Dialog="CwbFertig" OnExit="success" Condition="UILevel = 5" />
+      <Show Dialog="CwbFehler" OnExit="error" Condition="UILevel = 5" />
+      <Show Dialog="CwbAbgebrochen" OnExit="cancel" Condition="UILevel = 5" />
     </InstallUISequence>
   </Package>
   <Fragment>

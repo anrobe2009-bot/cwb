@@ -330,6 +330,8 @@ def test_rueckfrage_nein_ist_vorbelegt_und_per_tastatur_bedienbar(werkbank):
     dialog2 = fenster.BrueckeAusFrage()
     dialog2.show()
     QTest.keyClick(dialog2, Qt.Key_J)
+    assert dialog2.result() != QDialog.Accepted  # keine Einzeltaste
+    QTest.keyClick(dialog2, Qt.Key_J, Qt.AltModifier)
     assert dialog2.result() == QDialog.Accepted
     dialog3 = fenster.BrueckeAusFrage()
     dialog3.show()

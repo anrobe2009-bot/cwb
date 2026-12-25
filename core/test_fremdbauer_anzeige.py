@@ -30,7 +30,7 @@ def test_befehl_start_und_fehlercode():
     assert text == "führt aus: ls -l ↵ pwd"
     art, kennung, text = fa.ereignis_uebersetzen(
         _ereignis("item.completed", type="command_execution", status="completed", exit_code=2))
-    assert (art, kennung) == ("fehler", "fehler") and "Code 2" in text
+    assert (art, kennung) == ("hinweis", "werkzeug") and "Code 2" in text
     assert fa.ereignis_uebersetzen(
         _ereignis("item.completed", type="command_execution", status="completed", exit_code=0)
     ) == ("", "", "")
@@ -52,6 +52,13 @@ def test_plan_und_fehler_aus_ereignis():
     art, _, text = fa.ereignis_uebersetzen(json.dumps({"type": "turn.failed",
                                                        "error": {"message": "Modell weg"}}))
     assert art == "fehler" and text == "Modell weg"
+
+
+
+def test_vorlaeufige_cli_meldung_ist_hinweis():
+    assert fa.ereignis_uebersetzen(json.dumps({
+        "type": "error", "message": "Verbindung unterbrochen, erneuter Versuch",
+    })) == ("hinweis", "text", "Verbindung unterbrochen, erneuter Versuch")
 
 
 def test_kaputte_und_fremde_zeilen():
@@ -167,7 +174,7 @@ def test_formate_vor_kuerzung_und_protokoll(probe, teile, caplog):
 def test_fehlercode_akzeptiert_nur_integer(status, code):
     art, _, text = fa.ereignis_uebersetzen(_ereignis(
         "item.completed", type="command_execution", status=status, exit_code=code))
-    assert (art, text) == (("fehler", "Werkzeugaufruf fehlgeschlagen.")
+    assert (art, text) == (("hinweis", "Werkzeugaufruf fehlgeschlagen.")
                            if status == "failed" else ("", ""))
 
 

@@ -56,8 +56,6 @@ HINWEIS_GEDAECHTNIS = (
     "gefragt wird.\n"
 )
 HINWEIS_WERKZEUGE = (
-    "\nNutze die Textsuche für Codesuche und sichere Erkenntnisse mit memory_add.\n"
-    if sys.platform == "win32" else
     "\ncode_suchen ist bei jeder Codesuche der erste Schritt, nicht nur eine "
     "Möglichkeit neben Grep - Grep erst, wenn code_suchen nichts Brauchbares "
     "findet. Erkenntnisse und Entscheidungen sofort mit memory_add sichern, "
@@ -210,7 +208,7 @@ def _code_index_suchen(projekt_pfad: Path, frage: str, anzahl: int) -> tuple[lis
     sicherheitsrelevant)."""
     from importlib.util import find_spec
 
-    if sys.platform == "win32" or find_spec("chromadb") is None:
+    if find_spec("chromadb") is None:
         return [], False
     cli = INDEX_ORDNER / "cli.py"
     if not cli.is_file():
@@ -807,6 +805,8 @@ class Wissen:
         inhalte = [z.strip() for z in text.splitlines() if z.strip()]
         zeilen = [f"- {heute} {z}" for z in inhalte]
         try:
+            if sys.platform == "win32":
+                self.ordner.mkdir(parents=True, exist_ok=True)
             with self.tagebuch_datei.open("a", encoding="utf-8") as datei:
                 datei.write("\n".join(zeilen) + "\n")
         except OSError as fehler:
@@ -821,6 +821,8 @@ class Wissen:
         if not text:
             return False
         try:
+            if sys.platform == "win32":
+                self.ordner.mkdir(parents=True, exist_ok=True)
             with self.offen_datei.open("a", encoding="utf-8") as datei:
                 datei.write(f"- {date.today().isoformat()} {text}\n")
             return True

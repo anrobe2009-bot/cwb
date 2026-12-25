@@ -10,6 +10,7 @@ Aufruf: python -m unittest core.test_sitzung_zwischenstand -v
 import asyncio
 import logging
 import unittest
+from datetime import datetime, timedelta, timezone
 from unittest.mock import AsyncMock, Mock, patch
 
 from claude_agent_sdk import AssistantMessage, ResultMessage, TextBlock
@@ -98,6 +99,25 @@ class ZwischenstandTest(unittest.TestCase):
         self.assertEqual(klient.anfragen, [])
         self.assertFalse(s.laeuft)
 
+    def test_neue_kontingentmessung_stoppt_sdk_aufruf(self):
+        klient = NachgebildeterKlient()
+        s = sitzung_bauen(klient)
+        jetzt = datetime.now(timezone.utc)
+        messung = {"utilization": .95, "gemessen": jetzt.isoformat(),
+                   "resets_at": (jetzt + timedelta(hours=1)).isoformat()}
+        sdk_stand = {}
+
+        async def vorab_leeren():
+            sdk_stand["five_hour"] = messung
+            return True
+
+        with patch.object(s, "_strom_vorab_leeren", side_effect=vorab_leeren), \
+                patch.object(sitzung.claude_limits, "laden", return_value=sdk_stand):
+            bilanz = self._lauf(s.auftrag("A"))
+        self.assertIn("5 Stunden bei 95 % (Grenze 95 %)", bilanz["kontingent_reserve"])
+        self.assertEqual(klient.anfragen, [])
+        self.assertFalse(s.laeuft)
+
     def test_zwischenstand_schliesst_auftrag_nicht_ab_und_b_bekommt_nicht_as_antwort(self):
         klient = NachgebildeterKlient()
         s = sitzung_bauen(klient)
@@ -149,7 +169,7 @@ class ZwischenstandTest(unittest.TestCase):
         self.assertEqual(bilanz["antwort"], "Fertig.")
         self.assertNotIn("zwischenstand", bilanz)
 
-    def test_zeitgrenze_schliesst_mit_hinweis_ab(self):
+    def test_zeitgrenze_ohne_abschliessendes_ergebnis_ist_fehler(self):
         klient = NachgebildeterKlient()
         s = sitzung_bauen(klient)
         klient.antworten["A"] = [assistent("Tests laufen im Hintergrund, ich lese gleich"),
@@ -157,9 +177,9 @@ class ZwischenstandTest(unittest.TestCase):
         with patch.object(sitzung, "ZWISCHENSTAND_GRENZE_SEKUNDEN", 0.2):
             bilanz = self._lauf(s.auftrag("A"))
         self.assertTrue(bilanz["zwischenstand"])
-        self.assertEqual(bilanz["hintergrund_warnung"], "Zwischenstand, Hintergrund nicht beendet")
+        self.assertNotIn("hintergrund_warnung", bilanz)
         self.assertIn("Tests laufen", bilanz["antwort"])
-        self.assertFalse(bilanz["fehler"])
+        self.assertEqual(bilanz["fehler"], "Zeitgrenze erreicht, abschließendes Auftragsergebnis fehlt.")
         s._neu_verbinden.assert_awaited()
 
     def test_not_aus_beendet_das_warten(self):

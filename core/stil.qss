@@ -1,0 +1,51 @@
+QPushButton#hintergrundanzeige {
+    background-color: #171b22;
+    color: #e2e8f2;
+    border: 2px dashed #778294;
+    border-radius: 0.3em;
+    padding: 0.08em 0.18em;
+    font-weight: normal;
+}
+
+QPushButton#hintergrundanzeige[aktiv="true"] {
+    background-color: #3a2b17;
+    color: #fff0c7;
+    border-style: solid;
+    border-color: #d7a54a;
+}
+
+QPushButton#hintergrundanzeige:focus,
+QPushButton#hintergrundanzeige[aktiv="true"]:focus {
+    border-color: #ffdb68;
+}
+
+QDialog#hintergrunddialog {
+    background-color: #101216;
+    color: #f2f4f8;
+}
+
+QDialog#hintergrunddialog QListWidget,
+QDialog#hintergrunddialog QPushButton {
+    background-color: #171b22;
+    color: #f2f4f8;
+    border: 0.18em solid #606d81;
+    border-radius: 0.35em;
+    padding: 0.35em 0.55em;
+}
+
+QDialog#hintergrunddialog QListWidget::item {
+    padding: 0.18em 0.3em;
+}
+
+QDialog#hintergrunddialog QListWidget::item:selected {
+    background-color: #344658;
+}
+
+QDialog#hintergrunddialog QPushButton {
+    font-weight: bold;
+}
+
+QDialog#hintergrunddialog QListWidget:focus,
+QDialog#hintergrunddialog QPushButton:focus {
+    border-color: #ffdb68;
+}

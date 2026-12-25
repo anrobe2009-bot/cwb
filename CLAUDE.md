@@ -67,9 +67,8 @@ Format `Hauptversion.Nebenversion.Fehlerbehebung`, z. B. `1.2.3`:
   (`Urteil.hinweis`), nie in `einstellungen.json` geschrieben. `GitNetz` legt vor
   jedem Auftrag einen Git-Sicherungspunkt an und kann zurückrollen. Klassifiziert
   Shell-Befehle in frei / rückfragepflichtig / verboten. `Wache` bündelt beides.
-- **sprache.py** — Sprachausgabe und Signaltöne. Wege: Edge-TTS (Standard, braucht
-  Internet), SAPI (Windows-Bordstimme, Rückfall), NVDA (spricht durch Screenreader),
-  stumm. Erzeugte Sätze werden in `.stimmen/` zwischengespeichert.
+- **sprache.py** — Signaltöne und Meldungen an den Screenreader (Barrierefreiheits-
+  Ereignis). CWB spricht nicht selbst, kein TTS-Aufruf.
 - **wissen.py** — Projektgedächtnis: liest die `CLAUDE.md` des Projekts als
   Grundlage und, falls vorhanden, Notizdateien im Projektordner. Liest zusätzlich
   Einträge aus dem projektübergreifenden Memory Hub (`memory_hub/memory.db`,
@@ -135,6 +134,3 @@ Einstiegspunkt ist `fenster.main()`.
 - Fokusrahmen: immer 4 px Gold (#ffcc33) um genau das fokussierte Element, innerhalb
   seiner Fläche, nie um eine Gruppe; zentral in `stil.qss` geregelt, Grundrand gleich breit.
 - Deutsche Bezeichner im gesamten Code (Klassen, Funktionen, Variablen).
-
-## Landkarte
-Vor jeder Suche im Code zuerst wissen/landkarte.md lesen. Neue Dateien dort mit einer Zeile eintragen.

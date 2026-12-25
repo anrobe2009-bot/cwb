@@ -490,5 +490,95 @@ class GrenzenWerteTest(unittest.TestCase):
             self.assertEqual(leitstand.zeitlimit_sekunden(), 15)
 
 
+def _ollama_antwort(status=200, text=None) -> mock.Mock:
+    antwort = mock.Mock(spec=requests.Response)
+    antwort.status_code = status
+    antwort.json.return_value = {"message": {"role": "assistant", "content": text},
+                                 "prompt_eval_count": 5, "eval_count": 7}
+    return antwort
+
+
+def _sitzung(antwort=None, fehler=None) -> mock.MagicMock:
+    sitzung = mock.MagicMock()
+    sitzung.__enter__.return_value = sitzung
+    if fehler is not None:
+        sitzung.post.side_effect = fehler
+    else:
+        sitzung.post.return_value = antwort
+    return sitzung
+
+
+class OllamaTest(unittest.TestCase):
+    GUELTIG = json.dumps({"entscheidung": "weiter", "schritt": 2,
+                          "auftrag": "Mach Schritt 2.", "grund": "ok"})
+
+    def _abfragen(self, sitzung):
+        with mock.patch.object(leitstand, "_ollama_sitzung", return_value=sitzung):
+            return leitstand.entscheidung_abfragen(
+                "ollama", "", "Plan", "Offen", "Bericht", 300)
+
+    def test_erfolg_und_anfrageform(self):
+        sitzung = _sitzung(_ollama_antwort(text=self.GUELTIG))
+        e, nutzung = self._abfragen(sitzung)
+        self.assertEqual(e.entscheidung, "weiter")
+        self.assertEqual(nutzung, {"eingabe_token": 5, "ausgabe_token": 7})
+        args, kwargs = sitzung.post.call_args
+        self.assertEqual(args[0], "http://127.0.0.1:11434/api/chat")
+        body = kwargs["json"]
+        self.assertEqual(body["model"], "gpt-oss:20b")
+        self.assertEqual(body["format"], "json")
+        self.assertIs(body["stream"], False)
+        self.assertEqual(body["think"], "low")
+        self.assertEqual(body["options"]["num_ctx"], leitstand.OLLAMA_KONTEXT_TOKEN)
+        self.assertEqual(kwargs["timeout"], 300)
+
+    def test_dienst_nicht_erreichbar(self):
+        with self.assertRaises(leitstand.LeitstandNetzFehler) as ctx:
+            self._abfragen(_sitzung(fehler=requests.ConnectionError("x")))
+        self.assertIn("nicht erreichbar", str(ctx.exception))
+
+    def test_modell_fehlt(self):
+        with self.assertRaises(leitstand.LeitstandNetzFehler) as ctx:
+            self._abfragen(_sitzung(_ollama_antwort(status=404, text="")))
+        self.assertIn("nicht installiert", str(ctx.exception))
+
+    def test_zeit_ueberschritten(self):
+        with self.assertRaises(leitstand.LeitstandNetzFehler) as ctx:
+            self._abfragen(_sitzung(fehler=requests.Timeout("x")))
+        self.assertIn("300 Sekunden", str(ctx.exception))
+
+    def test_ungueltiges_json(self):
+        with self.assertRaises(leitstand.LeitstandAntwortFehler):
+            self._abfragen(_sitzung(_ollama_antwort(text="das ist kein JSON")))
+
+    def test_kein_ausweichen_auf_bezahlanbieter(self):
+        with mock.patch("requests.post") as post:
+            with self.assertRaises(leitstand.LeitstandFehler):
+                self._abfragen(_sitzung(fehler=requests.ConnectionError("x")))
+        post.assert_not_called()
+
+    def test_nur_lokale_adresse(self):
+        with mock.patch.object(leitstand, "OLLAMA_URL", "http://example.org:11434/api/chat"):
+            with self.assertRaises(leitstand.LeitstandNetzFehler):
+                self._abfragen(_sitzung(_ollama_antwort(text=self.GUELTIG)))
+
+    def test_aufloesung_ohne_schluessel_ohne_rueckfall(self):
+        with mock.patch.object(leitstand, "einstellungen_lesen",
+                               return_value={"leitstand_anbieter": "ollama"}):
+            a = leitstand.wirksamer_anbieter()
+        self.assertEqual((a.anbieter, a.api_schluessel, a.zurueckgefallen),
+                         ("ollama", "", False))
+
+    def test_zeitlimit_eigen(self):
+        self.assertEqual(leitstand.zeitlimit_fuer("ollama"), 300)
+        with mock.patch.object(leitstand, "einstellungen_lesen",
+                               return_value={"leitstand_zeitlimit_sekunden": 15}):
+            self.assertEqual(leitstand.zeitlimit_fuer("gemini"), 15)
+
+    def test_faden_blockiert_nicht(self):
+        # Der Aufruf laeuft in einem QThread (eigener Faden), nicht im Aufrufer.
+        self.assertTrue(issubclass(leitstand.EntscheidungsFaden, leitstand.QThread))
+
+
 if __name__ == "__main__":
     unittest.main()

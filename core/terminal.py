@@ -42,11 +42,17 @@ from pathlib import Path
 from PySide6.QtCore import QThread, Signal
 
 try:
-    from .pfade import DATENORDNER, log_einrichten
-    from .windows_prozess import baum_beenden, eigener_prozessbaum, prozess_beenden
+    from .hintergrund import (
+        REGISTER, Auftragslauf, auftragsmarkierung, monitor_zeilen,
+    )
+    from .datenordner import tempordner
+    from .pfade import log_einrichten
 except ImportError:
-    from pfade import DATENORDNER, log_einrichten
-    from windows_prozess import baum_beenden, eigener_prozessbaum, prozess_beenden
+    from hintergrund import (
+        REGISTER, Auftragslauf, auftragsmarkierung, monitor_zeilen,
+    )
+    from datenordner import tempordner
+    from pfade import log_einrichten
 
 log_einrichten()
 log = logging.getLogger("cwb.terminal")
@@ -63,7 +69,7 @@ ZEITLIMIT_ADMIN_WARTEN = ZEITLIMIT_ADMIN + 120
 
 SW_HIDE = 0
 
-_TEMP = DATENORDNER if sys.platform == "win32" else Path(tempfile.gettempdir())
+_TEMP = tempordner() or Path(tempfile.gettempdir())
 ADMIN_CMD_DATEI = _TEMP / "cwb_admin_cmd.json"
 ADMIN_RES_DATEI = _TEMP / "cwb_admin_res.json"
 ADMIN_SPERR_DATEI = _TEMP / "cwb_admin_lock"
@@ -105,6 +111,7 @@ class Ergebnis:
     code: int
     fehler: str = ""
     abgebrochen: bool = False
+    hintergrund_beendet: str = ""
 
 
 def _baum_beenden(pid: int) -> None:
@@ -114,7 +121,12 @@ def _baum_beenden(pid: int) -> None:
         return
     try:
         if sys.platform == "win32":
-            baum_beenden(pid)
+            subprocess.run(
+                ["taskkill", "/PID", str(pid), "/T", "/F"],
+                capture_output=True,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                timeout=15,
+            )
         else:
             # start_new_session=True macht die eigene Kind-PID zur Gruppen-ID.
             # Kein getpgid(): die Shell kann bereits beendet sein, waehrend
@@ -127,7 +139,8 @@ def _baum_beenden(pid: int) -> None:
 
 
 def befehl_ausfuehren(befehl: str, ordner: Path, zeitlimit: int = ZEITLIMIT_RUN,
-                       teil_callback=None, abbruch: threading.Event | None = None) -> Ergebnis:
+                       teil_callback=None, abbruch: threading.Event | None = None, *,
+                       auftragsnummer: int | str | Auftragslauf | None = None) -> Ergebnis:
     """Fuehrt einen Befehl im angegebenen Ordner mit der Plattform-Shell aus.
     Linux startet /bin/bash in einer eigenen Sitzung, Windows PowerShell.
     Der Befehl wird zuerst in eine temporaere .sh- bzw. .ps1-Datei geschrieben
@@ -162,9 +175,8 @@ def befehl_ausfuehren(befehl: str, ordner: Path, zeitlimit: int = ZEITLIMIT_RUN,
     vollbefehl = vollbefehl.replace("\r\n", "\n").replace("\r", "\n")
     try:
         with tempfile.NamedTemporaryFile(
-            mode="w", encoding="utf-8-sig" if sys.platform == "win32" else "utf-8",
-            newline="\n", delete=False, dir=_TEMP if sys.platform == "win32" else None,
-            suffix=".ps1" if sys.platform == "win32" else ".sh", prefix="cwb_run_",
+            mode="w", encoding="utf-8", newline="\n", delete=False,
+            suffix=".ps1" if sys.platform == "win32" else ".sh", prefix="cwb_run_", dir=tempordner(),
         ) as datei:
             skript_datei = Path(datei.name)
             datei.write(vollbefehl)
@@ -180,8 +192,13 @@ def befehl_ausfuehren(befehl: str, ordner: Path, zeitlimit: int = ZEITLIMIT_RUN,
                 "powershell.exe", "-NoLogo", "-NoProfile", "-NonInteractive",
                 "-ExecutionPolicy", "Bypass", "-File", str(skript_datei),
             ]
+            startoptionen = {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0)}
         else:
             aufruf = ["/bin/bash", str(skript_datei)]
+            startoptionen = {"start_new_session": True}
+        markierung = auftragsmarkierung(auftragsnummer)
+        if markierung:
+            startoptionen["env"] = {**os.environ, **markierung}
         prozess = subprocess.Popen(
             aufruf,
             cwd=str(Path(ordner)),
@@ -191,7 +208,7 @@ def befehl_ausfuehren(befehl: str, ordner: Path, zeitlimit: int = ZEITLIMIT_RUN,
             encoding="utf-8",
             errors="replace",
             bufsize=1,
-            **eigener_prozessbaum(),
+            **startoptionen,
         )
     except OSError as fehler:
         log.error("Terminalbefehl nicht startbar: %s (%s)", befehl, fehler)
@@ -208,10 +225,12 @@ def befehl_ausfuehren(befehl: str, ordner: Path, zeitlimit: int = ZEITLIMIT_RUN,
     # dagegen garantiert alle 0.2s zurueck, egal ob der Befehl etwas ausgibt.
     zeilen_queue: queue.Queue = queue.Queue()
     ABFRAGE_SEKUNDEN = 0.2
+    monitor_stopp = (threading.Event()
+                     if sys.platform == "linux" and isinstance(auftragsnummer, Auftragslauf) else None)
 
     def _lesen() -> None:
         try:
-            for zeile in prozess.stdout:
+            for zeile in monitor_zeilen(prozess.stdout, monitor_stopp):
                 zeilen_queue.put(zeile)
         except (OSError, ValueError):
             pass
@@ -280,23 +299,29 @@ def befehl_ausfuehren(befehl: str, ordner: Path, zeitlimit: int = ZEITLIMIT_RUN,
             _zeile_uebernehmen(zeile)
 
     if zeitueberschritten or abgebrochen:
-        if sys.platform == "win32":
-            prozess_beenden(prozess)
-        else:
-            _baum_beenden(prozess.pid)
+        _baum_beenden(prozess.pid)
 
     try:
         code = prozess.wait(timeout=15)
     except subprocess.TimeoutExpired:
-        if sys.platform == "win32":
-            prozess_beenden(prozess)
-        else:
-            _baum_beenden(prozess.pid)
+        _baum_beenden(prozess.pid)
         try:
             code = prozess.wait(timeout=5)
         except subprocess.TimeoutExpired:
             code = -1
 
+    warnung = ""
+    if isinstance(auftragsnummer, Auftragslauf):
+        warnung = REGISTER.abschluss_hinweis(auftragsnummer)
+        if monitor_stopp is not None:
+            monitor_stopp.set()
+        lesefaden.join(timeout=0.25)
+        while not zeilen_queue.empty():
+            zeile = zeilen_queue.get_nowait()
+            if zeile is not None:
+                _zeile_uebernehmen(zeile)
+        if lesefaden.is_alive():
+            log.info("Terminal-Ausgabemonitor (PID %d) läuft", prozess.pid)
     if lesefaden.is_alive():
         # Der Lesefaden steckt noch in readline() - ein Enkelprozess haelt
         # die Pipe offen. prozess.stdout.close() wuerde hier auf denselben
@@ -318,13 +343,15 @@ def befehl_ausfuehren(befehl: str, ordner: Path, zeitlimit: int = ZEITLIMIT_RUN,
     ausgabe = "".join(zeilen).strip()
     if abgebrochen:
         log.error("Terminalbefehl abgebrochen (Not-Aus): %s", befehl)
-        return Ergebnis(False, ausgabe, -1, "Abgebrochen (Not-Aus)", abgebrochen=True)
+        return Ergebnis(False, ausgabe, -1, "Abgebrochen (Not-Aus)", abgebrochen=True,
+                        hintergrund_beendet=warnung)
     if zeitueberschritten:
         log.error("Terminalbefehl abgebrochen (Zeitueberschreitung): %s", befehl)
-        return Ergebnis(False, ausgabe, -1, f"Zeitueberschreitung nach {zeitlimit} Sekunden")
+        return Ergebnis(False, ausgabe, -1, f"Zeitueberschreitung nach {zeitlimit} Sekunden",
+                        hintergrund_beendet=warnung)
 
     log.info("Terminalbefehl beendet, Code %d: %s", code, befehl)
-    return Ergebnis(code == 0, ausgabe, code)
+    return Ergebnis(code == 0, ausgabe, code, hintergrund_beendet=warnung)
 
 
 def _admin_unterschrift(schluessel: str, auftrag_id: int, befehl: str, ordner: str) -> str:
@@ -552,6 +579,9 @@ class TerminalFaden(QThread):
         self.art = art
         self.befehl = befehl
         self.ordner = ordner
+        self.auftragsnummer: int | str | None = None
+        self.hintergrund_verwalten = False
+        self.hintergrundtext = ""
         # F8 (Not-Aus) setzt dieses Ereignis - befehl_ausfuehren bzw.
         # AdminWorkerVerwaltung.auftrag_ausfuehren pruefen es unabhaengig vom
         # Zeitlimit und brechen dann genauso hart (Prozessbaum, nicht nur den
@@ -568,8 +598,15 @@ class TerminalFaden(QThread):
             ergebnis = ADMIN_WORKER.auftrag_ausfuehren(self.befehl, self.ordner,
                                                         abbruch=self._abbruch)
         else:
+            nummer = self.auftragsnummer
+            if self.hintergrund_verwalten and nummer is not None:
+                nummer = REGISTER.beginnen(nummer, self.hintergrundtext)
             ergebnis = befehl_ausfuehren(
                 self.befehl, self.ordner, ZEITLIMIT_RUN, teil_callback=self.teil_da.emit,
-                abbruch=self._abbruch,
+                abbruch=self._abbruch, auftragsnummer=nummer,
             )
+            if isinstance(nummer, Auftragslauf):
+                hinweis = REGISTER.abschluss_hinweis(nummer)
+                if hinweis:
+                    ergebnis.hintergrund_beendet = hinweis
         self.fertig_da.emit(ergebnis)

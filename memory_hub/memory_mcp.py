@@ -20,11 +20,13 @@ import aufraeumen  # noqa: E402
 PROTOCOL = "2024-11-05"
 SERVER_NAME = "memory-hub"
 SERVER_VERSION = "1.0"
-LOG_PATH = os.path.join(db.base_dir(), "memory_mcp.log")
+LOG_PATH = os.path.join(os.path.dirname(db.DB_PATH) if sys.platform == "win32" else db.base_dir(),
+                        "memory_mcp.log")
 
 
 def log(msg):
     try:
+        os.makedirs(os.path.dirname(LOG_PATH), exist_ok=True)
         with open(LOG_PATH, "a", encoding="utf-8") as f:
             f.write(str(msg) + "\n")
             f.flush()

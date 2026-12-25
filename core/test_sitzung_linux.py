@@ -3,7 +3,9 @@
 import ast
 import asyncio
 import __future__
+import json
 import logging
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -12,10 +14,11 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-from core import claude_windows, revolver
+from core import claude_zugang, auftragswerkzeuge, hintergrund, revolver
 
 log = logging.getLogger("cwb.test_sitzung_linux")
 linux = unittest.skipUnless(sys.platform.startswith("linux"), "Linux-Start")
+windows = unittest.skipUnless(sys.platform == "win32", "Windows-Start")
 
 
 def sitzung_laden():
@@ -24,7 +27,8 @@ def sitzung_laden():
     quelle = Path(__file__).with_name("sitzung.py").read_text(encoding="utf-8")
     baum = ast.parse(quelle)
     funktionen = {"_unterdruecke_konsolenfenster", "_cli_startoptionen"}
-    methoden = {"_einstellungen", "_code_index_anstossen", "verbinden", "schaerfen"}
+    methoden = {"_einstellungen", "_code_index_anstossen", "_klient_verbinden", "verbinden", "schaerfen"}
+    methoden.update({"_ausserhalb_freigegeben", "_werkzeug_hook", "_schwaerzen", "_antwortstrom"})
     knoten = []
     for knoten_original in baum.body:
         if isinstance(knoten_original, ast.FunctionDef) and knoten_original.name in funktionen:
@@ -42,7 +46,9 @@ def sitzung_laden():
             knoten.append(knoten_original)
     popen = subprocess.Popen.__init__
     raum = {
-        "sys": sys, "subprocess": subprocess, "shutil": shutil, "Path": Path,
+        "claude_zugang": claude_zugang, "aw": auftragswerkzeuge, "json": json, "HookMatcher": Mock(),
+        "asyncio": asyncio, "ZWISCHENSTAND_TAKT_SEKUNDEN": 0.001,
+        "sys": sys, "os": os, "subprocess": subprocess, "shutil": shutil, "Path": Path,
         "log": log, "threading": SimpleNamespace(Thread=Mock()),
         "ClaudeAgentOptions": lambda **werte: SimpleNamespace(**werte),
         "ClaudeSDKClient": Mock(), "Fehlerstrom": Mock(),
@@ -50,10 +56,12 @@ def sitzung_laden():
         "_memory_hub_server": lambda: None, "SYSTEM_ZUSATZ": "",
         "HINTERGRUND_WERKZEUGE_GESPERRT": [], "NACHRICHT_MAX_BYTES": 1024,
         "INDEX_ORDNER": Path(__file__).parent,
-        "claude_windows": claude_windows, "_code_index_fehlend_gemeldet": False,
         "revolver": revolver, "einstellungen_lesen": Mock(return_value={}),
+        "claude_limits": SimpleNamespace(
+            reserve_freigabe=Mock(return_value=(True, "", ()))),
+        "auftragsmarkierung": hintergrund.auftragsmarkierung,
         "importlib": SimpleNamespace(util=SimpleNamespace(find_spec=Mock(return_value=object()))),
-        "Zustand": SimpleNamespace(DENKT="denkt", SCHAERFT="schaerft", BEREIT="bereit"),
+        "Zustand": SimpleNamespace(DENKT="denkt", SCHAERFT="schaerft"),
     }
     exec(compile(ast.Module(body=knoten, type_ignores=[]), "sitzung.py", "exec",
                  flags=__future__.annotations.compiler_flag), raum)
@@ -69,6 +77,9 @@ def instanz_erzeugen(sitzung):
     objekt._melde = Mock()
     objekt._code_index_warten = Mock()
     objekt.klient = None
+    objekt._werkzeuge = auftragswerkzeuge.Werkzeugzettel(auftragswerkzeuge.STANDARD, "eng")
+    objekt._auftragsnummer = None
+    objekt._sitzungs_id = None
     return objekt
 
 
@@ -113,7 +124,7 @@ class SitzungsStartTests(unittest.TestCase):
     @linux
     def test_linux_pfadsuche_fehler_wird_geloggt(self):
         with patch.object(shutil, "which", side_effect=OSError("nicht erreichbar")):
-            with self.assertLogs(log, level="ERROR") as ausgabe:
+            with self.assertLogs(claude_zugang.__name__, level="ERROR") as ausgabe:
                 self.assertEqual(self.sitzung._cli_startoptionen(), {})
         self.assertIn("Pfadsuche gescheitert", " ".join(ausgabe.output))
 
@@ -141,6 +152,14 @@ class SitzungsStartTests(unittest.TestCase):
             with patch.dict(self.sitzung.Sitzung.schaerfen.__globals__, query=nachrichten):
                 self.assertEqual(asyncio.run(self.instanz.schaerfen("Auftrag")), "Auftrag")
         self.assertEqual(optionen[0].cli_path, "/nachgebildet/claude")
+        self.sitzung.claude_limits.reserve_freigabe.assert_called_once_with({})
+
+    def test_schaerfen_ueberspringt_sdk_bei_reservesperre(self):
+        self.sitzung.claude_limits.reserve_freigabe.return_value = (False, "Grenze erreicht", ())
+        query = Mock()
+        with patch.dict(self.sitzung.Sitzung.schaerfen.__globals__, query=query):
+            self.assertEqual(asyncio.run(self.instanz.schaerfen("Ein  Auftrag")), "Ein Auftrag")
+        query.assert_not_called()
 
     @linux
     def test_linux_nicht_erreichbare_cli_verbindung(self):
@@ -173,12 +192,9 @@ class SitzungsStartTests(unittest.TestCase):
         self.assertIn("Code-Index nicht gestartet", " ".join(ausgabe.output))
         self.sitzung.threading.Thread.assert_not_called()
 
+    @windows
     def test_windows_patch_flag_und_einmaligkeit(self):
-        with (
-            patch.object(sys, "platform", "win32"),
-            patch.object(subprocess, "CREATE_NO_WINDOW", 0x08000000, create=True),
-            patch.object(subprocess.Popen, "__init__", Mock(_cwb_patched=False)) as original,
-        ):
+        with patch.object(subprocess.Popen, "__init__", Mock()) as original:
             self.sitzung._unterdruecke_konsolenfenster()
             gepatcht = subprocess.Popen.__init__
             self.sitzung._unterdruecke_konsolenfenster()
@@ -187,32 +203,18 @@ class SitzungsStartTests(unittest.TestCase):
             gepatcht(objekt, ["claude"], creationflags=8)
             original.assert_called_once_with(objekt, ["claude"], creationflags=8 | subprocess.CREATE_NO_WINDOW)
 
-    def test_windows_sdk_verwendet_gefundenen_pfad(self):
-        pfad = str(Path(__file__).parent / "claude.cmd")
-        with patch.object(sys, "platform", "win32"), patch.object(
-            claude_windows, "cli_pfad", return_value=pfad
-        ):
-            optionen = self.instanz._einstellungen()
-        self.assertEqual(optionen.cli_path, pfad)
-        self.assertIn("mcp__code-index__*", optionen.disallowed_tools)
+    def test_windows_sdk_nutzt_profil(self):
+        with patch.object(sys, "platform", "win32"), patch.dict(os.environ, USERPROFILE="Profil Test"):
+            with patch.object(shutil, "which", return_value=None), patch.object(Path, "is_file", return_value=True):
+                pfad = str(Path("Profil Test/.local/bin/claude.exe"))
+                self.assertEqual(self.sitzung._cli_startoptionen(), {"cli_path": pfad})
 
-    def test_windows_ohne_claude_startet_keine_sdk_verbindung(self):
-        with patch.object(sys, "platform", "win32"), patch.object(
-            Path, "is_file", return_value=False
-        ):
-            with self.assertRaisesRegex(claude_windows.ClaudeCodeFehlt, "Installiere Claude Code"):
-                asyncio.run(self.instanz.verbinden())
-        self.assertIsNone(self.instanz.klient)
-        self.sitzung.ClaudeSDKClient.assert_not_called()
-
-    def test_windows_index_bleibt_aus_und_wird_einmal_gemeldet(self):
-        with patch.object(sys, "platform", "win32"), patch.object(subprocess, "Popen") as starten:
-            self.instanz._code_index_anstossen()
-            self.instanz._code_index_anstossen()
-        starten.assert_not_called()
-        self.sitzung.importlib.util.find_spec.assert_not_called()
-        self.instanz._melde.assert_called_once()
-        self.assertIn("Textsuche", self.instanz._melde.call_args.args[1])
+    @windows
+    def test_windows_index_mit_creationflags(self):
+        with patch.object(Path, "is_file", return_value=True):
+            with patch.object(subprocess, "Popen") as starten:
+                self.instanz._code_index_anstossen()
+        self.assertEqual(starten.call_args.kwargs["creationflags"], subprocess.CREATE_NO_WINDOW)
 
 
 if __name__ == "__main__":

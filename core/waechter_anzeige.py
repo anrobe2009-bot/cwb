@@ -50,9 +50,11 @@ from PySide6.QtWidgets import QApplication, QWidget
 
 try:
     from .pfade import CWB_WURZEL, STATUS_DATEI, WAECHTER_SPERR_DATEI
+    from .barrierefrei import AnsageBruecke
     from .sprache import Sprecher
 except ImportError:
     from pfade import CWB_WURZEL, STATUS_DATEI, WAECHTER_SPERR_DATEI
+    from barrierefrei import AnsageBruecke
     from sprache import Sprecher
 
 log = logging.getLogger("cwb.waechter_anzeige")
@@ -352,6 +354,7 @@ def main() -> None:
 
     anwendung = QApplication(sys.argv)
     sprecher = Sprecher()
+    sprecher.ansage_hook = AnsageBruecke(anwendung).senden
     fenster = WaechterKnopf(sprecher)
     fenster.show()
 

@@ -22,11 +22,12 @@ PROTOCOL = "2024-11-05"
 SERVER_NAME = "code-index"
 SERVER_VERSION = "1.0"
 WURZEL = Path(__file__).resolve().parent
-LOG_PATH = WURZEL / "mcp_server.log"
+LOG_PATH = indexer.LOG_DATEI.with_name("mcp_server.log")
 
 
 def log(msg):
     try:
+        LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
         with open(LOG_PATH, "a", encoding="utf-8") as f:
             f.write(str(msg) + "\n")
             f.flush()

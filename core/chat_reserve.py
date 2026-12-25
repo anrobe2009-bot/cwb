@@ -15,15 +15,11 @@ import threading
 from collections import defaultdict
 from datetime import datetime, timedelta
 from pathlib import Path
-
-try:
-    from .zeit import zeitzone_laden
-except ImportError:  # Start ohne Paket
-    from zeit import zeitzone_laden
+from zoneinfo import ZoneInfo
 
 log = logging.getLogger("cwb.chat_reserve")
 
-ZEITZONE = zeitzone_laden("Europe/Berlin")
+ZEITZONE = ZoneInfo("Europe/Berlin")
 STARTWERT = 5
 MINIMUM = 5
 TAGE = 5

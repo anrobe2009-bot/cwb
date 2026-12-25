@@ -11,7 +11,8 @@ from core import fenster
 
 
 @pytest.fixture(autouse=True)
-def app(monkeypatch):
+def app(monkeypatch, tmp_path):
+    monkeypatch.setattr(fenster, "_gemeldet_datei", lambda: tmp_path / "gemeldet.json")
     monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
     app = QApplication.instance() or QApplication([])
     yield app
@@ -85,6 +86,20 @@ def test_merkliste_bleibt_klein():
     for i in range(fenster._GEMELDET_MAX + 50):
         fenster._meldung_vormerken(bank, ("p", i, "fertig"))
     assert len(fenster._gemeldet[bank]) == fenster._GEMELDET_MAX
+
+
+def test_neustart_meldet_nicht_erneut(monkeypatch):
+    """Eine neue Werkbank (Neustart) kennt die Meldung von der Platte."""
+    alt, neu = _bank(), _bank()
+    assert fenster._meldung_vormerken(alt, ("p", 5673, "fertig")) is True
+    assert fenster._meldung_vormerken(neu, ("p", 5673, "fertig")) is False
+    fenster._meldung_freigeben(neu, ("p", 5673, "fertig"))
+    assert fenster._meldung_vormerken(_bank(), ("p", 5673, "fertig")) is True
+
+
+def test_alter_eintrag_verfaellt(tmp_path):
+    fenster._gemeldet_schreiben({"p|1|fertig": time.time() - fenster._GEMELDET_ALTER_S - 5})
+    assert fenster._meldung_vormerken(_bank(), ("p", 1, "fertig")) is True
 
 
 @pytest.fixture(autouse=True)

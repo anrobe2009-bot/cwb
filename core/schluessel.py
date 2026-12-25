@@ -11,6 +11,7 @@ Speicher fuer den Abfragekopf). Reines Python ohne Oberflaeche.
 import logging
 import os
 import socket
+import sys
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -84,7 +85,8 @@ def speichern(text: str, datei=None) -> tuple[bool, str]:
             ziel.write(schluessel + "\n")
             ziel.flush()
             os.fsync(ziel.fileno())
-        os.chmod(zwischen, 0o600)
+        if sys.platform != "win32":
+            os.chmod(zwischen, 0o600)
         os.replace(zwischen, pfad)
     except OSError as fehler:
         log.error("Schlüsseldatei nicht geschrieben: %s", type(fehler).__name__)
@@ -93,7 +95,8 @@ def speichern(text: str, datei=None) -> tuple[bool, str]:
         except OSError:
             pass
         return False, "Der Schlüssel konnte nicht gespeichert werden."
-    log.info("Schlüsseldatei geschrieben (%d Byte, Rechte 600)", len(schluessel) + 1)
+    log.info("Schlüsseldatei geschrieben (%d Byte, %s)", len(schluessel) + 1,
+             "Windows-Ordnerrechte" if sys.platform == "win32" else "Rechte 600")
     return True, STATUS_GESPEICHERT
 
 

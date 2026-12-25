@@ -558,7 +558,7 @@ def verwerfen(datei: Path, grund: str) -> None:
 
 
 def wieder_aufnehmen(markierung_erkennen, projekt_name: str, ausfuehren,
-                      bereits_erledigt=None) -> tuple[int, int, int]:
+                      bereits_erledigt=None, *, auslassen=None) -> tuple[int, int, int]:
     """Block 70, Teil A: nimmt beim Öffnen eines Projekts alle Aufträge
     wieder auf, die beim letzten Mal nicht fertig wurden - ihre Datei liegt
     noch in laeuft/, weil `verarbeiten()` sie dort erst durch `abschliessen()`
@@ -602,6 +602,8 @@ def wieder_aufnehmen(markierung_erkennen, projekt_name: str, ausfuehren,
     verworfen = 0
     uebersprungen = 0
     for pfad in dateien:
+        if auslassen is not None and auslassen(pfad):
+            continue
         if not passend_fuer_projekt(pfad, projekt_name):
             continue
         try:
